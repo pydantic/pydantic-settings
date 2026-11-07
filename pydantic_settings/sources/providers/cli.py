@@ -1853,6 +1853,8 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             # with a day part, so the space keeps argparse from reading a positional value as a flag.
             magnitude = -value
             return f'-{magnitude.days} days, {magnitude - timedelta(days=magnitude.days)}'
+        if isinstance(value, bytes):
+            value = to_jsonable_python(value)
         if isinstance(value, (Mapping, Sequence, AbstractSet)) and not isinstance(value, (str, bytes, bytearray)):
             return json.dumps(to_jsonable_python(value))
         return str(value)
