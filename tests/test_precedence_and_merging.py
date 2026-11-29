@@ -341,3 +341,26 @@ def test_nested_model_alias_choices_precedence():
     assert s.sub.leaf.y == 2
     assert s.sub.opt == 7
     assert s.sub.items[0].x == 1
+
+
+def test_case_sensitive_init_override_normalizes_sources(tmp_path: Path):
+    """Per-instance `_case_sensitive=True` prevents case-insensitive normalization of dotenv and nested keys."""
+    env_file = tmp_path / '.env'
+    env_file.write_text('FOO=bar\n')
+
+    class SubModel(BaseModel):
+        a: int
+
+    class Settings(BaseSettings):
+        foo: str = 'default'
+        sub: SubModel = SubModel(a=1)
+        model_config = SettingsConfigDict(extra='forbid')
+
+    with pytest.raises(ValidationError):
+        Settings(_env_file=env_file, _case_sensitive=True)
+
+    with pytest.raises(ValidationError):
+        Settings(sub={'A': 2}, _case_sensitive=True)
+
+    s = Settings(_env_file=env_file, _case_sensitive=False)
+    assert s.foo == 'bar'

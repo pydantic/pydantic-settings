@@ -294,7 +294,9 @@ class BaseSettings(BaseModel):
             )
         )
 
-        super().__init__(**__pydantic_self__.__class__._settings_build_values(sources, init_kwargs))
+        super().__init__(
+            **__pydantic_self__.__class__._settings_build_values(sources, init_kwargs, _case_sensitive=_case_sensitive)
+        )
 
     @classmethod
     def settings_cached(cls) -> Self:
@@ -626,9 +628,14 @@ class BaseSettings(BaseModel):
     ) -> dict[str, Any]:
         """Normalize keys in a source's data dict to canonical field keys so sources merge consistently."""
         model_config = _get_model_config(model_cls)
-        is_case_sensitive = model_config.get('case_sensitive')
-        if is_case_sensitive is None:
-            is_case_sensitive = case_sensitive if case_sensitive is not None else False
+        if case_sensitive is not None and model_cls is cls:
+            is_case_sensitive = case_sensitive
+        else:
+            config_case_sensitive = model_config.get('case_sensitive')
+            if isinstance(config_case_sensitive, bool):
+                is_case_sensitive = config_case_sensitive
+            else:
+                is_case_sensitive = case_sensitive if case_sensitive is not None else False
 
         field_specs, exact_owners, canonical_counts = cls._build_field_key_index(
             _get_model_fields(model_cls),
@@ -675,7 +682,10 @@ class BaseSettings(BaseModel):
 
     @classmethod
     def _settings_build_values(
-        cls, sources: tuple[PydanticBaseSettingsSource, ...], init_kwargs: dict[str, Any]
+        cls,
+        sources: tuple[PydanticBaseSettingsSource, ...],
+        init_kwargs: dict[str, Any],
+        _case_sensitive: bool | None = None,
     ) -> dict[str, Any]:
         if sources:
             state: dict[str, Any] = {}
@@ -684,6 +694,7 @@ class BaseSettings(BaseModel):
             states: dict[str, dict[str, Any]] = {}
             last_source = sources[-1]
             init_state = last_source._init_state if isinstance(last_source, PydanticBaseSettingsSource) else InitState()
+            default_case_sensitive = _resolve_setting(_case_sensitive, cls.model_config, 'case_sensitive', False)
             for source in sources:
                 if isinstance(source, PydanticBaseSettingsSource):
                     source._set_current_state(state)
@@ -697,7 +708,13 @@ class BaseSettings(BaseModel):
                     default_objects = source._default_objects
 
                 states[source_name] = source_state
-                normalized_source_state = cls._settings_normalize_source_keys(cls, source_state, init_state)
+                source_case_sensitive = getattr(source, 'case_sensitive', None)
+                effective_case_sensitive = (
+                    source_case_sensitive if isinstance(source_case_sensitive, bool) else default_case_sensitive
+                )
+                normalized_source_state = cls._settings_normalize_source_keys(
+                    cls, source_state, init_state, case_sensitive=effective_case_sensitive
+                )
                 state = deep_update(normalized_source_state, state)
 
             # Strip any default values not explicitly set before returning final state
