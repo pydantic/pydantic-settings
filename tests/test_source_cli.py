@@ -699,6 +699,103 @@ def test_cli_help_differentiation(capsys, monkeypatch):
         )
 
 
+@pytest.mark.parametrize('text', ['100% done', '%Y-%m-%d', '%(prog)s'])
+@pytest.mark.parametrize('use_class_docs', [False, True])
+def test_cli_subcommand_help_string_format(capsys, text, use_class_docs):
+    class Sub(BaseModel):
+        pass
+
+    Sub.__doc__ = text
+
+    class Other(BaseModel):
+        pass
+
+    Other.__doc__ = text
+
+    class Single(BaseSettings, cli_use_class_docs_for_groups=use_class_docs, cli_prog_name='example.py'):
+        sub: CliSubCommand[Sub] = Field(description=text)
+
+    class Multi(BaseSettings, cli_use_class_docs_for_groups=True, cli_prog_name='example.py'):
+        sub: CliSubCommand[Sub | Other]
+
+    for cls in (Single, Multi):
+        with pytest.raises(SystemExit):
+            CliApp.run(cls, cli_args=['--help'])
+        assert re.search(rf'^\s+\w+\s+{re.escape(text)}$', capsys.readouterr().out, flags=re.MULTILINE)
+
+    assert CliApp.run(Single, cli_args=['sub']).sub == Sub()
+
+
+def test_cli_subcommand_help_not_escaped_for_non_argparse_root_parser():
+    class Sub(BaseModel):
+        pass
+
+    class Root(BaseSettings):
+        sub: CliSubCommand[Sub] = Field(description='100% done')
+
+    parser_kwargs = {}
+
+    def add_parser(self: CliDummySubParsers, *args: Any, **kwargs: Any) -> CliDummyParser:
+        parser_kwargs.update(kwargs)
+        return CliDummySubParsers.add_parser(self, *args, **{**kwargs, 'help': None})
+
+    CliSettingsSource(
+        Root,
+        root_parser=CliDummyParser(),
+        parse_args_method=CliDummyParser.parse_args,
+        add_argument_method=CliDummyParser.add_argument,
+        add_argument_group_method=CliDummyParser.add_argument_group,
+        add_parser_method=add_parser,
+        add_subparsers_method=CliDummyParser.add_subparsers,
+    )
+
+    assert parser_kwargs['help'] == '100% done'
+
+
+def test_cli_nested_model_json_help_string_format(capsys):
+    class Sub(BaseModel):
+        x: int = 1
+
+    class Cfg(BaseSettings, cli_prog_name='example.py', env_prefix='MY%', cli_show_env_vars=True):
+        aliased: Sub = Field(Sub(), alias='s%d')
+        prefixed: Sub = Sub()
+
+    with pytest.raises(SystemExit):
+        CliApp.run(Cfg, cli_args=['--help'])
+    out = ' '.join(capsys.readouterr().out.split())
+    assert 'set s%d from JSON string (default: {}) [env: S%D]' in out
+    assert 'set prefixed from JSON string (default: {}) [env: MY%PREFIXED]' in out
+
+    assert CliApp.run(Cfg, cli_args=['--s%d.x', '2']).aliased == Sub(x=2)
+
+
+def test_cli_description_string_format(capsys):
+    class Sub(BaseModel):
+        """%(prog)s sub, 100% done"""
+
+        x: int = 1
+
+    class Other(BaseModel):
+        pass
+
+    class Cfg(BaseSettings, cli_prog_name='example.py'):
+        """%(prog)s root, 100% done, 50%% kept"""
+
+        group: Sub = Field(Sub(), description='%(prog)s group, 100% done')
+        cmd: CliSubCommand[Sub | Other] = Field(description='%(prog)s subcommands, 100% done')
+
+    with pytest.raises(SystemExit):
+        CliApp.run(Cfg, cli_args=['--help'])
+    out = ' '.join(capsys.readouterr().out.split())
+    assert 'example.py root, 100% done, 50% kept' in out
+    assert 'example.py group, 100% done' in out
+    assert 'example.py subcommands, 100% done' in out
+
+    with pytest.raises(SystemExit):
+        CliApp.run(Cfg, cli_args=['Sub', '--help'])
+    assert 'example.py Sub sub, 100% done' in ' '.join(capsys.readouterr().out.split())
+
+
 def test_cli_help_string_format(capsys, monkeypatch):
     class Cfg(BaseSettings, cli_parse_args=True, cli_prog_name='example.py'):
         date_str: str = '%Y-%m-%d'
@@ -1629,6 +1726,29 @@ def test_cli_set_arg():
 
 
 @pytest.mark.parametrize('arg_spaces', [no_add_cli_arg_spaces, add_cli_arg_spaces])
+def test_cli_list_decimal_keeps_precision(arg_spaces):
+    class Cfg(BaseSettings):
+        amounts: list[Decimal]
+
+    cfg = CliApp.run(Cfg, cli_args=['--amounts', arg_spaces('1.10,2.50'), '--amounts', '[0.1234567890123456789]'])
+    assert [str(amount) for amount in cfg.amounts] == ['1.10', '2.50', '0.1234567890123456789']
+
+
+@pytest.mark.parametrize('arg_spaces', [no_add_cli_arg_spaces, add_cli_arg_spaces])
+def test_cli_strict_list_and_dict_values(arg_spaces):
+    class Cfg(BaseSettings, strict=True):
+        floats: list[float] = []
+        ints: list[int] = []
+        counts: dict[str, int] = {}
+
+    cfg = CliApp.run(
+        Cfg,
+        cli_args=['--floats', arg_spaces('.5,1.5'), '--ints', arg_spaces('007,+1'), '--counts', arg_spaces('a=1,b=2')],
+    )
+    assert cfg.model_dump() == {'floats': [0.5, 1.5], 'ints': [7, 1], 'counts': {'a': 1, 'b': 2}}
+
+
+@pytest.mark.parametrize('arg_spaces', [no_add_cli_arg_spaces, add_cli_arg_spaces])
 def test_cli_list_json_value_parsing(arg_spaces):
     class Cfg(BaseSettings):
         json_list: list[str | bool | None]
@@ -1649,6 +1769,34 @@ def test_cli_list_json_value_parsing(arg_spaces):
 
     assert CliApp.run(Cfg, cli_args=['--json_list', '"","","",""']).model_dump() == {'json_list': ['', '', '', '']}
     assert CliApp.run(Cfg, cli_args=['--json_list', ',,,']).model_dump() == {'json_list': ['', '', '', '']}
+
+
+@pytest.mark.parametrize('arg_spaces', [no_add_cli_arg_spaces, add_cli_arg_spaces])
+def test_cli_list_numbers_not_written_as_json(arg_spaces):
+    class Cfg(BaseSettings):
+        floats: list[float] = []
+        ints: list[int] = []
+        strs: list[str] = []
+
+    # `float()` accepts these, but they are not JSON numbers
+    assert CliApp.run(
+        Cfg, cli_args=['--floats', arg_spaces('.5,5.,-.5,1_0.5'), '--floats', '"2."', '--floats', 'inf']
+    ).floats == [0.5, 5.0, -0.5, 10.5, 2.0, float('inf')]
+    assert CliApp.run(Cfg, cli_args=['--ints', arg_spaces('007,+1,1_000'), '--ints', '"08"']).ints == [7, 1, 1000, 8]
+
+    # JSON numbers only use ASCII digits, `Decimal()` also accepts other Unicode digits
+    class DecimalCfg(BaseSettings):
+        values: list[Decimal]
+
+    assert CliApp.run(DecimalCfg, cli_args=['--values', arg_spaces('1٢,٣')]).values == [Decimal(12), Decimal(3)]
+    assert CliApp.run(Cfg, cli_args=['--strs', arg_spaces('.5,007,+1,1_000,inf'), '--strs', '"5."']).strs == [
+        '.5',
+        '007',
+        '+1',
+        '1_000',
+        'inf',
+        '5.',
+    ]
 
 
 @pytest.mark.parametrize('arg_spaces', [no_add_cli_arg_spaces, add_cli_arg_spaces])
@@ -2510,6 +2658,20 @@ def test_cli_text_types_are_scalar_values():
     # text and bytes types are sequences themselves, but they take a single value
     with pytest.raises(SettingsError, match='unrecognized arguments: c'):
         CliApp.run(Settings, cli_args=['--name', 'a', 'c'], cli_exit_on_error=False)
+
+
+def test_cli_list_of_enums_by_name():
+    class Pet(IntEnum):
+        dog = 0
+        cat = 1
+
+    class Cfg(BaseSettings):
+        pets: list[Pet] = []
+
+    expected = [Pet.cat, Pet.dog]
+    assert CliApp.run(Cfg, cli_args=['--pets', 'cat', '--pets', 'dog']).pets == expected
+    assert CliApp.run(Cfg, cli_args=['--pets', 'cat,dog']).pets == expected
+    assert CliApp.run(Cfg, cli_args=['--pets', '["cat", 0]']).pets == expected
 
 
 def test_cli_enums(capsys, monkeypatch):
@@ -5275,6 +5437,31 @@ def test_cli_nested_model_validate_by_alias_false():
         sub: Sub = Sub()
 
     assert CliApp.run(Settings, cli_args=['--sub.apple=honeycrisp']).sub.apple == 'honeycrisp'
+
+
+def test_cli_validate_by_alias_false_with_cli_prefix():
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(validate_by_alias=False, cli_prefix='app')
+
+        apple: str = Field('default', alias='pomo')
+        plain: str = 'default'
+
+    assert CliApp.run(Settings, cli_args=['--app.apple=honeycrisp']).apple == 'honeycrisp'
+    assert CliApp.run(Settings, cli_args=['--app.plain=gala']).plain == 'gala'
+
+
+def test_cli_nested_model_validate_by_alias_false_with_cli_prefix():
+    class Sub(BaseModel):
+        model_config = ConfigDict(validate_by_alias=False)
+
+        apple: str = Field('default', alias='pomo')
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(validate_by_alias=False, cli_prefix='app')
+
+        sub: Sub = Sub()
+
+    assert CliApp.run(Settings, cli_args=['--app.sub.apple=honeycrisp']).sub.apple == 'honeycrisp'
 
 
 def test_cli_app_run_base_model_validate_by_alias_false():
