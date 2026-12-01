@@ -241,6 +241,32 @@ def test_prefix(conf: SettingsConfigDict, secrets, env, tmp_files):
     }
 
 
+@pytest.mark.parametrize(
+    'config,runtime_prefix,filename',
+    [
+        ({}, 'APP_', 'APP_value'),
+        ({'env_prefix': 'CLASS_'}, 'OVERRIDE_', 'OVERRIDE_value'),
+        ({'env_prefix': 'CLASS_'}, '', 'value'),
+        ({'secrets_prefix': 'SECRET_'}, 'APP_', 'SECRET_value'),
+    ],
+    ids=['inherit', 'override', 'clear', 'secrets-prefix-wins'],
+)
+def test_runtime_env_prefix(config: SettingsConfigDict, runtime_prefix, filename, tmp_files):
+    tmp_files.write({filename: 'secret'})
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(secrets_dir=tmp_files.basedir, **config)
+        value: str = 'default'
+
+        @classmethod
+        def settings_customise_sources(
+            cls, settings_cls, init_settings, env_settings, dotenv_settings, file_secret_settings
+        ):
+            return (NestedSecretsSettingsSource(file_secret_settings),)
+
+    assert Settings(_env_prefix=runtime_prefix).value == 'secret'
+
+
 def test_subdir(env, tmp_files):
     env.set('DB__USER', 'user')
     tmp_files.write(

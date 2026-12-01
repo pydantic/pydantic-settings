@@ -75,6 +75,7 @@ class NestedSecretsSettingsSource(EnvSettingsSource):
             secrets_prefix,
             conf.get('secrets_prefix'),
             env_prefix,
+            getattr(file_secret_settings, 'env_prefix', None),
             conf.get('env_prefix'),
             '',
         )
