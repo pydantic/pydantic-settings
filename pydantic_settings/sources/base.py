@@ -43,6 +43,7 @@ from .utils import (
     _parse_json_float,
     _resolve_setting,
     _resolve_type_alias,
+    _restore_non_decimal_floats,
     _strip_annotated,
     _union_is_complex,
     _validate_by_alias_enabled,
@@ -216,9 +217,11 @@ class PydanticBaseSettingsSource(ABC):
             return value
 
         # JSON numbers are read as floats by default, which drops digits and trailing zeros that a `Decimal`
-        # field would keep, e.g. `1.10` or `0.1234567890123456789`.
-        parse_float = _parse_json_float if field and _annotation_contains_decimal(field.annotation) else None
-        return json.loads(value, parse_float=parse_float)
+        # field would keep, e.g. `1.10` or `0.1234567890123456789`. Convert `Decimal` back to `float` anywhere
+        # the target annotation does not expect `Decimal` (such as sibling `JsonValue` or `Any` fields).
+        if field and _annotation_contains_decimal(field.annotation):
+            return _restore_non_decimal_floats(json.loads(value, parse_float=_parse_json_float), field.annotation)
+        return json.loads(value)
 
     @abstractmethod
     def __call__(self) -> dict[str, Any]:

@@ -35,6 +35,7 @@ from pydantic import (
     Field,
     HttpUrl,
     Json,
+    JsonValue,
     PostgresDsn,
     PydanticUserError,
     RootModel,
@@ -621,6 +622,80 @@ def test_parse_json_float(value, expected):
     result = _parse_json_float(value)
     assert type(result) is type(expected)
     assert result == expected
+
+
+def test_json_decimal_with_sibling_json_value(env, tmp_path):
+    class PriceRoot(RootModel[Decimal]):
+        pass
+
+    class Profile(BaseModel):
+        price: Decimal
+        raw: JsonValue
+        extra_any: Any = None
+        aliased: Decimal = Field(default=Decimal(0), alias='unit_price')
+        v_aliased: Decimal = Field(default=Decimal(0), validation_alias='v_price')
+        choice_aliased: Decimal = Field(default=Decimal(0), validation_alias=AliasChoices('c1', 'c2'))
+        wrapped: PriceRoot | None = None
+
+    class Settings(BaseSettings):
+        profile: Profile
+        profiles: dict[str, Profile] = {}
+        pair: tuple[Decimal, JsonValue] | None = None
+        variadic: tuple[Decimal, ...] | Decimal = ()
+        mixed_union: Profile | JsonValue | None = None
+        decimal_or_map: Decimal | dict[str, Decimal] | None = None
+
+    payload = '{"price":"0.123456789012345678901234500","raw":1.25}'
+    env.set('PROFILE', payload)
+    assert Settings(_env_file=None).profile == Profile.model_validate_json(payload)
+
+    rich_payload = (
+        '{"price":0.123456789012345678901234500,'
+        '"raw":{"values":[1.25],"ok":true},'
+        '"extra_any":2.5,'
+        '"unit_price":3.10,'
+        '"v_price":4.20,'
+        '"c2":5.30,'
+        '"wrapped":6.40,'
+        '"unknown_extra":7.5}'
+    )
+    env.set('PROFILE', rich_payload)
+    env.set('PROFILES', f'{{"first":{rich_payload}}}')
+    env.set('PAIR', '[1.10, 1.25]')
+    env.set('VARIADIC', '[2.10, 3.20]')
+    env.set('MIXED_UNION', '1.25')
+    env.set('DECIMAL_OR_MAP', '{"a": 8.90}')
+
+    s = Settings(_env_file=None)
+    assert str(s.profile.price) == '0.123456789012345678901234500'
+    assert s.profile.raw == {'values': [1.25], 'ok': True}
+    assert type(s.profile.raw['values'][0]) is float
+    assert type(s.profile.extra_any) is float and s.profile.extra_any == 2.5
+    assert str(s.profile.aliased) == '3.10'
+    assert str(s.profile.v_aliased) == '4.20'
+    assert str(s.profile.choice_aliased) == '5.30'
+    assert s.profile.wrapped is not None and str(s.profile.wrapped.root) == '6.40'
+    assert str(s.profiles['first'].price) == '0.123456789012345678901234500'
+    assert s.profiles['first'].raw == {'values': [1.25], 'ok': True}
+    assert s.pair is not None and str(s.pair[0]) == '1.10' and s.pair[1] == 1.25 and type(s.pair[1]) is float
+    assert isinstance(s.variadic, tuple) and [str(v) for v in s.variadic] == ['2.10', '3.20']
+    assert s.mixed_union == 1.25 and type(s.mixed_union) is float
+    assert isinstance(s.decimal_or_map, dict) and str(s.decimal_or_map['a']) == '8.90'
+
+    # Also verify excess elements past a fixed-length tuple don't crash and get converted to float
+    env.set('PAIR', '[1.10, 1.25, 2.5]')
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)
+    env.pop('PAIR')
+
+    # Also verify dotenv and CLI sources
+    env.pop('PROFILE')
+    dotenv_file = tmp_path / '.env'
+    dotenv_file.write_text(f"PROFILE='{payload}'\n")
+    assert Settings(_env_file=dotenv_file).profile == Profile.model_validate_json(payload)
+
+    cli_settings = CliApp.run(Settings, cli_args=['--profile', payload])
+    assert cli_settings.profile == Profile.model_validate_json(payload)
 
 
 def test_merge_dict(env):

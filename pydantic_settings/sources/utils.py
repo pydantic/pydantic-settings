@@ -16,7 +16,7 @@ from itertools import islice
 from pathlib import Path
 from typing import Any, TypedDict, TypeVar, cast, get_args, get_origin
 
-from pydantic import BaseModel, Json, RootModel, Secret
+from pydantic import AliasChoices, BaseModel, Json, RootModel, Secret
 from pydantic._internal._utils import is_model_class
 from pydantic.dataclasses import is_pydantic_dataclass
 from pydantic.fields import FieldInfo
@@ -458,6 +458,93 @@ def _parse_json_float(value: str) -> Decimal | float:
     return number
 
 
+def _decimals_to_floats(value: Any) -> Any:
+    if isinstance(value, Decimal):
+        return float(value)
+    if isinstance(value, list):
+        return [_decimals_to_floats(item) for item in value]
+    if isinstance(value, dict):
+        return {k: _decimals_to_floats(v) for k, v in value.items()}
+    return value
+
+
+def _expand_decimal_members(annotations: tuple[Any, ...]) -> tuple[Any, ...]:
+    members: list[Any] = []
+    for ann in annotations:
+        if not _annotation_contains_decimal(ann):
+            continue
+        for member in _get_union_members(ann):
+            if not _annotation_contains_decimal(member):
+                continue
+            if _lenient_issubclass(member, RootModel):
+                members.extend(_expand_decimal_members((member.model_fields['root'].annotation,)))
+            else:
+                members.append(member)
+    return tuple(members)
+
+
+def _match_model_field_key(field_name: str, field_info: FieldInfo, key: str) -> bool:
+    if key in (field_name, field_info.alias):
+        return True
+    validation_alias = field_info.validation_alias
+    if isinstance(validation_alias, str):
+        return validation_alias == key
+    if isinstance(validation_alias, AliasChoices):
+        return any(choice == key for choice in validation_alias.choices)
+    return False
+
+
+def _child_annotations_for_dict_key(members: tuple[Any, ...], key: str) -> tuple[Any, ...]:
+    children: list[Any] = []
+    for member in members:
+        if _is_model_or_dataclass(member):
+            for fname, finfo in _get_model_fields(member).items():
+                if _match_model_field_key(fname, finfo, key):
+                    children.append(finfo.annotation)
+        elif _lenient_issubclass(get_origin(member), Mapping):
+            children.append(get_args(member)[-1])
+    return tuple(children)
+
+
+def _child_annotations_for_list_index(members: tuple[Any, ...], index: int) -> tuple[Any, ...]:
+    children: list[Any] = []
+    for member in members:
+        origin = get_origin(member)
+        args = get_args(member)
+        if origin is tuple:
+            if len(args) == 2 and args[1] is Ellipsis:
+                children.append(args[0])
+            elif index < len(args):
+                children.append(args[index])
+        elif _lenient_issubclass(origin, (Sequence, AbstractSet, deque)):
+            children.append(args[0])
+    return tuple(children)
+
+
+def _restore_non_decimal_floats_for_annotations(value: Any, annotations: tuple[Any, ...]) -> Any:
+    if not isinstance(value, (Decimal, list, dict)):
+        return value
+    members = _expand_decimal_members(annotations)
+    if not members:
+        return _decimals_to_floats(value)
+    if isinstance(value, Decimal):
+        return value if any(_lenient_issubclass(member, Decimal) for member in members) else float(value)
+    if isinstance(value, list):
+        return [
+            _restore_non_decimal_floats_for_annotations(item, _child_annotations_for_list_index(members, idx))
+            for idx, item in enumerate(value)
+        ]
+    return {
+        k: _restore_non_decimal_floats_for_annotations(v, _child_annotations_for_dict_key(members, k))
+        for k, v in value.items()
+    }
+
+
+def _restore_non_decimal_floats(value: Any, annotation: Any) -> Any:
+    """Convert `Decimal` values parsed from JSON back to `float` where `annotation` does not expect `Decimal`."""
+    return _restore_non_decimal_floats_for_annotations(value, (annotation,))
+
+
 def _get_alias_names(
     field_name: str,
     field_info: FieldInfo,
@@ -567,6 +654,7 @@ __all__ = [
     '_resolve_config_file',
     '_resolve_setting',
     '_resolve_type_alias',
+    '_restore_non_decimal_floats',
     '_strip_annotated',
     '_union_has_strict_types',
     '_union_is_complex',
