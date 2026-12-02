@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import json
 import os
 import re
 import sys
@@ -42,8 +43,10 @@ from pydantic import (
     IPvAnyAddress,
     RootModel,
     SecretStr,
+    StrictInt,
     Tag,
     ValidationError,
+    create_model,
     field_validator,
     model_validator,
 )
@@ -4894,6 +4897,72 @@ def test_cli_serialize_ordering():
         '--optional',
         '2',
     ]
+
+
+@pytest.mark.parametrize('base', [BaseModel, BaseSettings])
+def test_cli_serialize_shared_mapping_alias_paths(base):
+    class Cfg(base):
+        label: str = Field(validation_alias=AliasPath('bundle', 'child', 'label'))
+        count: StrictInt = Field(validation_alias=AliasPath('bundle', 'child', 'count'))
+        items: list[int] = Field(validation_alias=AliasPath('bundle', 'child', 'items'))
+
+    expected = {'label': 'a "quoted" \\ path', 'count': 8, 'items': [1, 2]}
+    payload = json.dumps({'child': expected})
+    cfg = CliApp.run(Cfg, cli_args=['--bundle', payload])
+    assert cfg.model_dump() == expected
+
+    args = CliApp.serialize(cfg, list_style='lazy', dict_style='env')
+    assert CliApp.run(Cfg, cli_args=args).model_dump() == cfg.model_dump()
+
+
+def test_cli_serialize_mapping_alias_choices():
+    class Cfg(BaseSettings):
+        label: str = Field(
+            alias='field-alias',
+            validation_alias=AliasChoices(AliasPath('bundle', 'label'), AliasPath('other', 'name')),
+        )
+
+    cfg = CliApp.run(Cfg, cli_args=['--bundle', '{"label": "sample"}'])
+    args = CliApp.serialize(cfg)
+    assert args == ['--bundle', '{"label": "sample"}']
+    assert CliApp.run(Cfg, cli_args=args).label == 'sample'
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+@pytest.mark.parametrize(
+    'first_type, first_value, second_path',
+    [
+        (str, 'one', AliasPath('bundle', 'shared')),
+        (str, 'one', AliasPath('bundle', 'shared', 'nested', 'inner')),
+        (dict[str, int], {'original': 1}, AliasPath('bundle', 'shared', 'nested', 'inner')),
+    ],
+)
+def test_cli_serialize_conflicting_mapping_alias_paths(first_type, first_value, second_path, reverse):
+    first = AliasChoices(AliasPath('bundle', 'shared'), AliasPath('first_fallback', 'value'))
+    second = AliasChoices(second_path, AliasPath('second_fallback', 'value'))
+    fields = [
+        ('first', (first_type, Field(validation_alias=first))),
+        ('second', (str, Field(validation_alias=second))),
+    ]
+    if reverse:
+        fields.reverse()
+    Cfg = create_model('Cfg', __base__=BaseSettings, **dict(fields))
+
+    cfg = CliApp.run(
+        Cfg, cli_args=['--first_fallback', json.dumps({'value': first_value}), '--second_fallback', '{"value": "two"}']
+    )
+    assert cfg.model_dump() == {'first': first_value, 'second': 'two'}
+    with pytest.raises(SettingsError, match="Conflicting CLI alias paths for 'bundle'"):
+        CliApp.serialize(cfg)
+
+
+def test_cli_serialize_identical_mapping_alias_paths():
+    class Cfg(BaseSettings):
+        first: str = Field(validation_alias=AliasPath('bundle', 'shared'))
+        second: str = Field(validation_alias=AliasPath('bundle', 'shared'))
+
+    cfg = CliApp.run(Cfg, cli_args=['--bundle', '{"shared": "sample"}'])
+    assert CliApp.run(Cfg, cli_args=CliApp.serialize(cfg)).model_dump() == cfg.model_dump()
 
 
 def test_cli_serialize_styles():
