@@ -5483,6 +5483,19 @@ def test_cli_app_run_dataclass_validate_by_alias_false():
     assert CliApp.run(Cmd, cli_args=['--name=a']).name == 'a'
 
 
+def test_cli_app_run_dataclass_hide_input_in_errors():
+    class Registry(BaseModel):
+        password: SecretStr = Field(min_length=20)
+
+    @pydantic_dataclasses.dataclass(config=ConfigDict(hide_input_in_errors=True))
+    class Cmd:
+        registry: Registry
+
+    with pytest.raises(ValidationError) as exc_info:
+        CliApp.run(Cmd, cli_args=['--registry.password', 'hunter2'])
+    assert 'hunter2' not in str(exc_info.value)
+
+
 def test_cli_app_run_base_model_alias_choices():
     class Cmd(BaseModel):
         name: str = Field(validation_alias=AliasChoices(AliasPath('names', 0), 'firstAlias', 'secondAlias'))

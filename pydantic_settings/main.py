@@ -774,11 +774,13 @@ class CliApp:
         if issubclass(model_cls, BaseSettings):
             return model_cls
 
-        # A pydantic dataclass's config is not inherited like a model's, so carry over how its fields are populated.
+        # A pydantic dataclass's config is not inherited like a model's, so carry over how its fields are populated
+        # and whether validation errors may show the input.
         alias_config = {
             key: value
             for key, value in _get_model_config(model_cls).items()
-            if is_pydantic_dataclass(model_cls) and key in ('populate_by_name', 'validate_by_alias', 'validate_by_name')
+            if is_pydantic_dataclass(model_cls)
+            and key in ('populate_by_name', 'validate_by_alias', 'validate_by_name', 'hide_input_in_errors')
         }
 
         class CliAppBaseSettings(BaseSettings, model_cls):  # type: ignore
