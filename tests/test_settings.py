@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from enum import Enum, IntEnum, StrEnum
+from fractions import Fraction
 from pathlib import Path
 from typing import Annotated, Any, ClassVar, Generic, Literal, NamedTuple, TypeVar
 from unittest import mock
@@ -663,7 +664,6 @@ def test_json_decimal_with_sibling_json_value(env, tmp_path):
     env.set('PROFILES', f'{{"first":{rich_payload}}}')
     env.set('PAIR', '[1.10, 1.25]')
     env.set('VARIADIC', '[2.10, 3.20]')
-    env.set('MIXED_UNION', '1.25')
     env.set('DECIMAL_OR_MAP', '{"a": 8.90}')
 
     s = Settings(_env_file=None)
@@ -679,10 +679,16 @@ def test_json_decimal_with_sibling_json_value(env, tmp_path):
     assert s.profiles['first'].raw == {'values': [1.25], 'ok': True}
     assert s.pair is not None and str(s.pair[0]) == '1.10' and s.pair[1] == 1.25 and type(s.pair[1]) is float
     assert isinstance(s.variadic, tuple) and [str(v) for v in s.variadic] == ['2.10', '3.20']
-    assert s.mixed_union == 1.25 and type(s.mixed_union) is float
+    assert s.mixed_union is None
     assert isinstance(s.decimal_or_map, dict) and str(s.decimal_or_map['a']) == '8.90'
 
-    # Also verify excess elements past a fixed-length tuple don't crash and get converted to float
+    # A number under a union mixing a model with `JsonValue` is left as parsed, as on main
+    env.set('MIXED_UNION', '1.25')
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)
+    env.pop('MIXED_UNION')
+
+    # Also verify excess elements past a fixed-length tuple don't crash and are left as parsed
     env.set('PAIR', '[1.10, 1.25, 2.5]')
     with pytest.raises(ValidationError):
         Settings(_env_file=None)
@@ -793,6 +799,22 @@ _PRECISE = '0.1234567890123456789'
             _PRECISE,
             id='model_with_named_tuple',
         ),
+        pytest.param(
+            Decimal | _DecimalTypedDict,
+            Field(),
+            f'{{"price": 1.10, "first": {{"first": {_PRECISE}}}, "raw": 0.5}}',
+            lambda v: str(v['first']),
+            _PRECISE,
+            id='decimal_or_typed_dict',
+        ),
+        pytest.param(
+            Fraction,
+            Field(),
+            '{"price": 1.10, "first": 0.1, "raw": 0.5}',
+            lambda v: v,
+            Fraction(1, 10),
+            id='fraction',
+        ),
     ],
 )
 def test_json_decimal_kept_where_annotation_cannot_be_followed(env, annotation, field, payload, read, expected):
@@ -807,6 +829,58 @@ def test_json_decimal_kept_where_annotation_cannot_be_followed(env, annotation, 
     env.set('PLAN', payload)
     plan = Settings(_env_file=None).plan
     assert read(plan.first) == expected
+    assert plan.raw == 0.5 and type(plan.raw) is float
+
+
+def test_json_decimal_restores_floats_in_plain_containers(env):
+    FloatMap = TypeAliasType('FloatMap', dict[str, float])
+
+    class Plan(BaseModel):
+        price: Decimal
+        mapping: dict[str, Any]
+        items: list[JsonValue]
+        maybe: float | None
+        many: tuple[float, ...]
+        aliased: FloatMap = {}
+        either_list: list[float] | dict[str, float] = []
+        either_map: list[float] | dict[str, float] = {}
+
+    class Settings(BaseSettings):
+        plan: Plan
+
+    env.set(
+        'PLAN',
+        '{"price": 1.10, "mapping": {"a": 0.5}, "items": [0.25, {"b": 0.75}], "maybe": 1.5, "many": [2.5, 3.5],'
+        ' "aliased": {"c": 4.5}, "either_list": [5.5], "either_map": {"d": 6.5}}',
+    )
+    plan = Settings(_env_file=None).plan
+    assert str(plan.price) == '1.10'
+    assert plan.mapping == {'a': 0.5} and type(plan.mapping['a']) is float
+    assert plan.items == [0.25, {'b': 0.75}] and type(plan.items[0]) is float and type(plan.items[1]['b']) is float
+    assert plan.maybe == 1.5 and type(plan.maybe) is float
+    assert plan.many == (2.5, 3.5) and all(type(v) is float for v in plan.many)
+    assert plan.aliased == {'c': 4.5} and type(plan.aliased['c']) is float
+    assert plan.either_list == [5.5] and type(plan.either_list[0]) is float
+    assert plan.either_map == {'d': 6.5} and type(plan.either_map['d']) is float
+
+
+def test_json_decimal_self_referential_root_model(env):
+    class Node(RootModel['Node | Decimal']):
+        pass
+
+    Node.model_rebuild()
+
+    class Plan(BaseModel):
+        price: Decimal
+        node: Node
+        raw: JsonValue = None
+
+    class Settings(BaseSettings):
+        plan: Plan
+
+    env.set('PLAN', '{"price": 1.10, "node": 0.1234567890123456789, "raw": 0.5}')
+    plan = Settings(_env_file=None).plan
+    assert str(plan.node.root) == '0.1234567890123456789'
     assert plan.raw == 0.5 and type(plan.raw) is float
 
 
