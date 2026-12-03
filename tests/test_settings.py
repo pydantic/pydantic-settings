@@ -74,6 +74,7 @@ from pydantic_settings import (
 from pydantic_settings.main import _settings_cache
 from pydantic_settings.sources import DefaultSettingsSource, read_env_file
 from pydantic_settings.sources.providers import env as env_provider
+from pydantic_settings.sources.utils import _parse_json_float
 
 try:
     import dotenv
@@ -571,6 +572,54 @@ def test_json_decimal_strict(env):
 
     env.set('amounts', '[1.10]')
     assert [str(amount) for amount in Settings().amounts] == ['1.10']
+
+
+@pytest.mark.parametrize('seats', ['1e99999999', '-1e99999999', '1e1000000000000000000'])
+def test_json_decimal_out_of_float_range(env, seats):
+    class Plan(BaseModel):
+        seats: int
+        price: Decimal
+
+    class Settings(BaseSettings):
+        plan: Plan
+
+    # Read as floats like without a `Decimal` field, rather than expanded into a huge int.
+    env.set('plan', f'{{"seats": {seats}, "price": 1.10}}')
+    with pytest.raises(ValidationError) as exc_info:
+        Settings()
+    assert exc_info.value.errors()[0]['type'] == 'finite_number'
+
+
+def test_json_decimal_float_underflow(env):
+    class Plan(BaseModel):
+        seats: int
+        price: Decimal
+
+    class Settings(BaseSettings):
+        plan: Plan
+
+    env.set('plan', '{"seats": 1e-99999999, "price": 1.10}')
+    plan = Settings().plan
+    assert plan.seats == 0
+    assert str(plan.price) == '1.10'
+
+
+@pytest.mark.parametrize(
+    'value, expected',
+    [
+        ('1.10', Decimal('1.10')),
+        ('0e-99999999', Decimal('0e-99999999')),
+        ('1e99999999', float('inf')),
+        ('-1e99999999', float('-inf')),
+        ('1e-99999999', 0.0),
+        ('1e1000000000000000000', float('inf')),
+        (f'1.{"0" * sys.get_int_max_str_digits()}', 1.0),
+    ],
+)
+def test_parse_json_float(value, expected):
+    result = _parse_json_float(value)
+    assert type(result) is type(expected)
+    assert result == expected
 
 
 def test_merge_dict(env):
