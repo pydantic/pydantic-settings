@@ -3844,6 +3844,40 @@ def test_secrets_component_swapped_for_symlink_is_not_followed(tmp_path):
         secrets_provider._read_secret_file(secrets_dir, secrets_dir / 'passwd')
 
 
+@pytest.mark.parametrize(
+    'open_beneath',
+    [
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(
+                not secrets_provider._OPEN_BENEATH, reason='requires O_NOFOLLOW and dir_fd support (POSIX)'
+            ),
+        ),
+        False,
+    ],
+)
+def test_secrets_read_secret_file(tmp_path, monkeypatch, open_beneath):
+    # without support, the resolved path is opened as is
+    monkeypatch.setattr(secrets_provider, '_OPEN_BENEATH', open_beneath)
+    secrets_dir = tmp_path / 'secrets'
+    secrets_dir.joinpath('sub').mkdir(parents=True)
+    secrets_dir.joinpath('sub', 'passwd').write_bytes(b'secret-value')
+
+    assert secrets_provider._read_secret_file(secrets_dir, secrets_dir / 'sub' / 'passwd') == b'secret-value'
+    assert secrets_provider._read_secret_file(secrets_dir, secrets_dir / 'sub' / 'passwd', 6) == b'secret'
+
+
+@pytest.mark.skipif(not hasattr(os, 'mkfifo'), reason='requires os.mkfifo (POSIX)')
+def test_secrets_read_secret_file_rejects_non_regular_file(tmp_path):
+    secrets_dir = tmp_path / 'secrets'
+    secrets_dir.mkdir()
+    # as if a FIFO had been swapped in for the file after it was checked
+    os.mkfifo(secrets_dir / 'passwd')
+
+    with pytest.raises(SettingsError, match='is not a regular file'):
+        secrets_provider._read_secret_file(secrets_dir, secrets_dir / 'passwd')
+
+
 def test_secrets_resolve_error_is_skipped(tmp_path, monkeypatch):
     secrets_dir = tmp_path / 'secrets'
     secrets_dir.mkdir()
