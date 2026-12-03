@@ -112,6 +112,10 @@ class GoogleSecretManagerMapping(Mapping[str, str | None]):
 
     @property
     def _secret_names(self) -> list[str]:
+        if not self._case_sensitive:
+            # List each secret once, under its lower-cased name, so a case variant can't
+            # override the secret chosen in `_select_case_insensitive_secret`.
+            return list(dict.fromkeys(name.lower() for name in self._secret_name_map))
         return list(self._secret_name_map.keys())
 
     def _secret_version_path(self, key: str, version: str = 'latest') -> str:

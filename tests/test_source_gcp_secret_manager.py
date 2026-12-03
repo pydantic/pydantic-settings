@@ -975,3 +975,57 @@ class TestGoogleSecretManagerSettingsSource:
         assert s.v1 == s.v2
         # One of them is definitely wrong (or both if overridden by something else, but here one wins)
         assert s.v1 != 'v1-val' or s.v2 != 'v2-val'
+
+    def test_case_insensitive_iteration_lists_each_secret_once(self, mock_secret_client_factory):
+        client = mock_secret_client_factory(
+            [
+                {'name': 'database__password', 'value': 'operator'},
+                {'name': 'database__PASSWORD', 'value': 'attacker'},
+                {'name': 'Other', 'value': 'other'},
+            ]
+        )
+        mapping = GoogleSecretManagerMapping(client, project_id='test-project', case_sensitive=False)
+
+        with pytest.warns(UserWarning, match="Using 'database__password'"):
+            assert list(mapping) == ['database__password', 'other']
+        assert len(mapping) == 2
+        assert dict(mapping) == {'database__password': 'operator', 'other': 'other'}
+
+    def test_case_insensitive_nested_case_variant_does_not_override(self, mock_secret_client_factory):
+        # Secret Manager lists newest first, so the older variant comes last.
+        client = mock_secret_client_factory(
+            [
+                {'name': 'database__password', 'value': 'operator'},
+                {'name': 'database__PASSWORD', 'value': 'attacker'},
+                {'name': 'database__pool__size', 'value': '5'},
+                {'name': 'database__POOL__timeout', 'value': '30'},
+            ]
+        )
+
+        class Pool(BaseModel):
+            size: int = 1
+            timeout: int = 10
+
+        class Database(BaseModel):
+            password: str
+            pool: Pool = Pool()
+
+        class Settings(BaseSettings):
+            model_config = SettingsConfigDict(case_sensitive=False, env_nested_delimiter='__')
+            database: Database
+
+            @classmethod
+            def settings_customise_sources(
+                cls,
+                settings_cls: type[BaseSettings],
+                init_settings: PydanticBaseSettingsSource,
+                env_settings: PydanticBaseSettingsSource,
+                dotenv_settings: PydanticBaseSettingsSource,
+                file_secret_settings: PydanticBaseSettingsSource,
+            ) -> tuple[PydanticBaseSettingsSource, ...]:
+                return (GoogleSecretManagerSettingsSource(settings_cls, secret_client=client, case_sensitive=False),)
+
+        with pytest.warns(UserWarning, match="Using 'database__password'"):
+            s = Settings()
+        assert s.database.password == 'operator'
+        assert s.database.pool == Pool(size=5, timeout=30)
