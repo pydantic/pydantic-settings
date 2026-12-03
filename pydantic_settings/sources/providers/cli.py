@@ -510,6 +510,8 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             env_parse_enums=True,
             env_prefix=self.cli_prefix,
             case_sensitive=case_sensitive,
+            # An explicitly empty CLI argument is a value, not an unset one.
+            env_ignore_empty=False,
             env_nested_max_split=0,
             _init_state=_init_state,
         )

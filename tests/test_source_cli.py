@@ -2463,6 +2463,20 @@ def test_cli_variadic_named_arg_no_decode_no_values(env):
     assert CliApp.run(Settings, cli_args=['--param']).model_dump() == {'param': []}
 
 
+def test_cli_empty_arg_env_ignore_empty(env):
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_ignore_empty=True)
+        proxy: str = 'default'
+
+    env.set('PROXY', 'http://proxy.example:3128')
+    # env_ignore_empty applies to environment variables, not to an explicitly empty CLI argument.
+    assert CliApp.run(Settings, cli_args=['--proxy', '']).proxy == ''
+    assert CliApp.run(Settings, cli_args=['--proxy=']).proxy == ''
+    assert CliApp.run(Settings, cli_args=[]).proxy == 'http://proxy.example:3128'
+    env.set('PROXY', '')
+    assert CliApp.run(Settings, cli_args=[]).proxy == 'default'
+
+
 def test_cli_variadic_named_with_positional():
     class Settings(BaseSettings):
         model_config = SettingsConfigDict(cli_parse_args=True)
