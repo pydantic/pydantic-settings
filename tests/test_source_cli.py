@@ -450,6 +450,22 @@ def test_cli_alias_nested_arg(capsys, monkeypatch, avoid_json):
     assert CliApp.run(Cfg, cli_args=serialized_cli_args).model_dump() == cfg.model_dump()
 
 
+def test_cli_alias_nested_arg_json_injection():
+    class Account(BaseModel):
+        name: str = Field(validation_alias=AliasPath('names', 0))
+        is_admin: bool = False
+
+    class Cfg(BaseSettings):
+        account: Account
+
+    assert CliApp.run(Cfg, cli_args=['--account.names=bob']).model_dump() == {
+        'account': {'name': 'bob', 'is_admin': False}
+    }
+    # The value must not be able to close its JSON array and add sibling keys to the parent object.
+    with pytest.raises(SettingsError, match=re.escape('Parsing error encountered for account.names')):
+        CliApp.run(Cfg, cli_args=['--account.names=bob"], "is_admin": true, "names": ["bob'])
+
+
 def test_cli_alias_exceptions(capsys, monkeypatch):
     with pytest.raises(SettingsError, match=re.escape('subcommand argument BadCliSubCommand.foo has multiple aliases')):
 
@@ -2445,6 +2461,20 @@ def test_cli_variadic_named_arg_no_decode_no_values(env):
     # The explicit CLI flag must still win over an environment variable.
     env.set('PARAM', 'x')
     assert CliApp.run(Settings, cli_args=['--param']).model_dump() == {'param': []}
+
+
+def test_cli_empty_arg_env_ignore_empty(env):
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_ignore_empty=True)
+        proxy: str = 'default'
+
+    env.set('PROXY', 'http://proxy.example:3128')
+    # env_ignore_empty applies to environment variables, not to an explicitly empty CLI argument.
+    assert CliApp.run(Settings, cli_args=['--proxy', '']).proxy == ''
+    assert CliApp.run(Settings, cli_args=['--proxy=']).proxy == ''
+    assert CliApp.run(Settings, cli_args=[]).proxy == 'http://proxy.example:3128'
+    env.set('PROXY', '')
+    assert CliApp.run(Settings, cli_args=[]).proxy == 'default'
 
 
 def test_cli_variadic_named_with_positional():
@@ -5388,6 +5418,29 @@ def test_cli_app_run_subcommand_underscore_field_name():
     }
 
 
+@pytest.mark.parametrize('base', [BaseModel, 'dataclass'])
+def test_cli_app_run_nested_default_not_overridden_by_env(env, base):
+    class Tls(BaseModel):
+        verify: bool = True
+
+    if base == 'dataclass':
+
+        @pydantic_dataclasses.dataclass
+        class Cmd:
+            tls: Tls = Field(Tls())
+
+    else:
+
+        class Cmd(BaseModel):
+            tls: Tls = Tls()
+
+    env.set('tls', '{"verify": false}')
+    assert CliApp.run(Cmd, cli_args=[]).tls.verify is False
+    # A CLI or init value equal to the nested default must still win over the environment.
+    assert CliApp.run(Cmd, cli_args=['--tls.verify']).tls.verify is True
+    assert CliApp.run(Cmd, cli_args=[], tls={'verify': True}).tls.verify is True
+
+
 def test_cli_app_run_base_model_aliases():
     class Cmd(BaseModel):
         plain: str
@@ -5481,6 +5534,19 @@ def test_cli_app_run_dataclass_validate_by_alias_false():
         name: str = Field(alias='nameAlias')
 
     assert CliApp.run(Cmd, cli_args=['--name=a']).name == 'a'
+
+
+def test_cli_app_run_dataclass_hide_input_in_errors():
+    class Registry(BaseModel):
+        password: SecretStr = Field(min_length=20)
+
+    @pydantic_dataclasses.dataclass(config=ConfigDict(hide_input_in_errors=True))
+    class Cmd:
+        registry: Registry
+
+    with pytest.raises(ValidationError) as exc_info:
+        CliApp.run(Cmd, cli_args=['--registry.password', 'hunter2'])
+    assert 'hunter2' not in str(exc_info.value)
 
 
 def test_cli_app_run_base_model_alias_choices():
