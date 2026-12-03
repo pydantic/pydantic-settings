@@ -3444,6 +3444,26 @@ def test_secrets_case_insensitive(tmp_path):
     assert settings == {'secret_var': 'foo_env_value_str'}
 
 
+@pytest.mark.parametrize('names', [['MY_SECRET', 'my_secret'], ['my_secret', 'MY_SECRET']])
+def test_secrets_find_case_path_prefers_exact_name(tmp_path, monkeypatch, names):
+    monkeypatch.setattr(Path, 'iterdir', lambda self: iter([self / n for n in names]))
+
+    found = SecretsSettingsSource.find_case_path(tmp_path, 'my_secret', False)
+    assert found == tmp_path / 'my_secret'
+
+
+def test_secrets_find_case_path_case_insensitive_fallback(tmp_path, monkeypatch):
+    names = ['OTHER', 'My_Secret', 'MY_SECRET']
+    monkeypatch.setattr(Path, 'iterdir', lambda self: iter([self / n for n in names]))
+
+    assert SecretsSettingsSource.find_case_path(tmp_path, 'my_secret', False) == tmp_path / 'My_Secret'
+    assert SecretsSettingsSource.find_case_path(tmp_path, 'my_secret', True) is None
+
+
+def test_secrets_find_case_path_not_found(tmp_path):
+    assert SecretsSettingsSource.find_case_path(tmp_path, 'my_secret', False) is None
+
+
 def test_secrets_path_url(tmp_path):
     (tmp_path / 'foo').write_text('http://www.example.com')
     (tmp_path / 'bar').write_text('snap')

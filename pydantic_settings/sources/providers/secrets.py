@@ -89,6 +89,7 @@ class SecretsSettingsSource(PydanticBaseEnvSettingsSource):
     def find_case_path(cls, dir_path: Path, file_name: str, case_sensitive: bool) -> Path | None:
         """
         Find a file within path's directory matching filename, optionally ignoring case.
+        An exact match is preferred over a case-insensitive one.
 
         Args:
             dir_path: Directory path.
@@ -98,10 +99,13 @@ class SecretsSettingsSource(PydanticBaseEnvSettingsSource):
         Returns:
             Whether file path or `None` if file does not exist in directory.
         """
+        case_match: Path | None = None
         for f in dir_path.iterdir():
-            if f.name == file_name or (not case_sensitive and f.name.lower() == file_name.lower()):
+            if f.name == file_name:
                 return f
-        return None
+            if case_match is None and not case_sensitive and f.name.lower() == file_name.lower():
+                case_match = f
+        return case_match
 
     def get_field_value(self, field: FieldInfo, field_name: str) -> tuple[Any, str, bool]:
         """
