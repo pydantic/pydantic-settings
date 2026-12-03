@@ -4,7 +4,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from pydantic_settings import (
     BaseSettings,
@@ -239,6 +239,67 @@ def test_prefix(conf: SettingsConfigDict, secrets, env, tmp_files):
         'app_key': 'secret1',
         'db': {'user': 'user', 'passwd': 'secret2'},
     }
+
+
+class LlmSettings(BaseModel):
+    llm_provider: str | None = None
+
+
+class RuntimeOptionsSettings(BaseSettings):
+    port: str | None = None
+    host: str | None = Field(None, validation_alias='HostAlias')
+    generation: LlmSettings | None = None
+
+    @classmethod
+    def settings_customise_sources(
+        cls, settings_cls, init_settings, env_settings, dotenv_settings, file_secret_settings
+    ):
+        return (NestedSecretsSettingsSource(file_secret_settings),)
+
+
+@pytest.mark.parametrize(
+    'conf,init_kwargs,secrets,expected',
+    (
+        (
+            {'env_prefix': 'DB_'},
+            {'_env_prefix': 'ADMIN_DB_'},
+            {'DB_port': 'class-prefix', 'ADMIN_DB_port': 'runtime-prefix'},
+            {'port': 'runtime-prefix', 'host': None, 'generation': None},
+        ),
+        (
+            {'env_prefix': 'DB_', 'env_prefix_target': 'variable'},
+            {'_env_prefix_target': 'all'},
+            {'HostAlias': 'unprefixed', 'DB_HostAlias': 'prefixed'},
+            {'port': None, 'host': 'prefixed', 'generation': None},
+        ),
+        (
+            {},
+            {'_case_sensitive': True},
+            {'hostalias': 'wrong-case'},
+            {'port': None, 'host': None, 'generation': None},
+        ),
+        (
+            {},
+            {'_env_nested_delimiter': '__'},
+            {'generation__llm_provider': 'nested'},
+            {'port': None, 'host': None, 'generation': {'llm_provider': 'nested'}},
+        ),
+        (
+            {'env_nested_delimiter': '_'},
+            {'_env_nested_max_split': 1},
+            {'generation_llm_provider': 'split-once'},
+            {'port': None, 'host': None, 'generation': {'llm_provider': 'split-once'}},
+        ),
+    ),
+)
+def test_runtime_options_of_wrapped_source_are_used(conf, init_kwargs, secrets, expected, tmp_files):
+    """Options passed at instantiation reach the wrapped source, and take precedence over model_config."""
+    tmp_files.write(secrets)
+
+    class Settings(RuntimeOptionsSettings):
+        model_config = SettingsConfigDict(secrets_dir=tmp_files.basedir, **conf)
+
+    assert Settings(**init_kwargs).model_dump() == expected
 
 
 def test_subdir(env, tmp_files):

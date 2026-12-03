@@ -40,6 +40,8 @@ class SecretsSettingsSource(PydanticBaseEnvSettingsSource):
         env_parse_none_str: str | None = None,
         env_parse_enums: bool | None = None,
         _init_state: InitState | None = None,
+        env_nested_delimiter: str | None = None,
+        env_nested_max_split: int | None = None,
     ) -> None:
         super().__init__(
             settings_cls,
@@ -52,6 +54,9 @@ class SecretsSettingsSource(PydanticBaseEnvSettingsSource):
             _init_state,
         )
         self.secrets_dir = _resolve_setting(secrets_dir, self.config, 'secrets_dir')
+        # not used by this source, but kept for sources that wrap it, like NestedSecretsSettingsSource
+        self.env_nested_delimiter = _resolve_setting(env_nested_delimiter, self.config, 'env_nested_delimiter')
+        self.env_nested_max_split = _resolve_setting(env_nested_max_split, self.config, 'env_nested_max_split')
 
     def __call__(self) -> dict[str, Any]:
         """

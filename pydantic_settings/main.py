@@ -477,6 +477,8 @@ class BaseSettings(BaseModel):
             env_prefix=env_prefix,
             env_prefix_target=env_prefix_target,
             _init_state=dotenv_settings._init_state,
+            env_nested_delimiter=env_nested_delimiter,
+            env_nested_max_split=env_nested_max_split,
         )
         # Provide a hook to set built-in sources priority and add / remove sources
         sources = cls.settings_customise_sources(

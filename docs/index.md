@@ -2656,6 +2656,10 @@ class Settings(BaseSettings):
     `SecretsSettingsSource` ignores them. Setting one of them without configuring the source raises a
     `UserWarning` telling you it will be ignored.
 
+The `env_prefix`, `env_prefix_target`, `case_sensitive`, `env_nested_delimiter` and `env_nested_max_split` options
+that the `secrets_*` options below default to are taken from the wrapped `SecretsSettingsSource`, so values passed at
+instantiation, such as `Settings(_env_prefix='ADMIN_')`, apply to `NestedSecretsSettingsSource` too.
+
 #### secrets_dir
 
 Path to secrets directory, same as `SecretsSettingsSource.secrets_dir`. If `list`, the last match wins.

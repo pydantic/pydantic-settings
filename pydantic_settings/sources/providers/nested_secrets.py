@@ -45,7 +45,8 @@ class NestedSecretsSettingsSource(EnvSettingsSource):
             'settings_cls',
             file_secret_settings,  # type: ignore[arg-type]
         )
-        # config options
+        # config options, the wrapped source's (which include those passed to Settings()) taking
+        # precedence over model_config
         conf = settings_cls.model_config
         self.secrets_dir: PathType | None = first_not_none(
             secrets_dir,
@@ -68,6 +69,7 @@ class NestedSecretsSettingsSource(EnvSettingsSource):
             secrets_case_sensitive,
             conf.get('secrets_case_sensitive'),
             case_sensitive,
+            getattr(file_secret_settings, 'case_sensitive', None),
             conf.get('case_sensitive'),
             False,
         )
@@ -75,6 +77,7 @@ class NestedSecretsSettingsSource(EnvSettingsSource):
             secrets_prefix,
             conf.get('secrets_prefix'),
             env_prefix,
+            getattr(file_secret_settings, 'env_prefix', None),
             conf.get('env_prefix'),
             '',
         )
@@ -83,6 +86,7 @@ class NestedSecretsSettingsSource(EnvSettingsSource):
         self.secrets_nested_delimiter: str | None = first_not_none(
             secrets_nested_delimiter,
             conf.get('secrets_nested_delimiter'),
+            getattr(file_secret_settings, 'env_nested_delimiter', None),
             conf.get('env_nested_delimiter'),
         )
         self.secrets_nested_subdir: bool = first_not_none(
@@ -106,7 +110,9 @@ class NestedSecretsSettingsSource(EnvSettingsSource):
             settings_cls,
             case_sensitive=self.case_sensitive,
             env_prefix=self.secrets_prefix,
+            env_prefix_target=getattr(file_secret_settings, 'env_prefix_target', None),
             env_nested_delimiter=self.secrets_nested_delimiter,
+            env_nested_max_split=getattr(file_secret_settings, 'env_nested_max_split', None),
             env_ignore_empty=False,  # match SecretsSettingsSource behaviour
             env_parse_enums=True,  # we can pass everything here, it will still behave as "True"
             env_parse_none_str=None,  # match SecretsSettingsSource behaviour
