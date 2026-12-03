@@ -234,6 +234,17 @@ class GoogleSecretManagerSettingsSource(EnvSettingsSource):
         # __init__ is past; subsequent _load_env_vars() calls may now resolve the project.
         self._env_vars_loaded = True
 
+    def _declared_env_name(self, field_key: str, env_name: str) -> str:
+        """Return `env_name` as declared on the field, before `_extract_field_info` lower-cased it.
+
+        Looking secrets up by the declared spelling lets an exactly named secret win over its
+        case variants when case-insensitive; the mapping falls back to those otherwise.
+        """
+        if self.case_sensitive:
+            return env_name
+        prefixed_name = self.env_prefix + field_key
+        return prefixed_name if prefixed_name.lower() == env_name else field_key
+
     def get_field_value(self, field: FieldInfo, field_name: str) -> tuple[Any, str, bool]:
         """Override get_field_value to get the secret value from GCP Secret Manager.
         Look for a SecretVersion metadata field to specify a particular SecretVersion.
@@ -249,19 +260,22 @@ class GoogleSecretManagerSettingsSource(EnvSettingsSource):
         """
 
         secret_version = next((m.version for m in field.metadata if isinstance(m, SecretVersion)), None)
+        field_info = [
+            (field_key, self._declared_env_name(field_key, env_name), value_is_complex)
+            for field_key, env_name, value_is_complex in self._extract_field_info(field, field_name)
+        ]
 
         # If a secret version is specified, try to get that specific version of the secret from
         # GCP Secret Manager via the GoogleSecretManagerMapping. This allows different versions
         # of the same secret name to be retrieved independently and cached in the GoogleSecretManagerMapping
         if secret_version and isinstance(self.env_vars, GoogleSecretManagerMapping):
-            for field_key, env_name, value_is_complex in self._extract_field_info(field, field_name):
+            for field_key, env_name, value_is_complex in field_info:
                 if self.case_sensitive:
                     gcp_secret_name: str | None = env_name
                 else:
+                    # Prefer the exactly named secret over its case variants.
                     gcp_secret_name = self.env_vars._secret_name_map.get(env_name)
-                    if gcp_secret_name is None:  # pragma: no cover
-                        # Unreachable in practice: `_extract_field_info` already lower-cases
-                        # `env_name` when case-insensitive. Kept as a defensive fallback.
+                    if gcp_secret_name is None:
                         gcp_secret_name = self.env_vars._secret_name_map.get(env_name.lower())
 
                 if gcp_secret_name:
@@ -277,7 +291,12 @@ class GoogleSecretManagerSettingsSource(EnvSettingsSource):
             # as that would be incorrect. We return None to indicate the value was not found.
             return None, field_name, False
 
-        val, key, is_complex = super().get_field_value(field, field_name)
+        val: str | None = None
+        # `key` and `is_complex` are deliberately read after the loop, as in `EnvSettingsSource`.
+        for key, env_name, is_complex in field_info:  # noqa: B007
+            val = self.env_vars.get(env_name)
+            if val is not None:
+                break
 
         # If validation by name is enabled, we need to return the field_name as the key
         # without this being enabled, you cannot load two secrets with the same name but different versions
