@@ -9,7 +9,7 @@ from pydantic.fields import FieldInfo
 
 from ...exceptions import SettingsError
 from ..types import SecretVersion
-from ..utils import InitState, _parse_env_none_str, _validate_by_name_enabled
+from ..utils import InitState, _get_field_metadata, _parse_env_none_str, _validate_by_name_enabled
 from .env import EnvSettingsSource
 
 if TYPE_CHECKING:
@@ -282,7 +282,7 @@ class GoogleSecretManagerSettingsSource(EnvSettingsSource):
             configuration).
         """
 
-        secret_version = next((m.version for m in field.metadata if isinstance(m, SecretVersion)), None)
+        secret_version = next((m.version for m in _get_field_metadata(field) if isinstance(m, SecretVersion)), None)
         field_info = [
             (field_key, self._declared_env_name(field_key, env_name), value_is_complex)
             for field_key, env_name, value_is_complex in self._extract_field_info(field, field_name)
