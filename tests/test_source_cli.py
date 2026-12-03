@@ -450,6 +450,22 @@ def test_cli_alias_nested_arg(capsys, monkeypatch, avoid_json):
     assert CliApp.run(Cfg, cli_args=serialized_cli_args).model_dump() == cfg.model_dump()
 
 
+def test_cli_alias_nested_arg_json_injection():
+    class Account(BaseModel):
+        name: str = Field(validation_alias=AliasPath('names', 0))
+        is_admin: bool = False
+
+    class Cfg(BaseSettings):
+        account: Account
+
+    assert CliApp.run(Cfg, cli_args=['--account.names=bob']).model_dump() == {
+        'account': {'name': 'bob', 'is_admin': False}
+    }
+    # The value must not be able to close its JSON array and add sibling keys to the parent object.
+    with pytest.raises(SettingsError, match=re.escape('Parsing error encountered for account.names')):
+        CliApp.run(Cfg, cli_args=['--account.names=bob"], "is_admin": true, "names": ["bob'])
+
+
 def test_cli_alias_exceptions(capsys, monkeypatch):
     with pytest.raises(SettingsError, match=re.escape('subcommand argument BadCliSubCommand.foo has multiple aliases')):
 

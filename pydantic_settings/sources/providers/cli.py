@@ -742,7 +742,14 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         if arg.is_alias_path_only and arg.arg_prefix.endswith('.'):
             del parsed_args[field_name]
             nested_dest = arg.arg_prefix[:-1]
-            nested_val = f'"{arg.preferred_alias}": {self._merge_parsed_list(val, field_name)}'
+            merged_val = self._merge_parsed_list(val, field_name)
+            try:
+                # Only splice in one complete JSON value, so it cannot close itself early and inject sibling keys
+                # into the parent object. The original text is kept to preserve number precision.
+                json.loads(merged_val)
+            except ValueError as e:
+                raise SettingsError(f'Parsing error encountered for {field_name}: {e}') from e
+            nested_val = f'{json.dumps(arg.preferred_alias)}: {merged_val}'
             parsed_args[nested_dest] = (
                 f'{{{nested_val}}}'
                 if nested_dest not in parsed_args
