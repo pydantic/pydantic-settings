@@ -2685,6 +2685,7 @@ which loads all potential secrets on initialization. This could lead to `MemoryE
 a large file under `secrets_dir`.
 
 If multiple `secrets_dir` passed, the limit applies to each directory independently.
+It is checked before loading and again on the bytes read, so files that grow in between cannot exceed it.
 
 Symbolic links are followed only while they stay inside `secrets_dir`, and a directory reached through several
 links is loaded under each of its names. Hidden entries (names starting with `.`) are skipped. The walk also stops

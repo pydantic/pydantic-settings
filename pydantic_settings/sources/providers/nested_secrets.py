@@ -127,7 +127,7 @@ class NestedSecretsSettingsSource(EnvSettingsSource):
         # ``TOKEN`` could not displace an earlier ``token`` once names are case-folded.
         secrets: dict[str, str | None] = {}
         for path in self.secrets_paths:
-            secrets.update(self._parse_env_vars(self.load_secrets(path)))
+            secrets.update(self._parse_env_vars(self.load_secrets(path, self.secrets_dir_max_size)))
         return secrets
 
     def validate_secrets_path(self, path: Path) -> None:
@@ -212,11 +212,19 @@ class NestedSecretsSettingsSource(EnvSettingsSource):
         yield from walk(path, frozenset({path}))
 
     @classmethod
-    def load_secrets(cls, path: Path) -> dict[str, str]:
-        return {
-            str(entry.relative_to(path)): _decode_secret(_read_secret_file(path, resolved)).strip()
-            for entry, resolved in cls._iter_secret_files(path)
-        }
+    def load_secrets(cls, path: Path, max_size: int | None = None) -> dict[str, str]:
+        # ``max_size`` is enforced on the bytes actually read: files can change after
+        # ``validate_secrets_path`` measured them.
+        secrets: dict[str, str] = {}
+        remaining = max_size
+        for entry, resolved in cls._iter_secret_files(path):
+            data = _read_secret_file(path, resolved, -1 if remaining is None else remaining + 1)
+            if remaining is not None:
+                remaining -= len(data)
+                if remaining < 0:
+                    raise SettingsError(f'secrets_dir size is above {max_size} bytes')
+            secrets[str(entry.relative_to(path))] = _decode_secret(data).strip()
+        return secrets
 
     def __repr__(self) -> str:
         return f'NestedSecretsSettingsSource(secrets_dir={self.secrets_dir!r})'

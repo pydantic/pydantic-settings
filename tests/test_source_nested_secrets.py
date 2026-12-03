@@ -412,6 +412,26 @@ def test_cyclic_symlink_does_not_inflate_size(env, tmp_path):
     }
 
 
+def test_file_grown_after_size_check_exceeds_max_size(env, tmp_path, monkeypatch):
+    """The size limit is enforced on the bytes read, not only on the sizes measured beforehand."""
+    env.set('DB__USER', 'user')
+    tmp_path.joinpath('app_key').write_text('small')
+    real_validate = NestedSecretsSettingsSource.validate_secrets_path
+
+    def validate_then_grow(self, path):
+        real_validate(self, path)
+        # the file grows between the size check and the load
+        tmp_path.joinpath('app_key').write_text('S' * 512)
+
+    monkeypatch.setattr(NestedSecretsSettingsSource, 'validate_secrets_path', validate_then_grow)
+
+    class Settings(AppSettings):
+        model_config = SettingsConfigDict(secrets_dir=tmp_path, secrets_dir_max_size=100)
+
+    with pytest.raises(SettingsError, match='secrets_dir size is above 100 bytes'):
+        Settings()
+
+
 def test_symlinked_dir_escaping_secrets_dir_is_not_walked(tmp_path):
     """A symlinked directory pointing outside ``secrets_dir`` must not be traversed.
 
