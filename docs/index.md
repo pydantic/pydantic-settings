@@ -2407,8 +2407,8 @@ class Settings(BaseSettings):
 If any of `secrets_dir` is missing, it is ignored, and warning is shown. If any of `secrets_dir` is a file, error is raised.
 
 A secret file that is a symbolic link is read only if it resolves to a file inside its `secrets_dir`, as in the
-Kubernetes secret volume layout (`passwd` linking to `..data/passwd`). A link that resolves outside `secrets_dir` is
-skipped with a warning.
+Kubernetes secret volume layout (`passwd` linking to `..data/passwd`). A link that resolves outside `secrets_dir`, or
+that cannot be fully resolved, is skipped with a warning. The file is read from its resolved location.
 
 
 ### Use Case: Docker Secrets
@@ -2646,6 +2646,10 @@ class Settings(BaseSettings):
     `SecretsSettingsSource` ignores them. Setting one of them without configuring the source raises a
     `UserWarning` telling you it will be ignored.
 
+The `env_prefix`, `env_prefix_target`, `case_sensitive`, `env_nested_delimiter` and `env_nested_max_split` options
+that the `secrets_*` options below default to are taken from the wrapped `SecretsSettingsSource`, so values passed at
+instantiation, such as `Settings(_env_prefix='ADMIN_')`, apply to `NestedSecretsSettingsSource` too.
+
 #### secrets_dir
 
 Path to secrets directory, same as `SecretsSettingsSource.secrets_dir`. If `list`, the last match wins.
@@ -2675,11 +2679,13 @@ which loads all potential secrets on initialization. This could lead to `MemoryE
 a large file under `secrets_dir`.
 
 If multiple `secrets_dir` passed, the limit applies to each directory independently.
+It is checked before loading and again on the bytes read, so files that grow in between cannot exceed it.
 
 Symbolic links are followed only while they stay inside `secrets_dir`, and a directory reached through several
 links is loaded under each of its names. Hidden entries (names starting with `.`) are skipped. The walk also stops
-with a `SettingsError` after `SECRETS_DIR_MAX_ENTRIES` (10,000) entries, so a tree of repeated links cannot make
-loading hang.
+with a `SettingsError` after `SECRETS_DIR_MAX_ENTRIES` (10,000) entries, hidden ones included, so a tree of repeated
+links cannot make loading hang. An entry the operating system cannot open, such as a chain of more links than it
+follows, is skipped.
 
 #### secrets_case_sensitive
 

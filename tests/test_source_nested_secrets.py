@@ -4,7 +4,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from pydantic_settings import (
     BaseSettings,
@@ -210,6 +210,67 @@ def test_prefix(conf: SettingsConfigDict, secrets, env, tmp_files):
     }
 
 
+class LlmSettings(BaseModel):
+    llm_provider: str | None = None
+
+
+class RuntimeOptionsSettings(BaseSettings):
+    port: str | None = None
+    host: str | None = Field(None, validation_alias='HostAlias')
+    generation: LlmSettings | None = None
+
+    @classmethod
+    def settings_customise_sources(
+        cls, settings_cls, init_settings, env_settings, dotenv_settings, file_secret_settings
+    ):
+        return (NestedSecretsSettingsSource(file_secret_settings),)
+
+
+@pytest.mark.parametrize(
+    'conf,init_kwargs,secrets,expected',
+    (
+        (
+            {'env_prefix': 'DB_'},
+            {'_env_prefix': 'ADMIN_DB_'},
+            {'DB_port': 'class-prefix', 'ADMIN_DB_port': 'runtime-prefix'},
+            {'port': 'runtime-prefix', 'host': None, 'generation': None},
+        ),
+        (
+            {'env_prefix': 'DB_', 'env_prefix_target': 'variable'},
+            {'_env_prefix_target': 'all'},
+            {'HostAlias': 'unprefixed', 'DB_HostAlias': 'prefixed'},
+            {'port': None, 'host': 'prefixed', 'generation': None},
+        ),
+        (
+            {},
+            {'_case_sensitive': True},
+            {'hostalias': 'wrong-case'},
+            {'port': None, 'host': None, 'generation': None},
+        ),
+        (
+            {},
+            {'_env_nested_delimiter': '__'},
+            {'generation__llm_provider': 'nested'},
+            {'port': None, 'host': None, 'generation': {'llm_provider': 'nested'}},
+        ),
+        (
+            {'env_nested_delimiter': '_'},
+            {'_env_nested_max_split': 1},
+            {'generation_llm_provider': 'split-once'},
+            {'port': None, 'host': None, 'generation': {'llm_provider': 'split-once'}},
+        ),
+    ),
+)
+def test_runtime_options_of_wrapped_source_are_used(conf, init_kwargs, secrets, expected, tmp_files):
+    """Options passed at instantiation reach the wrapped source, and take precedence over model_config."""
+    tmp_files.write(secrets)
+
+    class Settings(RuntimeOptionsSettings):
+        model_config = SettingsConfigDict(secrets_dir=tmp_files.basedir, **conf)
+
+    assert Settings(**init_kwargs).model_dump() == expected
+
+
 def test_subdir(env, tmp_files):
     env.set('DB__USER', 'user')
     tmp_files.write(
@@ -381,6 +442,26 @@ def test_cyclic_symlink_does_not_inflate_size(env, tmp_path):
     }
 
 
+def test_file_grown_after_size_check_exceeds_max_size(env, tmp_path, monkeypatch):
+    """The size limit is enforced on the bytes read, not only on the sizes measured beforehand."""
+    env.set('DB__USER', 'user')
+    tmp_path.joinpath('app_key').write_text('small')
+    real_validate = NestedSecretsSettingsSource.validate_secrets_path
+
+    def validate_then_grow(self, path):
+        real_validate(self, path)
+        # the file grows between the size check and the load
+        tmp_path.joinpath('app_key').write_text('S' * 512)
+
+    monkeypatch.setattr(NestedSecretsSettingsSource, 'validate_secrets_path', validate_then_grow)
+
+    class Settings(AppSettings):
+        model_config = SettingsConfigDict(secrets_dir=tmp_path, secrets_dir_max_size=100)
+
+    with pytest.raises(SettingsError, match='secrets_dir size is above 100 bytes'):
+        Settings()
+
+
 def test_symlinked_dir_escaping_secrets_dir_is_not_walked(tmp_path):
     """A symlinked directory pointing outside ``secrets_dir`` must not be traversed.
 
@@ -410,7 +491,7 @@ def test_symlinked_dir_escaping_secrets_dir_is_not_walked(tmp_path):
         files = list(NestedSecretsSettingsSource._iter_secret_files(resolved_secrets))
 
     # only the in-tree file is yielded, and nothing outside secrets_dir is walked
-    assert [f.name for f in files] == ['legit']
+    assert [f.name for f, _ in files] == ['legit']
     assert all(d == resolved_secrets or resolved_secrets in d.parents for d in walked), walked
 
 
@@ -488,6 +569,37 @@ def test_symlink_loop_entry_is_skipped(tmp_path):
     assert NestedSecretsSettingsSource.load_secrets(tmp_path.resolve()) == {'token': 'secret'}
 
 
+def test_unresolvable_symlink_escaping_secrets_dir_is_skipped(tmp_path, plant_unresolvable_link):
+    # long enough that the planted link's target passes through a path longer than PATH_MAX
+    secrets_dir = tmp_path / ('s' * 150)
+    secrets_dir.mkdir()
+    plant_unresolvable_link(secrets_dir, 'app_key')
+
+    assert NestedSecretsSettingsSource.load_secrets(secrets_dir.resolve()) == {'decoy': 'decoy-value'}
+
+
+def test_load_secrets_reads_the_resolved_file(tmp_path, monkeypatch):
+    secrets_dir = tmp_path.resolve()
+    file_path = secrets_dir / 'app_key'
+    file_path.write_text('unchecked-value')
+    checked_path = secrets_dir / 'checked'
+    checked_path.write_text('checked-value')
+    orig_resolve = Path.resolve
+
+    def mock_resolve(self, *args, **kwargs):
+        if self == file_path:
+            return orig_resolve(checked_path, *args, **kwargs)
+        return orig_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'resolve', mock_resolve)
+
+    # the file whose location was checked is the one that is read
+    assert NestedSecretsSettingsSource.load_secrets(secrets_dir) == {
+        'app_key': 'checked-value',
+        'checked': 'checked-value',
+    }
+
+
 def test_repeated_links_do_not_walk_unbounded(tmp_path, monkeypatch):
     """Each level links twice to the next one, so the number of paths doubles per level.
 
@@ -504,6 +616,32 @@ def test_repeated_links_do_not_walk_unbounded(tmp_path, monkeypatch):
 
     with pytest.raises(SettingsError, match='secrets_dir has more than 100 entries'):
         NestedSecretsSettingsSource.load_secrets(tmp_path.resolve())
+
+
+def test_hidden_entries_count_towards_max_entries(tmp_path, monkeypatch):
+    """A directory holding only hidden names, reached through several links, is listed under each of them."""
+    monkeypatch.setattr(nested_secrets, 'SECRETS_DIR_MAX_ENTRIES', 100)
+    tmp_path.joinpath('h').mkdir()
+    for i in range(30):
+        tmp_path.joinpath('h', f'.{i}').write_text('')
+    for i in range(5):
+        tmp_path.joinpath(f'l{i}').symlink_to('h', target_is_directory=True)
+
+    with pytest.raises(SettingsError, match='secrets_dir has more than 100 entries'):
+        NestedSecretsSettingsSource.load_secrets(tmp_path.resolve())
+
+
+def test_link_chain_longer_than_the_os_follows_is_skipped(tmp_path):
+    """``Path.resolve()`` follows any number of links, so an entry the OS cannot open is skipped before it."""
+    tmp_path.joinpath('.chain').mkdir()
+    tmp_path.joinpath('.chain', 'target').write_text('secret')
+    # longer than the OS limit on links followed in one lookup (40 on Linux, 32 on macOS, 63 on Windows)
+    hops = 100
+    for i in range(hops):
+        tmp_path.joinpath('.chain', f'c{i}').symlink_to(f'c{i + 1}' if i + 1 < hops else 'target')
+    tmp_path.joinpath('app_key').symlink_to(Path('.chain', 'c0'))
+
+    assert NestedSecretsSettingsSource.load_secrets(tmp_path.resolve()) == {}
 
 
 @pytest.mark.parametrize(
