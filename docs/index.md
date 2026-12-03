@@ -2689,8 +2689,9 @@ It is checked before loading and again on the bytes read, so files that grow in 
 
 Symbolic links are followed only while they stay inside `secrets_dir`, and a directory reached through several
 links is loaded under each of its names. Hidden entries (names starting with `.`) are skipped. The walk also stops
-with a `SettingsError` after `SECRETS_DIR_MAX_ENTRIES` (10,000) entries, so a tree of repeated links cannot make
-loading hang.
+with a `SettingsError` after `SECRETS_DIR_MAX_ENTRIES` (10,000) entries, hidden ones included, so a tree of repeated
+links cannot make loading hang. An entry the operating system cannot open, such as a chain of more links than it
+follows, is skipped.
 
 #### secrets_case_sensitive
 

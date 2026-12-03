@@ -588,6 +588,32 @@ def test_repeated_links_do_not_walk_unbounded(tmp_path, monkeypatch):
         NestedSecretsSettingsSource.load_secrets(tmp_path.resolve())
 
 
+def test_hidden_entries_count_towards_max_entries(tmp_path, monkeypatch):
+    """A directory holding only hidden names, reached through several links, is listed under each of them."""
+    monkeypatch.setattr(nested_secrets, 'SECRETS_DIR_MAX_ENTRIES', 100)
+    tmp_path.joinpath('h').mkdir()
+    for i in range(30):
+        tmp_path.joinpath('h', f'.{i}').write_text('')
+    for i in range(5):
+        tmp_path.joinpath(f'l{i}').symlink_to('h', target_is_directory=True)
+
+    with pytest.raises(SettingsError, match='secrets_dir has more than 100 entries'):
+        NestedSecretsSettingsSource.load_secrets(tmp_path.resolve())
+
+
+def test_link_chain_longer_than_the_os_follows_is_skipped(tmp_path):
+    """``Path.resolve()`` follows any number of links, so an entry the OS cannot open is skipped before it."""
+    tmp_path.joinpath('.chain').mkdir()
+    tmp_path.joinpath('.chain', 'target').write_text('secret')
+    # longer than the OS limit on links followed in one lookup (40 on Linux, 32 on macOS, 63 on Windows)
+    hops = 100
+    for i in range(hops):
+        tmp_path.joinpath('.chain', f'c{i}').symlink_to(f'c{i + 1}' if i + 1 < hops else 'target')
+    tmp_path.joinpath('app_key').symlink_to(Path('.chain', 'c0'))
+
+    assert NestedSecretsSettingsSource.load_secrets(tmp_path.resolve()) == {}
+
+
 @pytest.mark.parametrize(
     'conf,secrets,dirs,expected',
     (

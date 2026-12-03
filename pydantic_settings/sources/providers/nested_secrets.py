@@ -168,9 +168,12 @@ class NestedSecretsSettingsSource(EnvSettingsSource):
         * hidden entries (names starting with ``.``) are skipped, as the recursive
           glob used before did, so Kubernetes' ``..data`` and ``..<timestamp>``
           directories are not loaded as secrets;
-        * at most ``SECRETS_DIR_MAX_ENTRIES`` entries are examined, so a tree of
-          links that multiplies the walk cannot make it run unbounded, even when it
-          holds no data for ``secrets_dir_max_size`` to catch.
+        * at most ``SECRETS_DIR_MAX_ENTRIES`` listed names, hidden ones included, are
+          examined, so a tree of links that multiplies the walk cannot make it run
+          unbounded, even when it holds no data for ``secrets_dir_max_size`` to catch;
+        * an entry the OS cannot ``stat`` (e.g. a chain of more links than it follows)
+          is skipped before it is resolved, as ``Path.resolve()`` follows any number
+          of links.
 
         Because the size check and the loader share this iterator, they always see
         the same set of files.
@@ -184,12 +187,16 @@ class NestedSecretsSettingsSource(EnvSettingsSource):
             except OSError:
                 return
             for entry in entries:
-                if entry.name.startswith('.'):
-                    continue
+                # counted before the hidden-name skip: a directory of hidden names reached
+                # through many links is still listed under each of them
                 entries_seen += 1
                 if entries_seen > SECRETS_DIR_MAX_ENTRIES:
                     raise SettingsError(f'secrets_dir has more than {SECRETS_DIR_MAX_ENTRIES} entries')
+                if entry.name.startswith('.'):
+                    continue
                 try:
+                    # the OS bounds the links it follows, Path.resolve() does not
+                    entry.stat()
                     # strict: a link that cannot be examined (e.g. through a path longer than
                     # PATH_MAX) must not be taken as a plain name, which would hide its target
                     resolved = entry.resolve(strict=True)
