@@ -441,7 +441,7 @@ def test_symlinked_dir_escaping_secrets_dir_is_not_walked(tmp_path):
         files = list(NestedSecretsSettingsSource._iter_secret_files(resolved_secrets))
 
     # only the in-tree file is yielded, and nothing outside secrets_dir is walked
-    assert [f.name for f in files] == ['legit']
+    assert [f.name for f, _ in files] == ['legit']
     assert all(d == resolved_secrets or resolved_secrets in d.parents for d in walked), walked
 
 
@@ -517,6 +517,37 @@ def test_symlink_loop_entry_is_skipped(tmp_path):
     tmp_path.joinpath('loop').symlink_to('loop')
 
     assert NestedSecretsSettingsSource.load_secrets(tmp_path.resolve()) == {'token': 'secret'}
+
+
+def test_unresolvable_symlink_escaping_secrets_dir_is_skipped(tmp_path, plant_unresolvable_link):
+    # long enough that the planted link's target passes through a path longer than PATH_MAX
+    secrets_dir = tmp_path / ('s' * 150)
+    secrets_dir.mkdir()
+    plant_unresolvable_link(secrets_dir, 'app_key')
+
+    assert NestedSecretsSettingsSource.load_secrets(secrets_dir.resolve()) == {'decoy': 'decoy-value'}
+
+
+def test_load_secrets_reads_the_resolved_file(tmp_path, monkeypatch):
+    secrets_dir = tmp_path.resolve()
+    file_path = secrets_dir / 'app_key'
+    file_path.write_text('unchecked-value')
+    checked_path = secrets_dir / 'checked'
+    checked_path.write_text('checked-value')
+    orig_resolve = Path.resolve
+
+    def mock_resolve(self, *args, **kwargs):
+        if self == file_path:
+            return orig_resolve(checked_path, *args, **kwargs)
+        return orig_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'resolve', mock_resolve)
+
+    # the file whose location was checked is the one that is read
+    assert NestedSecretsSettingsSource.load_secrets(secrets_dir) == {
+        'app_key': 'checked-value',
+        'checked': 'checked-value',
+    }
 
 
 def test_repeated_links_do_not_walk_unbounded(tmp_path, monkeypatch):

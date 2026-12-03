@@ -9,7 +9,7 @@ from ...utils import path_type_label
 from ..base import PydanticBaseSettingsSource
 from ..utils import InitState, _as_list
 from .env import EnvSettingsSource
-from .secrets import SecretsSettingsSource
+from .secrets import SecretsSettingsSource, _decode_secret, _read_secret_file
 
 if TYPE_CHECKING:
     from ...main import BaseSettings
@@ -144,22 +144,23 @@ class NestedSecretsSettingsSource(EnvSettingsSource):
             if not path.is_dir():
                 raise SettingsError(f'secrets_dir must reference a directory, not a {path_type_label(path)}')
             secrets_dir_size = 0
-            for f in self._iter_secret_files(path):
-                secrets_dir_size += f.stat().st_size
+            for _, resolved in self._iter_secret_files(path):
+                secrets_dir_size += resolved.stat().st_size
                 if secrets_dir_size > self.secrets_dir_max_size:
                     raise SettingsError(f'secrets_dir size is above {self.secrets_dir_max_size} bytes')
 
     @staticmethod
-    def _iter_secret_files(path: Path) -> Iterator[Path]:
-        """Yield the secret files contained in ``path``.
+    def _iter_secret_files(path: Path) -> Iterator[tuple[Path, Path]]:
+        """Yield the secret files contained in ``path``, as ``(entry, resolved)`` pairs.
 
         ``path`` is expected to already be resolved. The directory tree is walked
         explicitly so that symbolic links are handled safely:
 
         * a file is only yielded if its real location stays within ``path``; entries
-          that resolve outside of it (e.g. through a symbolic link) are skipped, so
-          they neither contribute to the ``secrets_dir_max_size`` accounting nor get
-          loaded;
+          that resolve outside of it (e.g. through a symbolic link), or that cannot be
+          resolved strictly, are skipped, so they neither contribute to the
+          ``secrets_dir_max_size`` accounting nor get loaded. ``entry`` names the
+          secret, but callers must stat and read ``resolved``, the path that was checked;
         * a symbolic link back to a directory on the current recursion path is not
           followed, so cyclic symlinks cannot make the walk loop. A directory reached
           through several links (e.g. the ``..data`` link of a Kubernetes secret
@@ -176,7 +177,7 @@ class NestedSecretsSettingsSource(EnvSettingsSource):
         """
         entries_seen = 0
 
-        def walk(directory: Path, ancestors: frozenset[Path]) -> Iterator[Path]:
+        def walk(directory: Path, ancestors: frozenset[Path]) -> Iterator[tuple[Path, Path]]:
             nonlocal entries_seen
             try:
                 entries = sorted(directory.iterdir())
@@ -189,7 +190,9 @@ class NestedSecretsSettingsSource(EnvSettingsSource):
                 if entries_seen > SECRETS_DIR_MAX_ENTRIES:
                     raise SettingsError(f'secrets_dir has more than {SECRETS_DIR_MAX_ENTRIES} entries')
                 try:
-                    resolved = entry.resolve()
+                    # strict: a link that cannot be examined (e.g. through a path longer than
+                    # PATH_MAX) must not be taken as a plain name, which would hide its target
+                    resolved = entry.resolve(strict=True)
                 except (OSError, RuntimeError):
                     # Python < 3.13 raises RuntimeError on a symlink loop
                     continue
@@ -204,15 +207,16 @@ class NestedSecretsSettingsSource(EnvSettingsSource):
                     # Defense in depth: a file whose real location escapes
                     # secrets_dir (e.g. a symlink pointing outside of ``path``) is
                     # skipped from both the size accounting and the load.
-                    yield entry
+                    yield entry, resolved
 
         yield from walk(path, frozenset({path}))
 
     @classmethod
     def load_secrets(cls, path: Path) -> dict[str, str]:
-        # Explicit encoding, matching SecretsSettingsSource: the locale default would
-        # corrupt UTF-8 secrets on a non-UTF-8 Windows code page.
-        return {str(p.relative_to(path)): p.read_text(encoding='utf-8').strip() for p in cls._iter_secret_files(path)}
+        return {
+            str(entry.relative_to(path)): _decode_secret(_read_secret_file(path, resolved)).strip()
+            for entry, resolved in cls._iter_secret_files(path)
+        }
 
     def __repr__(self) -> str:
         return f'NestedSecretsSettingsSource(secrets_dir={self.secrets_dir!r})'

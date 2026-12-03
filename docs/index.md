@@ -2417,8 +2417,8 @@ class Settings(BaseSettings):
 If any of `secrets_dir` is missing, it is ignored, and warning is shown. If any of `secrets_dir` is a file, error is raised.
 
 A secret file that is a symbolic link is read only if it resolves to a file inside its `secrets_dir`, as in the
-Kubernetes secret volume layout (`passwd` linking to `..data/passwd`). A link that resolves outside `secrets_dir` is
-skipped with a warning.
+Kubernetes secret volume layout (`passwd` linking to `..data/passwd`). A link that resolves outside `secrets_dir`, or
+that cannot be fully resolved, is skipped with a warning. The file is read from its resolved location.
 
 
 ### Use Case: Docker Secrets
