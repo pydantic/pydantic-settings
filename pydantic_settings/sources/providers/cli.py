@@ -509,6 +509,9 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             env_parse_none_str=self.cli_parse_none_str,
             env_parse_enums=True,
             env_prefix=self.cli_prefix,
+            # The CLI prefix always applies to the parsed argument names, whatever
+            # `env_prefix_target` the settings use for environment variables.
+            env_prefix_target='variable',
             case_sensitive=case_sensitive,
             # An explicitly empty CLI argument is a value, not an unset one.
             env_ignore_empty=False,
