@@ -16,11 +16,12 @@ from itertools import islice
 from pathlib import Path
 from typing import Any, TypedDict, TypeVar, cast, get_args, get_origin
 
-from pydantic import AliasChoices, BaseModel, Json, RootModel, Secret
+from pydantic import AliasChoices, AliasPath, BaseModel, Json, RootModel, Secret
 from pydantic._internal._utils import is_model_class
 from pydantic.dataclasses import is_pydantic_dataclass
 from pydantic.fields import FieldInfo
 from pydantic.types import Strict
+from typing_extensions import is_typeddict
 from typing_inspection import typing_objects
 from typing_inspection.introspection import is_union_origin
 
@@ -437,6 +438,26 @@ def _annotation_contains_decimal(annotation: Any, _seen: tuple[Any, ...] = ()) -
     return any(_annotation_contains_decimal(arg, _seen) for arg in get_args(annotation))
 
 
+def _annotation_has_uninspected_fields(annotation: Any, _seen: tuple[Any, ...] = ()) -> bool:
+    """Whether `annotation` holds a structure whose fields are not inspected, so values under it are left as parsed."""
+    annotation = _resolve_type_alias(annotation)
+    if annotation in _seen:
+        return False
+    if (
+        is_typeddict(annotation)
+        or typing_objects.is_namedtuple(annotation)
+        or (isinstance(annotation, type) and is_dataclass(annotation) and not is_pydantic_dataclass(annotation))
+    ):
+        return True
+    _seen = (*_seen, annotation)
+    if _is_model_or_dataclass(annotation):
+        return any(
+            _annotation_has_uninspected_fields(field.annotation, _seen)
+            for field in _get_model_fields(annotation).values()
+        )
+    return any(_annotation_has_uninspected_fields(arg, _seen) for arg in get_args(annotation))
+
+
 def _parse_json_float(value: str) -> Decimal | float:
     """`parse_float` for `json.loads` that keeps the precision of numbers bound for `Decimal` fields.
 
@@ -494,6 +515,18 @@ def _match_model_field_key(field_name: str, field_info: FieldInfo, key: str) -> 
     return False
 
 
+def _key_starts_alias_path(members: tuple[Any, ...], key: str) -> bool:
+    """Whether `key` is the first segment of an `AliasPath` of a field of a model member."""
+    for member in members:
+        if _is_model_or_dataclass(member):
+            for finfo in _get_model_fields(member).values():
+                alias = finfo.validation_alias
+                choices = alias.choices if isinstance(alias, AliasChoices) else [alias]
+                if any(isinstance(choice, AliasPath) and choice.path[0] == key for choice in choices):
+                    return True
+    return False
+
+
 def _child_annotations_for_dict_key(members: tuple[Any, ...], key: str) -> tuple[Any, ...]:
     children: list[Any] = []
     for member in members:
@@ -521,12 +554,27 @@ def _child_annotations_for_list_index(members: tuple[Any, ...], index: int) -> t
     return tuple(children)
 
 
+def _is_followable_member(member: Any) -> bool:
+    """Whether the walk can descend into `member`; values under other shapes are left as parsed to keep precision."""
+    origin = get_origin(member)
+    return (
+        _lenient_issubclass(member, Decimal)
+        or _is_model_or_dataclass(member)
+        or origin is tuple
+        or _lenient_issubclass(origin, (Mapping, Sequence, AbstractSet, deque))
+    )
+
+
 def _restore_non_decimal_floats_for_annotations(value: Any, annotations: tuple[Any, ...]) -> Any:
     if not isinstance(value, (Decimal, list, dict)):
         return value
     members = _expand_decimal_members(annotations)
     if not members:
+        if any(_annotation_has_uninspected_fields(ann) for ann in annotations):
+            return value
         return _decimals_to_floats(value)
+    if not all(_is_followable_member(member) for member in members):
+        return value
     if isinstance(value, Decimal):
         return value if any(_lenient_issubclass(member, Decimal) for member in members) else float(value)
     if isinstance(value, list):
@@ -535,7 +583,9 @@ def _restore_non_decimal_floats_for_annotations(value: Any, annotations: tuple[A
             for idx, item in enumerate(value)
         ]
     return {
-        k: _restore_non_decimal_floats_for_annotations(v, _child_annotations_for_dict_key(members, k))
+        k: v
+        if _key_starts_alias_path(members, k)
+        else _restore_non_decimal_floats_for_annotations(v, _child_annotations_for_dict_key(members, k))
         for k, v in value.items()
     }
 

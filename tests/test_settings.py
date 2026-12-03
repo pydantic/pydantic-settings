@@ -12,14 +12,14 @@ import typing
 import uuid
 import warnings
 import weakref
-from collections.abc import Callable, Hashable
+from collections.abc import Callable, Generator, Hashable, Iterable
 from collections.abc import Set as AbstractSet
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from enum import Enum, IntEnum, StrEnum
 from pathlib import Path
-from typing import Annotated, Any, ClassVar, Generic, Literal, TypeVar
+from typing import Annotated, Any, ClassVar, Generic, Literal, NamedTuple, TypeVar
 from unittest import mock
 
 import pytest
@@ -54,7 +54,7 @@ from pydantic import (
     dataclasses as pydantic_dataclasses,
 )
 from pydantic.fields import FieldInfo
-from typing_extensions import TypeAliasType, override
+from typing_extensions import TypeAliasType, TypedDict, override
 
 from pydantic_settings import (
     BaseSettings,
@@ -696,6 +696,118 @@ def test_json_decimal_with_sibling_json_value(env, tmp_path):
 
     cli_settings = CliApp.run(Settings, cli_args=['--profile', payload])
     assert cli_settings.profile == Profile.model_validate_json(payload)
+
+
+class _DecimalTypedDict(TypedDict):
+    first: Decimal
+
+
+class _DecimalNamedTuple(NamedTuple):
+    first: Decimal
+
+
+@dataclasses.dataclass
+class _DecimalDataclass:
+    first: Decimal
+
+
+class _InnerWithNamedTuple(BaseModel):
+    pair: _DecimalNamedTuple
+
+
+_PRECISE = '0.1234567890123456789'
+
+
+@pytest.mark.parametrize(
+    'annotation, field, payload, read, expected',
+    [
+        pytest.param(
+            Iterable[Decimal],
+            Field(),
+            f'{{"first": [{_PRECISE}, 1.10], "raw": 0.5}}',
+            lambda v: [str(x) for x in v],
+            [_PRECISE, '1.10'],
+            id='iterable',
+        ),
+        pytest.param(
+            Secret[Decimal],
+            Field(),
+            f'{{"first": {_PRECISE}, "raw": 0.5}}',
+            lambda v: str(v.get_secret_value()),
+            _PRECISE,
+            id='secret',
+        ),
+        pytest.param(
+            Decimal,
+            Field(validation_alias=AliasPath('prices', 0)),
+            f'{{"prices": [{_PRECISE}, 1.10], "raw": 0.5}}',
+            str,
+            _PRECISE,
+            id='alias_path',
+        ),
+        pytest.param(
+            Decimal,
+            Field(validation_alias=AliasChoices('first', AliasPath('prices', 0))),
+            f'{{"prices": [{_PRECISE}, 1.10], "raw": 0.5}}',
+            str,
+            _PRECISE,
+            id='alias_choices_path',
+        ),
+        pytest.param(
+            Generator[Decimal, None, None],
+            Field(),
+            f'{{"first": [{_PRECISE}, 1.10], "raw": 0.5}}',
+            lambda v: [str(x) for x in v],
+            [_PRECISE, '1.10'],
+            id='generator',
+        ),
+        pytest.param(
+            _DecimalTypedDict,
+            Field(),
+            f'{{"price": 1.10, "first": {{"first": {_PRECISE}}}, "raw": 0.5}}',
+            lambda v: str(v['first']),
+            _PRECISE,
+            id='typed_dict',
+        ),
+        pytest.param(
+            _DecimalNamedTuple,
+            Field(),
+            f'{{"price": 1.10, "first": [{_PRECISE}], "raw": 0.5}}',
+            lambda v: str(v.first),
+            _PRECISE,
+            id='named_tuple',
+        ),
+        pytest.param(
+            _DecimalDataclass,
+            Field(),
+            f'{{"price": 1.10, "first": {{"first": {_PRECISE}}}, "raw": 0.5}}',
+            lambda v: str(v.first),
+            _PRECISE,
+            id='stdlib_dataclass',
+        ),
+        pytest.param(
+            _InnerWithNamedTuple,
+            Field(),
+            f'{{"price": 1.10, "first": {{"pair": [{_PRECISE}]}}, "raw": 0.5}}',
+            lambda v: str(v.pair.first),
+            _PRECISE,
+            id='model_with_named_tuple',
+        ),
+    ],
+)
+def test_json_decimal_kept_where_annotation_cannot_be_followed(env, annotation, field, payload, read, expected):
+    class Plan(BaseModel):
+        price: Decimal = Decimal(0)
+        first: annotation = field
+        raw: JsonValue = None
+
+    class Settings(BaseSettings):
+        plan: Plan
+
+    env.set('PLAN', payload)
+    plan = Settings(_env_file=None).plan
+    assert read(plan.first) == expected
+    assert plan.raw == 0.5 and type(plan.raw) is float
 
 
 def test_merge_dict(env):
