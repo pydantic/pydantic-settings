@@ -5404,6 +5404,29 @@ def test_cli_app_run_subcommand_underscore_field_name():
     }
 
 
+@pytest.mark.parametrize('base', [BaseModel, 'dataclass'])
+def test_cli_app_run_nested_default_not_overridden_by_env(env, base):
+    class Tls(BaseModel):
+        verify: bool = True
+
+    if base == 'dataclass':
+
+        @pydantic_dataclasses.dataclass
+        class Cmd:
+            tls: Tls = Field(Tls())
+
+    else:
+
+        class Cmd(BaseModel):
+            tls: Tls = Tls()
+
+    env.set('tls', '{"verify": false}')
+    assert CliApp.run(Cmd, cli_args=[]).tls.verify is False
+    # A CLI or init value equal to the nested default must still win over the environment.
+    assert CliApp.run(Cmd, cli_args=['--tls.verify']).tls.verify is True
+    assert CliApp.run(Cmd, cli_args=[], tls={'verify': True}).tls.verify is True
+
+
 def test_cli_app_run_base_model_aliases():
     class Cmd(BaseModel):
         plain: str

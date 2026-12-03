@@ -935,7 +935,10 @@ class CliApp:
                 _init_kwargs=model_init_data,
             )
             values = base_settings_cls._settings_build_values(sources, init_kwargs)
-            model = base_settings_cls(**values)
+            # Validate the built values as `BaseSettings.__init__` does, without loading the sources a second time:
+            # values stripped as equal to a nested default would otherwise lose to env, dotenv or secrets.
+            model = base_settings_cls.__new__(base_settings_cls)
+            super(BaseSettings, model).__init__(**values)
             config = _get_model_config(model_cls)
             validate_by_alias = _validate_by_alias_enabled(config)
             validate_by_name = _validate_by_name_enabled(config)
