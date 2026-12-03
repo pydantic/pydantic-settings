@@ -31,6 +31,7 @@ from .types import (
 )
 from .utils import (
     InitState,
+    _alias_path_heads,
     _annotation_contains_decimal,
     _annotation_is_complex,
     _get_alias_names,
@@ -217,10 +218,13 @@ class PydanticBaseSettingsSource(ABC):
             return value
 
         # JSON numbers are read as floats by default, which drops digits and trailing zeros that a `Decimal`
-        # field would keep, e.g. `1.10` or `0.1234567890123456789`. Convert `Decimal` back to `float` anywhere
-        # the target annotation does not expect `Decimal` (such as sibling `JsonValue` or `Any` fields).
+        # field would keep, e.g. `1.10` or `0.1234567890123456789`. Read them precisely, then turn `Decimal` back
+        # into `float` only where the annotation wants a plain JSON number (such as sibling `JsonValue` or `Any`
+        # fields). With an `AliasPath`, `value` can be the container the path starts in rather than the field's
+        # own value, so it is left as parsed.
         if field and _annotation_contains_decimal(field.annotation):
-            return _restore_non_decimal_floats(json.loads(value, parse_float=_parse_json_float), field.annotation)
+            decoded = json.loads(value, parse_float=_parse_json_float)
+            return decoded if _alias_path_heads(field) else _restore_non_decimal_floats(decoded, field.annotation)
         return json.loads(value)
 
     @abstractmethod

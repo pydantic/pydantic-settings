@@ -16,7 +16,7 @@ from itertools import islice
 from pathlib import Path
 from typing import Any, TypedDict, TypeVar, cast, get_args, get_origin
 
-from pydantic import AliasChoices, BaseModel, Json, JsonValue, RootModel, Secret
+from pydantic import AliasChoices, AliasPath, BaseModel, Json, JsonValue, RootModel, Secret
 from pydantic._internal._utils import is_model_class
 from pydantic.dataclasses import is_pydantic_dataclass
 from pydantic.fields import FieldInfo
@@ -531,13 +531,22 @@ def _child_annotations_for_list_index(members: tuple[Any, ...], index: int) -> t
 
 
 def _is_followable_container(member: Any) -> bool:
-    """Whether the `_child_annotations_*` helpers can resolve the children of `member`."""
+    """Whether the `_child_annotations_*` helpers can resolve the children of `member`.
+
+    A container without type arguments, such as a bare `typing.Dict`, names no child types, so it is not followable.
+    """
     origin = get_origin(member)
-    return (
-        _is_model_or_dataclass(member)
-        or origin is tuple
-        or _lenient_issubclass(origin, (Mapping, Sequence, AbstractSet, deque))
+    return _is_model_or_dataclass(member) or (
+        bool(get_args(member))
+        and (origin is tuple or _lenient_issubclass(origin, (Mapping, Sequence, AbstractSet, deque)))
     )
+
+
+def _alias_path_heads(field_info: FieldInfo) -> list[str | int]:
+    """The first segment of each `AliasPath` among the validation aliases of `field_info`."""
+    alias = field_info.validation_alias
+    choices = alias.choices if isinstance(alias, AliasChoices) else [alias]
+    return [choice.path[0] for choice in choices if isinstance(choice, AliasPath)]
 
 
 def _restore_non_decimal_floats_for_annotations(value: Any, annotations: tuple[Any, ...]) -> Any:
@@ -558,8 +567,18 @@ def _restore_non_decimal_floats_for_annotations(value: Any, annotations: tuple[A
             _restore_non_decimal_floats_for_annotations(item, _child_annotations_for_list_index(containers, idx))
             for idx, item in enumerate(value)
         ]
+    # A key an `AliasPath` starts at can also feed another field, so its value is left as parsed.
+    path_heads = {
+        head
+        for member in containers
+        if _is_model_or_dataclass(member)
+        for field_info in _get_model_fields(member).values()
+        for head in _alias_path_heads(field_info)
+    }
     return {
-        k: _restore_non_decimal_floats_for_annotations(v, _child_annotations_for_dict_key(containers, k))
+        k: v
+        if k in path_heads
+        else _restore_non_decimal_floats_for_annotations(v, _child_annotations_for_dict_key(containers, k))
         for k, v in value.items()
     }
 

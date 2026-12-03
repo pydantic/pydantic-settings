@@ -864,6 +864,61 @@ def test_json_decimal_restores_floats_in_plain_containers(env):
     assert plan.either_map == {'d': 6.5} and type(plan.either_map['d']) is float
 
 
+@pytest.mark.parametrize(
+    'annotation, payload, expected',
+    [
+        pytest.param(typing.Dict, '{"a": 0.5}', {'a': 0.5}, id='dict'),  # noqa: UP006
+        pytest.param(typing.List, '[0.5]', [0.5], id='list'),  # noqa: UP006
+        pytest.param(typing.Sequence, '[0.5]', [0.5], id='sequence'),
+        pytest.param(typing.Set, '[0.5]', {0.5}, id='set'),  # noqa: UP006
+        pytest.param(typing.Tuple, '[0.5]', (0.5,), id='tuple'),  # noqa: UP006
+    ],
+)
+def test_json_decimal_next_to_container_without_type_arguments(env, annotation, payload, expected):
+    class Plan(BaseModel):
+        price: Decimal
+        meta: annotation
+
+    class Settings(BaseSettings):
+        plan: Plan
+
+    env.set('PLAN', f'{{"price": 1.10, "meta": {payload}}}')
+    plan = Settings(_env_file=None).plan
+    assert str(plan.price) == '1.10'
+    assert plan.meta == expected
+
+
+def test_json_decimal_alias_path_shares_key_with_plain_field(env):
+    class Plan(BaseModel):
+        first: Decimal = Field(validation_alias=AliasPath('prices', 0))
+        prices: list[float] = []
+
+    class Settings(BaseSettings):
+        plan: Plan
+
+    env.set('PLAN', '{"prices": [0.1234567890123456789, 1.10]}')
+    plan = Settings(_env_file=None).plan
+    assert str(plan.first) == '0.1234567890123456789'
+    assert plan.prices == [0.1234567890123456789, 1.10]
+
+
+def test_json_decimal_top_level_alias_path(env):
+    class Item(BaseModel):
+        price: Decimal
+        ratio: float
+
+    # Both fields read the `cfg` value; the one decoded for `item` must not round the number `amount` takes.
+    class Settings(BaseSettings):
+        amount: Decimal = Field(validation_alias=AliasPath('cfg', 'ratio'))
+        item: Item = Field(validation_alias=AliasPath('cfg', 'item'))
+
+    env.set('CFG', '{"item": {"price": 1.10, "ratio": 0.5}, "ratio": 0.1234567890123456789}')
+    s = Settings(_env_file=None)
+    assert str(s.amount) == '0.1234567890123456789'
+    assert str(s.item.price) == '1.10'
+    assert s.item.ratio == 0.5
+
+
 def test_json_decimal_self_referential_root_model(env):
     class Node(RootModel['Node | Decimal']):
         pass
