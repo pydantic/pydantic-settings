@@ -148,6 +148,15 @@ As a consequence:
   just as when calling `Settings()`.
 * Runtime validation arguments such as `extra`, `strict` and `context` are **not** applied. Validation uses
   the behaviour from `model_config` instead (for example, the default `extra='forbid'`).
+* Keys in the input data that match an instantiation argument, such as `_env_file`, `_secrets_dir` or
+  `_cli_parse_args`, configure the settings sources as they would when passed to `Settings()`. This also
+  applies when a `BaseSettings` subclass is used as a field of another model.
+
+!!! warning
+    Settings classes are meant to load the application's own configuration. Don't use a `BaseSettings` subclass
+    to validate untrusted data, such as a request body, directly or as a field of another model: the data could
+    configure the settings sources, for example making `_env_file` point to any dotenv file the application can
+    read, and values loaded from it may then show up in validation errors. Use a `BaseModel` for such data instead.
 
 If you need different behaviour, set it in `model_config` or prepare the input data before validating.
 For example, to build a parent settings class from an instance of a subclass, keep only the parent's fields:
