@@ -259,6 +259,9 @@ class GoogleSecretManagerSettingsSource(EnvSettingsSource):
         return prefixed_name if prefixed_name.lower() == env_name else field_key
 
     def explode_env_vars(self, field_name: str, field: FieldInfo, env_vars: Mapping[str, str | None]) -> dict[str, Any]:
+        if not self.env_nested_delimiter:
+            # As in `EnvSettingsSource`; checked first so no secrets are listed or read for nothing.
+            return {}
         if isinstance(env_vars, GoogleSecretManagerMapping):
             # A listed secret that can't be read is not set, as for top-level fields: it must neither
             # set a nested field to None nor, when missing, stop the other secrets from loading.

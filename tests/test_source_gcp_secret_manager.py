@@ -1207,3 +1207,26 @@ class TestGoogleSecretManagerSettingsSource:
         source = GoogleSecretManagerSettingsSource(Settings, secret_client=mock_secret_client)
         field = Settings.model_fields['database']
         assert source.explode_env_vars('database', field, {'database__host': 'db.internal'}) == {'host': 'db.internal'}
+
+    def test_complex_field_without_nested_delimiter_does_not_list_secrets(self, mock_secret_client_factory):
+        client = mock_secret_client_factory([{'name': 'database', 'value': '{"host": "db.internal"}'}])
+
+        class Database(BaseModel):
+            host: str
+
+        class Settings(BaseSettings):
+            database: Database
+
+            @classmethod
+            def settings_customise_sources(
+                cls,
+                settings_cls: type[BaseSettings],
+                init_settings: PydanticBaseSettingsSource,
+                env_settings: PydanticBaseSettingsSource,
+                dotenv_settings: PydanticBaseSettingsSource,
+                file_secret_settings: PydanticBaseSettingsSource,
+            ) -> tuple[PydanticBaseSettingsSource, ...]:
+                return (GoogleSecretManagerSettingsSource(settings_cls, secret_client=client),)
+
+        assert Settings().database.host == 'db.internal'
+        client.list_secrets.assert_not_called()
