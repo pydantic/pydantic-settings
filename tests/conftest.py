@@ -155,3 +155,40 @@ def cli_test_env():
     yield setenv
 
     setenv.clear()
+
+
+@pytest.fixture
+def plant_unresolvable_link(tmp_path: Path) -> Any:
+    """Return a function that plants ``secrets_dir/name`` as a link that ``Path.resolve()`` cannot follow.
+
+    The link's target passes through a directory whose absolute path is longer than ``PATH_MAX``,
+    so the non-strict ``Path.resolve()`` cannot ``lstat()`` it and folds the rest of the target
+    lexically, ending at ``secrets_dir/decoy``. The kernel follows the relative links and opens
+    ``tmp_path/outside/decoy`` instead. ``secrets_dir`` must be a direct child of ``tmp_path``.
+    """
+    if not (hasattr(os, 'pathconf') and os.mkdir in os.supports_dir_fd and os.symlink in os.supports_dir_fd):
+        pytest.skip('requires os.pathconf and dir_fd support (POSIX)')
+
+    def plant(secrets_dir: Path, name: str) -> None:
+        path_max = os.pathconf(secrets_dir, 'PC_PATH_MAX')
+        depth = path_max // 200
+        long_name = 'd' * ((path_max - 100) // depth - 1)
+        # the long tree's absolute path is too long for os.mkdir(), so build it relative to a directory fd
+        fd = os.open(secrets_dir, os.O_RDONLY)
+        try:
+            for _ in range(depth):
+                os.mkdir(long_name, dir_fd=fd)
+                next_fd = os.open(long_name, os.O_RDONLY, dir_fd=fd)
+                os.close(fd)
+                fd = next_fd
+            os.symlink('../' * (depth + 1) + '/'.join(['outside'] + ['a'] * (depth + 1)), 'up', dir_fd=fd)
+        finally:
+            os.close(fd)
+        outside = tmp_path / 'outside'
+        outside.joinpath(*['a'] * (depth + 1)).mkdir(parents=True)
+        outside.joinpath('decoy').write_text('outside-value')
+        secrets_dir.joinpath('decoy').write_text('decoy-value')
+        secrets_dir.joinpath(name).symlink_to('/'.join([long_name] * depth + ['up'] + ['..'] * (depth + 1) + ['decoy']))
+        assert len(str(secrets_dir)) + depth * (len(long_name) + 1) > path_max
+
+    return plant

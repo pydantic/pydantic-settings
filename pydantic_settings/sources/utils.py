@@ -2,12 +2,15 @@
 
 from __future__ import annotations as _annotations
 
+import math
 import os
+import sys
 import warnings
 from collections import deque
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import is_dataclass
+from decimal import Decimal, DecimalException
 from enum import Enum
 from itertools import islice
 from pathlib import Path
@@ -55,6 +58,16 @@ def _warn_if_field_info_incomplete(field_info: FieldInfo, field_name: str, init_
         'types are defined.',
         IncompleteFieldDefinitionWarning,
     )
+
+
+def _resolve_setting(value: Any, config: Mapping[str, Any], key: str, default: Any = None) -> Any:
+    """Return `value` if it was given (i.e. is not `None`), otherwise the `key` config value or `default`."""
+    return value if value is not None else config.get(key, default)
+
+
+def _as_list(value: Any) -> list[Any]:
+    """Wrap a single `str` or path-like in a list, otherwise convert the given sequence to a list."""
+    return [value] if isinstance(value, (str, os.PathLike)) else list(value)
 
 
 def _get_env_var_key(key: str, case_sensitive: bool = False) -> str:
@@ -393,6 +406,11 @@ def _literal_has_numeric_enum(annotation: type[Any] | None) -> bool:
     return False
 
 
+def _is_model_or_dataclass(annotation: Any) -> bool:
+    """Whether the annotation is a pydantic model or a pydantic dataclass, i.e. a type with nested fields."""
+    return is_model_class(annotation) or is_pydantic_dataclass(annotation)
+
+
 def _get_model_fields(model_cls: type[Any]) -> dict[str, FieldInfo]:
     """Get fields from a pydantic model or dataclass."""
 
@@ -401,6 +419,43 @@ def _get_model_fields(model_cls: type[Any]) -> dict[str, FieldInfo]:
     if is_model_class(model_cls):
         return model_cls.model_fields
     raise SettingsError(f'Error: {model_cls.__name__} is not subclass of BaseModel or pydantic.dataclasses.dataclass')
+
+
+def _annotation_contains_decimal(annotation: Any, _seen: tuple[Any, ...] = ()) -> bool:
+    """Whether `annotation` contains `Decimal`, including in the fields of nested models and pydantic dataclasses."""
+    annotation = _resolve_type_alias(annotation)
+    # Stop on recursive models and aliases, which would otherwise be inspected forever.
+    if annotation in _seen:
+        return False
+    if _lenient_issubclass(annotation, Decimal):
+        return True
+    _seen = (*_seen, annotation)
+    if _is_model_or_dataclass(annotation):
+        return any(
+            _annotation_contains_decimal(field.annotation, _seen) for field in _get_model_fields(annotation).values()
+        )
+    return any(_annotation_contains_decimal(arg, _seen) for arg in get_args(annotation))
+
+
+def _parse_json_float(value: str) -> Decimal | float:
+    """`parse_float` for `json.loads` that keeps the precision of numbers bound for `Decimal` fields.
+
+    Numbers outside the float range, or with more digits than Python's int digit limit, are read as floats,
+    as when no `Decimal` field is involved, so validating them as `int` can't expand them into huge ints.
+    """
+    as_float = float(value)
+    try:
+        number = Decimal(value)
+    except DecimalException:  # exponent beyond what `Decimal` supports
+        return as_float
+    max_digits = sys.get_int_max_str_digits()
+    if (
+        math.isinf(as_float)
+        or (as_float == 0 and not number.is_zero())
+        or (max_digits and len(number.as_tuple().digits) > max_digits)
+    ):
+        return as_float
+    return number
 
 
 def _get_alias_names(
@@ -443,7 +498,7 @@ def _get_alias_names(
             new_alias_paths.append(cast(AliasPath, alias))
         for alias_path in new_alias_paths:
             name = cast(str, alias_path.path[0])
-            name = name.lower() if not case_sensitive else name
+            name = _get_env_var_key(name, case_sensitive)
             if alias_path_args is not None:
                 alias_path_args[name] = (
                     alias_path.path[1] if len(alias_path.path) > 1 and isinstance(alias_path.path[1], int) else None
@@ -493,19 +548,24 @@ def _is_function(obj: Any) -> bool:
 
 __all__ = [
     'InitState',
+    '_annotation_contains_decimal',
     '_annotation_contains_types',
     '_annotation_enum_name_to_val',
     '_annotation_enum_val_to_name',
     '_annotation_is_complex',
     '_annotation_is_complex_inner',
+    '_as_list',
     '_get_alias_names',
     '_get_env_var_key',
     '_get_model_fields',
     '_get_union_members',
     '_is_function',
+    '_is_model_or_dataclass',
     '_literal_has_numeric_enum',
     '_parse_env_none_str',
+    '_parse_json_float',
     '_resolve_config_file',
+    '_resolve_setting',
     '_resolve_type_alias',
     '_strip_annotated',
     '_union_has_strict_types',

@@ -8,6 +8,7 @@ import re
 import sys
 import threading
 import time
+import traceback
 import typing
 import uuid
 import warnings
@@ -16,7 +17,8 @@ from collections.abc import Callable, Hashable
 from collections.abc import Set as AbstractSet
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime
-from enum import Enum, IntEnum
+from decimal import Decimal
+from enum import Enum, IntEnum, StrEnum
 from pathlib import Path
 from typing import Annotated, Any, ClassVar, Generic, Literal, TypeVar
 from unittest import mock
@@ -43,6 +45,8 @@ from pydantic import (
     StrictInt,
     Tag,
     ValidationError,
+    computed_field,
+    field_serializer,
     field_validator,
     model_validator,
 )
@@ -54,6 +58,7 @@ from typing_extensions import TypeAliasType, override
 
 from pydantic_settings import (
     BaseSettings,
+    CliApp,
     DotEnvSettingsSource,
     EnvSettingsSource,
     ForceDecode,
@@ -70,6 +75,8 @@ from pydantic_settings import (
 from pydantic_settings.main import _settings_cache
 from pydantic_settings.sources import DefaultSettingsSource, read_env_file
 from pydantic_settings.sources.providers import env as env_provider
+from pydantic_settings.sources.providers import secrets as secrets_provider
+from pydantic_settings.sources.utils import _parse_json_float
 
 try:
     import dotenv
@@ -529,6 +536,94 @@ def test_nested_env_with_basemodel(env):
     assert s.top.banana == 'secret_value'
 
 
+def test_json_decimal_keeps_precision(env):
+    class Money(BaseModel):
+        amount: Decimal
+        rate: float = 0
+
+    class Node(BaseModel):
+        value: Decimal
+        children: list['Node'] = []
+
+    class Settings(BaseSettings):
+        amounts: list[Decimal] = []
+        prices: dict[str, Decimal] = {}
+        money: Money | None = None
+        tree: Node | None = None
+        floats: list[float] = []
+
+    env.set('amounts', '[1.10, 0.1234567890123456789, 5]')
+    env.set('prices', '{"a": 2.50}')
+    env.set('money', '{"amount": 1.10, "rate": 0.5}')
+    env.set('tree', '{"value": 1.10, "children": [{"value": 2.50}]}')
+    env.set('floats', '[1.10]')
+
+    s = Settings()
+    assert [str(amount) for amount in s.amounts] == ['1.10', '0.1234567890123456789', '5']
+    assert str(s.prices['a']) == '2.50'
+    assert str(s.money.amount) == '1.10'
+    assert s.money.rate == 0.5
+    assert str(s.tree.value) == '1.10'
+    assert str(s.tree.children[0].value) == '2.50'
+    assert s.floats == [1.1]
+
+
+def test_json_decimal_strict(env):
+    class Settings(BaseSettings, strict=True):
+        amounts: list[Decimal] = []
+
+    env.set('amounts', '[1.10]')
+    assert [str(amount) for amount in Settings().amounts] == ['1.10']
+
+
+@pytest.mark.parametrize('seats', ['1e99999999', '-1e99999999', '1e1000000000000000000'])
+def test_json_decimal_out_of_float_range(env, seats):
+    class Plan(BaseModel):
+        seats: int
+        price: Decimal
+
+    class Settings(BaseSettings):
+        plan: Plan
+
+    # Read as floats like without a `Decimal` field, rather than expanded into a huge int.
+    env.set('plan', f'{{"seats": {seats}, "price": 1.10}}')
+    with pytest.raises(ValidationError) as exc_info:
+        Settings()
+    assert exc_info.value.errors()[0]['type'] == 'finite_number'
+
+
+def test_json_decimal_float_underflow(env):
+    class Plan(BaseModel):
+        seats: int
+        price: Decimal
+
+    class Settings(BaseSettings):
+        plan: Plan
+
+    env.set('plan', '{"seats": 1e-99999999, "price": 1.10}')
+    plan = Settings().plan
+    assert plan.seats == 0
+    assert str(plan.price) == '1.10'
+
+
+@pytest.mark.parametrize(
+    'value, expected',
+    [
+        ('1.10', Decimal('1.10')),
+        ('0e-99999999', Decimal('0e-99999999')),
+        ('1e99999999', float('inf')),
+        ('-1e99999999', float('-inf')),
+        ('1e-99999999', 0.0),
+        ('1e1000000000000000000', float('inf')),
+        (f'1.{"0" * sys.get_int_max_str_digits()}', 1.0),
+    ],
+)
+def test_parse_json_float(value, expected):
+    result = _parse_json_float(value)
+    assert type(result) is type(expected)
+    assert result == expected
+
+
 def test_merge_dict(env):
     class Settings(BaseSettings):
         top: dict[str, str]
@@ -883,6 +978,62 @@ def test_optional_recursive_union_type_alias(env, raw_value, expected):
 
     env.set('value', raw_value)
     assert Settings().value == expected
+
+
+def test_nested_env_under_type_alias_field(env):
+    class Sub(BaseModel):
+        x: list[int] = []
+
+    class Settings(BaseSettings):
+        m: TypeAliasType('MaybeSub', Sub | None) = None
+        model_config = SettingsConfigDict(env_nested_delimiter='__')
+
+    env.set('m__x', '[1,2]')
+    assert Settings().m == Sub(x=[1, 2])
+
+
+def test_case_insensitive_nested_type_alias_sub_model(env):
+    class Sub(BaseModel):
+        Val: int = 0
+
+    SubAlias = TypeAliasType('SubAlias', Sub)
+
+    class Outer(BaseModel):
+        i: SubAlias = Sub()
+
+    class Settings(BaseSettings):
+        m: SubAlias = Sub()
+        o: Outer = Outer()
+        model_config = SettingsConfigDict(env_nested_delimiter='__')
+
+    env.set('M__VAL', '5')
+    env.set('O__I__VAL', '5')
+    s = Settings()
+    assert s.m == Sub(Val=5)
+    assert s.o.i == Sub(Val=5)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='recursive type statement requires Python 3.12')
+@pytest.mark.parametrize(
+    'alias_def, annotation',
+    [
+        ('type Recursive = list[Recursive]', 'Recursive'),
+        ('type Recursive[T] = list[Recursive[T] | T]', 'Recursive[int]'),
+    ],
+)
+def test_nested_recursive_type_alias_does_not_recurse(env, alias_def, annotation):
+    namespace = {'__name__': __name__, 'BaseSettings': BaseSettings, 'SettingsConfigDict': SettingsConfigDict}
+    exec(
+        f'{alias_def}\n'
+        'class Settings(BaseSettings):\n'
+        '    model_config = SettingsConfigDict(env_nested_delimiter="__")\n'
+        f'    value: {annotation} = []',
+        namespace,
+    )
+
+    env.set('value__x', '1')
+    with pytest.raises(ValidationError, match='valid list'):
+        namespace['Settings']()
 
 
 @pytest.mark.parametrize('annotation, raw_value, expected', [(Json[list[int]], '[1, 2]', [1, 2]), (Json[int], '5', 5)])
@@ -1241,7 +1392,7 @@ def test_class_nested_model_default_partial_update(env):
     assert SettingsDefaultsA().model_dump(exclude_unset=True) == {
         'nested_a': {'v0': True, 'v1': True},
         'nested_b': {'v0': True, 'v1': True},
-        'nested_c': {'v0': True, 'v1': True},
+        'nested_c': {'v0': True},
         'nested_d': {'v0': True, 'v1': True},
     }
 
@@ -1294,6 +1445,175 @@ def test_init_kwargs_nested_model_default_partial_update(env):
 
     s = Settings(v0='0', sub_model={'v1': 'init-v1', 'v2': b'init-v2', 'v3': 3, 'deep': DeepSubModel(v4='init-v4')})
     assert s.model_dump() == s_final
+
+
+@pytest.mark.parametrize('source', ['env', 'cli', 'init', 'init_model'])
+def test_nested_model_default_partial_update_fields_set_deep(env, source):
+    """Nested `model_fields_set` only holds the fields a source gave or that were set on the default object.
+
+    See: https://github.com/pydantic/pydantic-settings/issues/851
+    """
+
+    class DeepInner(BaseModel):
+        x: int = 1
+        y: int = 2
+
+    class Middle(BaseModel):
+        deep: DeepInner | None = DeepInner()
+        z: str = 'hello'
+
+    class Settings(BaseSettings, env_nested_delimiter='__', nested_model_default_partial_update=True):
+        middle: Middle | None = Middle(z='set')
+
+    if source == 'env':
+        env.set('MIDDLE__DEEP__X', '99')
+        s = Settings()
+    elif source == 'cli':
+        s = CliApp.run(Settings, cli_args=['--middle.deep.x', '99'])
+    elif source == 'init':
+        s = Settings(middle={'deep': {'x': 99}})
+    else:
+        s = Settings(middle=Middle(deep=DeepInner(x=99), z='set'))
+    assert s.middle == Middle(deep=DeepInner(x=99), z='set')
+    assert s.middle.model_fields_set == {'deep', 'z'}
+    assert s.middle.deep.model_fields_set == {'x'}
+    assert s.model_dump(exclude_unset=True) == {'middle': {'deep': {'x': 99}, 'z': 'set'}}
+
+
+def test_nested_model_default_partial_update_fields_set_multiple_sources(env):
+    class Nested(BaseModel):
+        field_a: str = 'default_a'
+        field_b: int = 42
+        field_c: float = 3.14
+
+    class Settings(BaseSettings, env_nested_delimiter='__', nested_model_default_partial_update=True):
+        nested: Nested = Nested()
+
+    env.set('NESTED__FIELD_B', '7')
+    s = CliApp.run(Settings, cli_args=['--nested.field_a', 'x'])
+    assert s.nested == Nested(field_a='x', field_b=7)
+    assert s.nested.model_fields_set == {'field_a', 'field_b'}
+
+
+def test_nested_model_default_partial_update_fields_set_keeps_default_values(env):
+    class Inner(BaseModel):
+        x: int = 1
+        y: int = 2
+
+    class Other(BaseModel):
+        x: int = 1
+
+    class Middle(BaseModel):
+        deep: Inner | None = Inner(x=5)
+        shown: Inner = Inner()
+        hidden: int = Field(0, exclude=True)
+        either: Other | Inner = Inner()
+        opts: dict = {'k': 1}
+        tags: list[str] = ['a']
+        w: int = 0
+        uid: str = Field(default_factory=lambda: uuid.uuid4().hex)
+        z: str = 'hello'
+
+        @field_serializer('shown')
+        def _shown(self, v: Inner) -> str:
+            return str(v)
+
+        @computed_field
+        @property
+        def size(self) -> int:
+            return len(self.tags)
+
+    default = Middle(w=0)
+    default.tags.append('b')
+
+    class Settings(BaseSettings, env_nested_delimiter='__', nested_model_default_partial_update=True):
+        middle: Middle = default
+
+    env.set('MIDDLE__Z', 'x')
+    env.set('MIDDLE__SHOWN__X', '5')
+    env.set('MIDDLE__EITHER__X', '5')
+    env.set('MIDDLE__OPTS', '{"k": 2}')
+    env.set('MIDDLE__HIDDEN', '3')
+    s = Settings()
+    # A changed list, a `default_factory` value and a field set to its class default on the default object are kept,
+    # an untouched nested default is not marked as set and a union keeps its member
+    assert s.middle == Middle(
+        shown=Inner(x=5), hidden=3, either=Inner(x=5), opts={'k': 2}, tags=['a', 'b'], uid=default.uid, w=0, z='x'
+    )
+    assert s.middle.model_fields_set == {'shown', 'hidden', 'either', 'opts', 'tags', 'uid', 'w', 'z'}
+    assert s.middle.shown.model_fields_set == {'x'}
+    # A source can still set a nested default to None
+    assert Settings(middle={'deep': None}).middle.deep is None
+
+
+def test_nested_model_default_partial_update_uncomparable_default(env):
+    class Ambiguous:
+        def __bool__(self):
+            raise ValueError('ambiguous')
+
+    class Matrix:
+        # Like a numpy array: `==` gives a value that has no truth value
+        __hash__ = None
+
+        def __eq__(self, other):
+            return Ambiguous()
+
+    class Model(BaseModel):
+        model_config = ConfigDict(arbitrary_types_allowed=True)
+        weights: Matrix = Matrix()
+        lr: float = 0.1
+
+    class Settings(BaseSettings, env_nested_delimiter='__', nested_model_default_partial_update=True):
+        model: Model = Model()
+
+    env.set('MODEL__LR', '0.5')
+    s = Settings()
+    assert s.model.lr == 0.5
+    assert s.model.model_fields_set == {'weights', 'lr'}
+
+
+def test_nested_model_default_partial_update_nan_default(env):
+    class Model(BaseModel):
+        ratio: float = float('nan')
+        lr: float = 0.1
+
+    class Settings(BaseSettings, env_nested_delimiter='__', nested_model_default_partial_update=True):
+        model: Model = Model()
+
+    env.set('MODEL__LR', '0.5')
+    assert Settings().model.model_fields_set == {'lr'}
+
+
+def test_nested_model_default_partial_update_discriminator_on_model_default(env):
+    class Cat(BaseModel):
+        kind: Literal['cat'] = 'cat'
+        name: str = 'tom'
+
+    class Settings(BaseSettings, env_nested_delimiter='__', nested_model_default_partial_update=True):
+        pet: Cat = Field(Cat(), discriminator='kind')
+
+    env.set('PET__KIND', 'dog')
+    with pytest.raises(ValidationError):
+        Settings()
+
+
+def test_nested_model_default_partial_update_root_model_default(env):
+    class Mounts(RootModel[dict[str, str]]):
+        root: dict[str, str] = {'root': '/', 'home': '/home'}
+
+    class Config(BaseModel):
+        mounts: Mounts = Mounts()
+        debug: bool = False
+
+    class Settings(BaseSettings, env_nested_delimiter='__', nested_model_default_partial_update=True):
+        mounts: Mounts = Mounts()
+        config: Config = Config()
+
+    env.set('MOUNTS__TMP', '/tmp')
+    env.set('CONFIG__MOUNTS__TMP', '/tmp')
+    s = Settings()
+    assert s.mounts.root == {'root': '/', 'home': '/home', 'tmp': '/tmp'}
+    assert s.config.mounts.root == {'root': '/', 'home': '/home', 'tmp': '/tmp'}
 
 
 def test_alias_resolution_init_source(env):
@@ -3399,6 +3719,189 @@ def test_secrets_file_is_a_directory_multiple_one(tmp_path):
     assert conf.foo == 'secret_value'  # value obtained from first directory
 
 
+def test_secrets_symlink_file_escaping_secrets_dir_is_ignored(tmp_path):
+    secrets_dir = tmp_path / 'secrets'
+    secrets_dir.mkdir()
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    outside.joinpath('passwd').write_text('outside-value')
+
+    link = secrets_dir / 'passwd'
+    try:
+        link.symlink_to(outside / 'passwd')
+    except OSError:
+        pytest.skip('symlinks not supported on this platform')
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(secrets_dir=secrets_dir)
+
+        passwd: str | None = None
+
+    with pytest.warns(UserWarning, match='attempted to load secret file .* but it resolves outside of'):
+        assert Settings().model_dump() == {'passwd': None}
+
+
+def test_secrets_in_tree_symlink_is_followed(tmp_path):
+    secrets_dir = tmp_path / 'secrets'
+    secrets_dir.mkdir()
+    data_dir = secrets_dir / '..data'
+    data_dir.mkdir()
+    (data_dir / 'passwd').write_text('in-tree-value')
+
+    link = secrets_dir / 'passwd'
+    try:
+        link.symlink_to(data_dir / 'passwd')
+    except OSError:
+        pytest.skip('symlinks not supported on this platform')
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(secrets_dir=secrets_dir)
+
+        passwd: str | None = None
+
+    assert Settings().model_dump() == {'passwd': 'in-tree-value'}
+
+
+def test_secrets_escaping_symlink_mocked_is_ignored(tmp_path, monkeypatch):
+    secrets_dir = tmp_path / 'secrets'
+    secrets_dir.mkdir()
+    file_path = secrets_dir / 'passwd'
+    file_path.write_text('outside-value')
+    outside_path = tmp_path / 'outside' / 'passwd'
+
+    orig_resolve = Path.resolve
+
+    def mock_resolve(self, *args, **kwargs):
+        if self == file_path:
+            return outside_path
+        return orig_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'resolve', mock_resolve)
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(secrets_dir=secrets_dir)
+
+        passwd: str | None = None
+
+    with pytest.warns(UserWarning, match='attempted to load secret file .* but it resolves outside of'):
+        assert Settings().model_dump() == {'passwd': None}
+
+
+def test_secrets_unresolvable_symlink_escaping_secrets_dir_is_ignored(tmp_path, plant_unresolvable_link):
+    # long enough that the planted link's target passes through a path longer than PATH_MAX
+    secrets_dir = tmp_path / ('s' * 150)
+    secrets_dir.mkdir()
+    plant_unresolvable_link(secrets_dir, 'passwd')
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(secrets_dir=secrets_dir)
+
+        passwd: str | None = None
+
+    with pytest.warns(UserWarning, match='attempted to load secret file .* but it could not be resolved'):
+        assert Settings().passwd is None
+
+
+def test_secrets_reads_the_resolved_file(tmp_path, monkeypatch):
+    secrets_dir = tmp_path / 'secrets'
+    secrets_dir.mkdir()
+    file_path = secrets_dir / 'passwd'
+    file_path.write_text('unchecked-value')
+    checked_path = secrets_dir / 'checked'
+    checked_path.write_text('checked-value')
+
+    orig_resolve = Path.resolve
+
+    def mock_resolve(self, *args, **kwargs):
+        if self == file_path:
+            return orig_resolve(checked_path, *args, **kwargs)
+        return orig_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'resolve', mock_resolve)
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(secrets_dir=secrets_dir)
+
+        passwd: str | None = None
+
+    # the file whose location was checked is the one that is read
+    assert Settings().passwd == 'checked-value'
+
+
+@pytest.mark.skipif(not secrets_provider._OPEN_BENEATH, reason='requires O_NOFOLLOW and dir_fd support (POSIX)')
+def test_secrets_component_swapped_for_symlink_is_not_followed(tmp_path):
+    secrets_dir = tmp_path / 'secrets'
+    secrets_dir.mkdir()
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    outside.joinpath('passwd').write_text('outside-value')
+    # as if `sub` had been a directory when `sub/passwd` was resolved, and was then replaced by a link
+    secrets_dir.joinpath('sub').symlink_to(outside)
+
+    with pytest.raises(OSError):
+        secrets_provider._read_secret_file(secrets_dir, secrets_dir / 'sub' / 'passwd')
+    secrets_dir.joinpath('passwd').symlink_to(outside / 'passwd')
+    with pytest.raises(OSError):
+        secrets_provider._read_secret_file(secrets_dir, secrets_dir / 'passwd')
+
+
+@pytest.mark.parametrize(
+    'open_beneath',
+    [
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(
+                not secrets_provider._OPEN_BENEATH, reason='requires O_NOFOLLOW and dir_fd support (POSIX)'
+            ),
+        ),
+        False,
+    ],
+)
+def test_secrets_read_secret_file(tmp_path, monkeypatch, open_beneath):
+    # without support, the resolved path is opened as is
+    monkeypatch.setattr(secrets_provider, '_OPEN_BENEATH', open_beneath)
+    secrets_dir = tmp_path / 'secrets'
+    secrets_dir.joinpath('sub').mkdir(parents=True)
+    secrets_dir.joinpath('sub', 'passwd').write_bytes(b'secret-value')
+
+    assert secrets_provider._read_secret_file(secrets_dir, secrets_dir / 'sub' / 'passwd') == b'secret-value'
+    assert secrets_provider._read_secret_file(secrets_dir, secrets_dir / 'sub' / 'passwd', 6) == b'secret'
+
+
+@pytest.mark.skipif(not hasattr(os, 'mkfifo'), reason='requires os.mkfifo (POSIX)')
+def test_secrets_read_secret_file_rejects_non_regular_file(tmp_path):
+    secrets_dir = tmp_path / 'secrets'
+    secrets_dir.mkdir()
+    # as if a FIFO had been swapped in for the file after it was checked
+    os.mkfifo(secrets_dir / 'passwd')
+
+    with pytest.raises(SettingsError, match='is not a regular file'):
+        secrets_provider._read_secret_file(secrets_dir, secrets_dir / 'passwd')
+
+
+def test_secrets_resolve_error_is_skipped(tmp_path, monkeypatch):
+    secrets_dir = tmp_path / 'secrets'
+    secrets_dir.mkdir()
+    file_path = secrets_dir / 'passwd'
+    file_path.write_text('val')
+
+    orig_resolve = Path.resolve
+
+    def mock_resolve(self, *args, **kwargs):
+        if self == file_path:
+            raise OSError('mocked resolve error')
+        return orig_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'resolve', mock_resolve)
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(secrets_dir=secrets_dir)
+        passwd: str | None = None
+
+    with pytest.warns(UserWarning, match='attempted to load secret file .* but it could not be resolved'):
+        assert Settings().passwd is None
+
+
 def test_secrets_dotenv_precedence(tmp_path):
     s = tmp_path / 'foo'
     s.write_text('foo_secret_value_str')
@@ -3867,6 +4370,61 @@ def test_dotenv_extra_forbid(tmp_path):
     ]
 
 
+def test_dotenv_empty_extra_value_allow(tmp_path):
+    p = tmp_path / '.env'
+    p.write_text('a=b\nx=\nno_value')
+
+    class Settings(BaseSettings):
+        a: str
+
+        model_config = SettingsConfigDict(env_file=p, extra='allow')
+
+    assert Settings().model_dump() == {'a': 'b', 'x': ''}
+
+
+def test_dotenv_empty_extra_value_forbid(tmp_path):
+    p = tmp_path / '.env'
+    p.write_text('a=b\nx=\nno_value')
+
+    class Settings(BaseSettings):
+        a: str
+
+        model_config = SettingsConfigDict(env_file=p, extra='forbid')
+
+    with pytest.raises(ValidationError) as exc_info:
+        Settings()
+    assert exc_info.value.errors(include_url=False) == [
+        {'type': 'extra_forbidden', 'loc': ('x',), 'msg': 'Extra inputs are not permitted', 'input': ''}
+    ]
+
+
+@pytest.mark.parametrize('extra', ['allow', 'forbid'])
+def test_dotenv_empty_extra_value_ignore_empty(tmp_path, extra):
+    p = tmp_path / '.env'
+    p.write_text('a=b\nx=\nno_value')
+
+    class Settings(BaseSettings):
+        a: str
+
+        model_config = SettingsConfigDict(env_file=p, extra=extra, env_ignore_empty=True)
+
+    assert Settings().model_dump() == {'a': 'b'}
+
+
+def test_dotenv_empty_extra_value_with_prefix(tmp_path):
+    p = tmp_path / '.env'
+    p.write_text('APP_a=b\nAPP_x=')
+
+    class Settings(BaseSettings):
+        a: str
+
+        model_config = SettingsConfigDict(env_file=p, env_prefix='APP_', extra='allow')
+
+    s = Settings()
+    assert s.a == 'b'
+    assert s.model_extra == {'x': ''}
+
+
 def test_dotenv_extra_case_insensitive(tmp_path):
     p = tmp_path / '.env'
     p.write_text('a=b')
@@ -4092,6 +4650,127 @@ def test_env_parse_enums_with_nested_annotated(env):
     env.set('FRUIT', 'kiwi')
 
     assert Settings(_env_parse_enums=True).fruit == FruitsEnum.kiwi
+
+
+def test_env_parse_enums_in_list(env):
+    class Settings(BaseSettings):
+        fruits: list[FruitsEnum] = []
+        optional_fruits: list[FruitsEnum] | None = None
+        fruit_tuple: tuple[FruitsEnum, ...] = ()
+        words: list[str] = []
+
+    env.set('FRUITS', '["kiwi", "lime"]')
+    env.set('OPTIONAL_FRUITS', '["pear", 2]')
+    env.set('FRUIT_TUPLE', '["lime"]')
+    env.set('WORDS', '["kiwi"]')
+
+    s = Settings(_env_parse_enums=True)
+    assert s.fruits == [FruitsEnum.kiwi, FruitsEnum.lime]
+    assert s.optional_fruits == [FruitsEnum.pear, FruitsEnum.lime]
+    assert s.fruit_tuple == (FruitsEnum.lime,)
+    assert s.words == ['kiwi']
+
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(_env_parse_enums=False)
+    assert [err['loc'] for err in exc_info.value.errors(include_url=False)] == [
+        ('fruits', 0),
+        ('fruits', 1),
+        ('optional_fruits', 0),
+        ('fruit_tuple', 0),
+    ]
+
+
+def test_env_parse_enums_in_fixed_tuple_only_converts_enum_positions(env):
+    class Settings(BaseSettings):
+        pair: tuple[str, FruitsEnum]
+        mixed: tuple[FruitsEnum, str, FruitsEnum]
+
+    env.set('PAIR', '["kiwi", "lime"]')
+    env.set('MIXED', '["pear", "kiwi", "kiwi"]')
+
+    s = Settings(_env_parse_enums=True)
+    assert s.pair == ('kiwi', FruitsEnum.lime)
+    assert s.mixed == (FruitsEnum.pear, 'kiwi', FruitsEnum.kiwi)
+
+
+def test_env_parse_enums_in_annotated_list_inside_optional(env):
+    class Settings(BaseSettings):
+        fruits: Annotated[list[FruitsEnum], MinLen(1)] | None = None
+
+    env.set('FRUITS', '["kiwi", "lime"]')
+
+    s = Settings(_env_parse_enums=True)
+    assert s.fruits == [FruitsEnum.kiwi, FruitsEnum.lime]
+
+
+def test_env_parse_enums_in_dict_and_nested_containers(env):
+    class Nested(BaseModel):
+        fruits: list[FruitsEnum] = []
+
+    class Settings(BaseSettings, env_nested_delimiter='__'):
+        by_name: dict[str, FruitsEnum] = {}
+        by_fruit: dict[FruitsEnum, int] = {}
+        grid: list[list[FruitsEnum]] = []
+        baskets: dict[str, list[FruitsEnum]] = {}
+        nested: Nested = Nested()
+
+    env.set('BY_NAME', '{"a": "kiwi", "b": 2}')
+    env.set('BY_FRUIT', '{"lime": 3}')
+    env.set('GRID', '[["kiwi"], ["pear", "lime"]]')
+    env.set('BASKETS__a', '["kiwi"]')
+    env.set('NESTED__FRUITS', '["lime"]')
+
+    s = Settings(_env_parse_enums=True)
+    assert s.by_name == {'a': FruitsEnum.kiwi, 'b': FruitsEnum.lime}
+    assert s.by_fruit == {FruitsEnum.lime: 3}
+    assert s.grid == [[FruitsEnum.kiwi], [FruitsEnum.pear, FruitsEnum.lime]]
+    assert s.baskets == {'a': [FruitsEnum.kiwi]}
+    assert s.nested.fruits == [FruitsEnum.lime]
+
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(_env_parse_enums=False)
+    assert [err['loc'] for err in exc_info.value.errors(include_url=False)] == [
+        ('by_name', 'a'),
+        ('by_fruit', 'lime', '[key]'),
+        ('grid', 0, 0),
+        ('grid', 1, 0),
+        ('grid', 1, 1),
+        ('baskets', 'a', 0),
+        ('nested', 'fruits', 0),
+    ]
+
+
+def test_env_parse_enums_in_union_of_lists_only_converts_matching_branch(env):
+    class Settings(BaseSettings):
+        fruits_or_words: list[FruitsEnum] | list[str] = []
+        words_or_fruits: list[str] | list[FruitsEnum] = []
+
+    env.set('FRUITS_OR_WORDS', '["kiwi", "free"]')
+    env.set('WORDS_OR_FRUITS', '["kiwi", "lime"]')
+
+    s = Settings(_env_parse_enums=True)
+    assert s.fruits_or_words == ['kiwi', 'free']
+    assert s.words_or_fruits == [FruitsEnum.kiwi, FruitsEnum.lime]
+
+
+def test_env_parse_enums_does_not_reparse_str_enum_member(env):
+    class Swapped(StrEnum):
+        A = 'B'
+        B = 'A'
+
+    class Child(BaseModel):
+        value: Swapped = Swapped.B
+        values: list[Swapped] = []
+
+    class Settings(BaseSettings, env_nested_delimiter='__'):
+        child: Child = Child()
+
+    env.set('CHILD__VALUE', 'A')
+    env.set('CHILD__VALUES', '["A"]')
+
+    s = Settings(_env_parse_enums=True)
+    assert s.child.value is Swapped.A
+    assert s.child.values == [Swapped.A]
 
 
 def test_env_parse_none_str(env):
@@ -4435,6 +5114,80 @@ def test_env_nested_dict_complex_value_type(env):
     env.set('nested_field__key', '["a", "b"]')
     s = Settings()
     assert s.model_dump() == {'nested_field': {'key': ['a', 'b']}}
+
+
+@pytest.mark.parametrize(
+    'value_type,value',
+    [
+        (list[dict[str, str]], [{'k': 'v'}]),
+        (dict[str, list[str]], {'k': ['v']}),
+        (dict[str, dict[str, int]], {'k': {'nested': 1}}),
+        (list[list[dict[str, str]]], [[{'k': 'v'}]]),
+        (Annotated[list[dict[str, str]], Field(min_length=1)], [{'k': 'v'}]),
+    ],
+)
+def test_env_nested_dict_nested_container_value_type(env, value_type, value):
+    """Regression test for https://github.com/pydantic/pydantic-settings/issues/1107"""
+
+    class Settings(BaseSettings):
+        nested_field: dict[str, value_type]
+
+        model_config = SettingsConfigDict(env_nested_delimiter='__')
+
+    env.set('nested_field__key', json.dumps(value))
+    s = Settings()
+    assert s.model_dump() == {'nested_field': {'key': value}}
+
+
+class _DictOfListOfDicts(BaseModel):
+    d: dict[str, list[dict[str, str]]] = {}
+
+
+@pytest.mark.parametrize(
+    'annotation,env_name,expected',
+    [
+        (typing.Optional[dict[str, list[dict[str, str]]]], 'field__key', {'key': [{'k': 'v'}]}),  # noqa: UP045
+        (dict[str, list[dict[str, str]]] | None, 'field__key', {'key': [{'k': 'v'}]}),
+        (_DictOfListOfDicts, 'field__d__key', {'d': {'key': [{'k': 'v'}]}}),
+        (dict[str, _DictOfListOfDicts], 'field__a__d__key', {'a': {'d': {'key': [{'k': 'v'}]}}}),
+    ],
+)
+def test_env_nested_dict_nested_container_value_type_in_wrapper(env, annotation, env_name, expected):
+    """Regression test for https://github.com/pydantic/pydantic-settings/issues/1107"""
+
+    class Settings(BaseSettings):
+        field: annotation
+
+        model_config = SettingsConfigDict(env_nested_delimiter='__')
+
+    env.set(env_name, '[{"k": "v"}]')
+    s = Settings()
+    assert s.model_dump() == {'field': expected}
+
+
+def test_env_nested_dict_model_value_key_matching_model_field(env):
+    """A dict key that matches a field name of the dict's value model is still a dict key."""
+
+    class Value(BaseModel):
+        name: str
+        count: int = 0
+
+    class Settings(BaseSettings):
+        values: dict[str, Value]
+
+        model_config = SettingsConfigDict(env_nested_delimiter='__')
+
+    env.set('values__name', '{"name": "a", "count": 1}')
+    env.set('values__count', '{"name": "b", "count": 2}')
+    env.set('values__other__name', 'c')
+    s = Settings()
+    assert s.model_dump() == {
+        'values': {
+            'name': {'name': 'a', 'count': 1},
+            'count': {'name': 'b', 'count': 2},
+            'other': {'name': 'c', 'count': 0},
+        }
+    }
 
 
 ListOrStr = TypeAliasType('ListOrStr', list[str] | str)
@@ -5380,6 +6133,57 @@ def test_env_strict_coercion(env):
     }
 
 
+def test_env_strict_coercion_json_string_items(env):
+    class StrictSettings(BaseSettings, strict=True):
+        floats: list[float] = []
+        ints_or_strs: list[int] | list[str] = []
+        prices: dict[str, float] = {}
+        strict_ints: list[StrictInt] = []
+
+    env.set('FLOATS', '["0.5", 1.5]')
+    env.set('INTS_OR_STRS', '["007"]')
+    env.set('PRICES', '{"a": "2.5"}')
+    s = StrictSettings()
+    assert s.floats == [0.5, 1.5]
+    assert s.ints_or_strs == ['007']
+    assert s.prices == {'a': 2.5}
+
+    # only strings are converted, so values JSON already typed keep strict validation
+    env.set('FLOATS', '[true]')
+    env.set('STRICT_INTS', '["1"]')
+    with pytest.raises(ValidationError) as exc_info:
+        StrictSettings()
+    assert [err['loc'] for err in exc_info.value.errors(include_url=False)] == [('floats', 0), ('strict_ints', 0)]
+
+
+def test_env_strict_coercion_json_nested_models(env):
+    """Models and dataclasses own their config, so the strict check must not pass one to `TypeAdapter`."""
+
+    class Child(BaseModel):
+        x: float = 0
+
+    @pydantic_dataclasses.dataclass
+    class ChildDataclass:
+        x: float = 0
+
+    class StrictSettings(BaseSettings, strict=True):
+        child: Child = Child()
+        child_dataclass: ChildDataclass = ChildDataclass()
+        children: list[Child] = []
+
+    env.set('CHILD', '{"x": 0.5}')
+    env.set('CHILD_DATACLASS', '{"x": 0.5}')
+    env.set('CHILDREN', '[{"x": 1.5}]')
+    s = StrictSettings()
+    assert s.child == Child(x=0.5)
+    assert s.child_dataclass == ChildDataclass(x=0.5)
+    assert s.children == [Child(x=1.5)]
+
+    env.set('CHILDREN', '["not a model"]')
+    with pytest.raises(ValidationError):
+        StrictSettings()
+
+
 def test_env_strict_coercion_optional_strict_types(env):
     class StrictSettings(BaseSettings, strict=True):
         my_bool: StrictBool | None = None
@@ -5482,6 +6286,22 @@ def test_env_strict_coercion_json_decodes_to_str(env):
             'input': '"hello"',
         }
     ]
+
+
+def test_env_strict_coercion_json_fallback_error_hides_input(tmp_path):
+    """An error from the JSON fallback is not chained to the strict validation error holding the input."""
+
+    class Settings(BaseSettings, strict=True, hide_input_in_errors=True):
+        my_int: int = 0
+
+    # Too deeply nested for `json.loads`, which raises a `RecursionError` rather than a `JSONDecodeError`.
+    # Read from a dotenv file, as Windows limits environment variables to 32767 characters.
+    env_file = tmp_path / '.env'
+    env_file.write_text('MY_INT=' + '[' * 100_000 + 'my-secret')
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(_env_file=env_file)
+    assert exc_info.value.errors(include_input=False)[0]['loc'] == ('my_int',)
+    assert 'my-secret' not in ''.join(traceback.format_exception(exc_info.value))
 
 
 def test_matches_alias_path_head_non_field_info():
