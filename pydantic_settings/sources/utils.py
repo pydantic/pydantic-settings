@@ -16,7 +16,7 @@ from itertools import islice
 from pathlib import Path
 from typing import Any, TypedDict, TypeVar, cast, get_args, get_origin
 
-from pydantic import BaseModel, Json, RootModel, Secret
+from pydantic import AliasChoices, AliasPath, BaseModel, Json, JsonValue, RootModel, Secret
 from pydantic._internal._utils import is_model_class
 from pydantic.dataclasses import is_pydantic_dataclass
 from pydantic.fields import FieldInfo
@@ -458,6 +458,137 @@ def _parse_json_float(value: str) -> Decimal | float:
     return number
 
 
+def _decimals_to_floats(value: Any) -> Any:
+    if isinstance(value, Decimal):
+        return float(value)
+    if isinstance(value, list):
+        return [_decimals_to_floats(item) for item in value]
+    if isinstance(value, dict):
+        return {k: _decimals_to_floats(v) for k, v in value.items()}
+    return value
+
+
+_PLAIN_NUMBER_TARGETS = (Any, object, float, JsonValue, type(None))
+_SCALAR_TYPES = (type(None), bool, int, float, str, bytes, Decimal)
+
+
+def _restore_members(annotations: tuple[Any, ...], _seen: tuple[Any, ...] = ()) -> list[Any]:
+    """Flatten `annotations` into union members, unwrapping `RootModel`s and keeping `JsonValue` whole."""
+    members: list[Any] = []
+    for ann in annotations:
+        ann = _strip_annotated(ann)
+        resolved = ann if ann is JsonValue else _resolve_type_alias(ann)
+        if resolved is not ann:
+            members.extend(_restore_members((resolved,), _seen))
+        elif is_union_origin(get_origin(ann)):
+            members.extend(_restore_members(get_args(ann), _seen))
+        elif _lenient_issubclass(ann, RootModel):
+            # A `RootModel` whose root refers back to itself adds nothing on the second visit.
+            if ann not in _seen:
+                root_model = cast('type[RootModel[Any]]', ann)
+                members.extend(_restore_members((root_model.model_fields['root'].annotation,), (*_seen, ann)))
+        else:
+            members.append(ann)
+    return members
+
+
+def _match_model_field_key(field_name: str, field_info: FieldInfo, key: str) -> bool:
+    if key in (field_name, field_info.alias):
+        return True
+    validation_alias = field_info.validation_alias
+    if isinstance(validation_alias, str):
+        return validation_alias == key
+    if isinstance(validation_alias, AliasChoices):
+        return any(choice == key for choice in validation_alias.choices)
+    return False
+
+
+def _child_annotations_for_dict_key(members: tuple[Any, ...], key: str) -> tuple[Any, ...]:
+    children: list[Any] = []
+    for member in members:
+        if _is_model_or_dataclass(member):
+            for fname, finfo in _get_model_fields(member).items():
+                if _match_model_field_key(fname, finfo, key):
+                    children.append(finfo.annotation)
+        elif _lenient_issubclass(get_origin(member), Mapping):
+            children.append(get_args(member)[-1])
+    return tuple(children)
+
+
+def _child_annotations_for_list_index(members: tuple[Any, ...], index: int) -> tuple[Any, ...]:
+    children: list[Any] = []
+    for member in members:
+        origin = get_origin(member)
+        args = get_args(member)
+        if origin is tuple:
+            if len(args) == 2 and args[1] is Ellipsis:
+                children.append(args[0])
+            elif index < len(args):
+                children.append(args[index])
+        elif _lenient_issubclass(origin, (Sequence, AbstractSet, deque)):
+            children.append(args[0])
+    return tuple(children)
+
+
+def _is_followable_container(member: Any) -> bool:
+    """Whether the `_child_annotations_*` helpers can resolve the children of `member`.
+
+    A container without type arguments, such as a bare `typing.Dict`, names no child types, so it is not followable.
+    """
+    origin = get_origin(member)
+    return _is_model_or_dataclass(member) or (
+        bool(get_args(member))
+        and (origin is tuple or _lenient_issubclass(origin, (Mapping, Sequence, AbstractSet, deque)))
+    )
+
+
+def _alias_path_heads(field_info: FieldInfo) -> list[str | int]:
+    """The first segment of each `AliasPath` among the validation aliases of `field_info`."""
+    alias = field_info.validation_alias
+    choices = alias.choices if isinstance(alias, AliasChoices) else [alias]
+    return [choice.path[0] for choice in choices if isinstance(choice, AliasPath)]
+
+
+def _restore_non_decimal_floats_for_annotations(value: Any, annotations: tuple[Any, ...]) -> Any:
+    if not isinstance(value, (Decimal, list, dict)):
+        return value
+    members = _restore_members(annotations)
+    if not members:
+        return value
+    if all(member in _PLAIN_NUMBER_TARGETS for member in members):
+        return _decimals_to_floats(value)
+    if isinstance(value, Decimal):
+        return value
+    containers = tuple(member for member in members if not _lenient_issubclass(member, _SCALAR_TYPES))
+    if not all(_is_followable_container(member) for member in containers):
+        return value
+    if isinstance(value, list):
+        return [
+            _restore_non_decimal_floats_for_annotations(item, _child_annotations_for_list_index(containers, idx))
+            for idx, item in enumerate(value)
+        ]
+    # A key an `AliasPath` starts at can also feed another field, so its value is left as parsed.
+    path_heads = {
+        head
+        for member in containers
+        if _is_model_or_dataclass(member)
+        for field_info in _get_model_fields(member).values()
+        for head in _alias_path_heads(field_info)
+    }
+    return {
+        k: v
+        if k in path_heads
+        else _restore_non_decimal_floats_for_annotations(v, _child_annotations_for_dict_key(containers, k))
+        for k, v in value.items()
+    }
+
+
+def _restore_non_decimal_floats(value: Any, annotation: Any) -> Any:
+    """Convert `Decimal` values parsed from JSON back to `float` only where every candidate type at that position
+    wants a plain JSON number (`Any`, `object`, `float`, `JsonValue` or `None`); everything else is left as parsed."""
+    return _restore_non_decimal_floats_for_annotations(value, (annotation,))
+
+
 def _get_alias_names(
     field_name: str,
     field_info: FieldInfo,
@@ -567,6 +698,7 @@ __all__ = [
     '_resolve_config_file',
     '_resolve_setting',
     '_resolve_type_alias',
+    '_restore_non_decimal_floats',
     '_strip_annotated',
     '_union_has_strict_types',
     '_union_is_complex',

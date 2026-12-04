@@ -12,14 +12,15 @@ import typing
 import uuid
 import warnings
 import weakref
-from collections.abc import Callable, Hashable
+from collections.abc import Callable, Generator, Hashable, Iterable
 from collections.abc import Set as AbstractSet
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from enum import Enum, IntEnum, StrEnum
+from fractions import Fraction
 from pathlib import Path
-from typing import Annotated, Any, ClassVar, Generic, Literal, TypeVar
+from typing import Annotated, Any, ClassVar, Generic, Literal, NamedTuple, TypeVar
 from unittest import mock
 
 import pytest
@@ -35,6 +36,7 @@ from pydantic import (
     Field,
     HttpUrl,
     Json,
+    JsonValue,
     PostgresDsn,
     PydanticUserError,
     RootModel,
@@ -53,7 +55,7 @@ from pydantic import (
     dataclasses as pydantic_dataclasses,
 )
 from pydantic.fields import FieldInfo
-from typing_extensions import TypeAliasType, override
+from typing_extensions import TypeAliasType, TypedDict, override
 
 from pydantic_settings import (
     BaseSettings,
@@ -621,6 +623,320 @@ def test_parse_json_float(value, expected):
     result = _parse_json_float(value)
     assert type(result) is type(expected)
     assert result == expected
+
+
+def test_json_decimal_with_sibling_json_value(env, tmp_path):
+    class PriceRoot(RootModel[Decimal]):
+        pass
+
+    class Profile(BaseModel):
+        price: Decimal
+        raw: JsonValue
+        extra_any: Any = None
+        aliased: Decimal = Field(default=Decimal(0), alias='unit_price')
+        v_aliased: Decimal = Field(default=Decimal(0), validation_alias='v_price')
+        choice_aliased: Decimal = Field(default=Decimal(0), validation_alias=AliasChoices('c1', 'c2'))
+        wrapped: PriceRoot | None = None
+
+    class Settings(BaseSettings):
+        profile: Profile
+        profiles: dict[str, Profile] = {}
+        pair: tuple[Decimal, JsonValue] | None = None
+        variadic: tuple[Decimal, ...] | Decimal = ()
+        mixed_union: Profile | JsonValue | None = None
+        decimal_or_map: Decimal | dict[str, Decimal] | None = None
+
+    payload = '{"price":"0.123456789012345678901234500","raw":1.25}'
+    env.set('PROFILE', payload)
+    assert Settings(_env_file=None).profile == Profile.model_validate_json(payload)
+
+    rich_payload = (
+        '{"price":0.123456789012345678901234500,'
+        '"raw":{"values":[1.25],"ok":true},'
+        '"extra_any":2.5,'
+        '"unit_price":3.10,'
+        '"v_price":4.20,'
+        '"c2":5.30,'
+        '"wrapped":6.40,'
+        '"unknown_extra":7.5}'
+    )
+    env.set('PROFILE', rich_payload)
+    env.set('PROFILES', f'{{"first":{rich_payload}}}')
+    env.set('PAIR', '[1.10, 1.25]')
+    env.set('VARIADIC', '[2.10, 3.20]')
+    env.set('DECIMAL_OR_MAP', '{"a": 8.90}')
+
+    s = Settings(_env_file=None)
+    assert str(s.profile.price) == '0.123456789012345678901234500'
+    assert s.profile.raw == {'values': [1.25], 'ok': True}
+    assert type(s.profile.raw['values'][0]) is float
+    assert type(s.profile.extra_any) is float and s.profile.extra_any == 2.5
+    assert str(s.profile.aliased) == '3.10'
+    assert str(s.profile.v_aliased) == '4.20'
+    assert str(s.profile.choice_aliased) == '5.30'
+    assert s.profile.wrapped is not None and str(s.profile.wrapped.root) == '6.40'
+    assert str(s.profiles['first'].price) == '0.123456789012345678901234500'
+    assert s.profiles['first'].raw == {'values': [1.25], 'ok': True}
+    assert s.pair is not None and str(s.pair[0]) == '1.10' and s.pair[1] == 1.25 and type(s.pair[1]) is float
+    assert isinstance(s.variadic, tuple) and [str(v) for v in s.variadic] == ['2.10', '3.20']
+    assert s.mixed_union is None
+    assert isinstance(s.decimal_or_map, dict) and str(s.decimal_or_map['a']) == '8.90'
+
+    # A number under a union mixing a model with `JsonValue` is left as parsed, as on main
+    env.set('MIXED_UNION', '1.25')
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)
+    env.pop('MIXED_UNION')
+
+    # Also verify excess elements past a fixed-length tuple don't crash and are left as parsed
+    env.set('PAIR', '[1.10, 1.25, 2.5]')
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)
+    env.pop('PAIR')
+
+    # Also verify dotenv and CLI sources
+    env.pop('PROFILE')
+    dotenv_file = tmp_path / '.env'
+    dotenv_file.write_text(f"PROFILE='{payload}'\n")
+    assert Settings(_env_file=dotenv_file).profile == Profile.model_validate_json(payload)
+
+    cli_settings = CliApp.run(Settings, cli_args=['--profile', payload])
+    assert cli_settings.profile == Profile.model_validate_json(payload)
+
+
+class _DecimalTypedDict(TypedDict):
+    first: Decimal
+
+
+class _DecimalNamedTuple(NamedTuple):
+    first: Decimal
+
+
+@dataclasses.dataclass
+class _DecimalDataclass:
+    first: Decimal
+
+
+class _InnerWithNamedTuple(BaseModel):
+    pair: _DecimalNamedTuple
+
+
+_PRECISE = '0.1234567890123456789'
+
+
+@pytest.mark.parametrize(
+    'annotation, field, payload, read, expected',
+    [
+        pytest.param(
+            Iterable[Decimal],
+            Field(),
+            f'{{"first": [{_PRECISE}, 1.10], "raw": 0.5}}',
+            lambda v: [str(x) for x in v],
+            [_PRECISE, '1.10'],
+            id='iterable',
+        ),
+        pytest.param(
+            Secret[Decimal],
+            Field(),
+            f'{{"first": {_PRECISE}, "raw": 0.5}}',
+            lambda v: str(v.get_secret_value()),
+            _PRECISE,
+            id='secret',
+        ),
+        pytest.param(
+            Decimal,
+            Field(validation_alias=AliasPath('prices', 0)),
+            f'{{"prices": [{_PRECISE}, 1.10], "raw": 0.5}}',
+            str,
+            _PRECISE,
+            id='alias_path',
+        ),
+        pytest.param(
+            Decimal,
+            Field(validation_alias=AliasChoices('first', AliasPath('prices', 0))),
+            f'{{"prices": [{_PRECISE}, 1.10], "raw": 0.5}}',
+            str,
+            _PRECISE,
+            id='alias_choices_path',
+        ),
+        pytest.param(
+            Generator[Decimal, None, None],
+            Field(),
+            f'{{"first": [{_PRECISE}, 1.10], "raw": 0.5}}',
+            lambda v: [str(x) for x in v],
+            [_PRECISE, '1.10'],
+            id='generator',
+        ),
+        pytest.param(
+            _DecimalTypedDict,
+            Field(),
+            f'{{"price": 1.10, "first": {{"first": {_PRECISE}}}, "raw": 0.5}}',
+            lambda v: str(v['first']),
+            _PRECISE,
+            id='typed_dict',
+        ),
+        pytest.param(
+            _DecimalNamedTuple,
+            Field(),
+            f'{{"price": 1.10, "first": [{_PRECISE}], "raw": 0.5}}',
+            lambda v: str(v.first),
+            _PRECISE,
+            id='named_tuple',
+        ),
+        pytest.param(
+            _DecimalDataclass,
+            Field(),
+            f'{{"price": 1.10, "first": {{"first": {_PRECISE}}}, "raw": 0.5}}',
+            lambda v: str(v.first),
+            _PRECISE,
+            id='stdlib_dataclass',
+        ),
+        pytest.param(
+            _InnerWithNamedTuple,
+            Field(),
+            f'{{"price": 1.10, "first": {{"pair": [{_PRECISE}]}}, "raw": 0.5}}',
+            lambda v: str(v.pair.first),
+            _PRECISE,
+            id='model_with_named_tuple',
+        ),
+        pytest.param(
+            Decimal | _DecimalTypedDict,
+            Field(),
+            f'{{"price": 1.10, "first": {{"first": {_PRECISE}}}, "raw": 0.5}}',
+            lambda v: str(v['first']),
+            _PRECISE,
+            id='decimal_or_typed_dict',
+        ),
+        pytest.param(
+            Fraction,
+            Field(),
+            '{"price": 1.10, "first": 0.1, "raw": 0.5}',
+            lambda v: v,
+            Fraction(1, 10),
+            id='fraction',
+        ),
+    ],
+)
+def test_json_decimal_kept_where_annotation_cannot_be_followed(env, annotation, field, payload, read, expected):
+    class Plan(BaseModel):
+        price: Decimal = Decimal(0)
+        first: annotation = field
+        raw: JsonValue = None
+
+    class Settings(BaseSettings):
+        plan: Plan
+
+    env.set('PLAN', payload)
+    plan = Settings(_env_file=None).plan
+    assert read(plan.first) == expected
+    assert plan.raw == 0.5 and type(plan.raw) is float
+
+
+def test_json_decimal_restores_floats_in_plain_containers(env):
+    FloatMap = TypeAliasType('FloatMap', dict[str, float])
+
+    class Plan(BaseModel):
+        price: Decimal
+        mapping: dict[str, Any]
+        items: list[JsonValue]
+        maybe: float | None
+        many: tuple[float, ...]
+        aliased: FloatMap = {}
+        either_list: list[float] | dict[str, float] = []
+        either_map: list[float] | dict[str, float] = {}
+
+    class Settings(BaseSettings):
+        plan: Plan
+
+    env.set(
+        'PLAN',
+        '{"price": 1.10, "mapping": {"a": 0.5}, "items": [0.25, {"b": 0.75}], "maybe": 1.5, "many": [2.5, 3.5],'
+        ' "aliased": {"c": 4.5}, "either_list": [5.5], "either_map": {"d": 6.5}}',
+    )
+    plan = Settings(_env_file=None).plan
+    assert str(plan.price) == '1.10'
+    assert plan.mapping == {'a': 0.5} and type(plan.mapping['a']) is float
+    assert plan.items == [0.25, {'b': 0.75}] and type(plan.items[0]) is float and type(plan.items[1]['b']) is float
+    assert plan.maybe == 1.5 and type(plan.maybe) is float
+    assert plan.many == (2.5, 3.5) and all(type(v) is float for v in plan.many)
+    assert plan.aliased == {'c': 4.5} and type(plan.aliased['c']) is float
+    assert plan.either_list == [5.5] and type(plan.either_list[0]) is float
+    assert plan.either_map == {'d': 6.5} and type(plan.either_map['d']) is float
+
+
+@pytest.mark.parametrize(
+    'annotation, payload, expected',
+    [
+        pytest.param(typing.Dict, '{"a": 0.5}', {'a': 0.5}, id='dict'),  # noqa: UP006
+        pytest.param(typing.List, '[0.5]', [0.5], id='list'),  # noqa: UP006
+        pytest.param(typing.Sequence, '[0.5]', [0.5], id='sequence'),
+        pytest.param(typing.Set, '[0.5]', {0.5}, id='set'),  # noqa: UP006
+        pytest.param(typing.Tuple, '[0.5]', (0.5,), id='tuple'),  # noqa: UP006
+    ],
+)
+def test_json_decimal_next_to_container_without_type_arguments(env, annotation, payload, expected):
+    class Plan(BaseModel):
+        price: Decimal
+        meta: annotation
+
+    class Settings(BaseSettings):
+        plan: Plan
+
+    env.set('PLAN', f'{{"price": 1.10, "meta": {payload}}}')
+    plan = Settings(_env_file=None).plan
+    assert str(plan.price) == '1.10'
+    assert plan.meta == expected
+
+
+def test_json_decimal_alias_path_shares_key_with_plain_field(env):
+    class Plan(BaseModel):
+        first: Decimal = Field(validation_alias=AliasPath('prices', 0))
+        prices: list[float] = []
+
+    class Settings(BaseSettings):
+        plan: Plan
+
+    env.set('PLAN', '{"prices": [0.1234567890123456789, 1.10]}')
+    plan = Settings(_env_file=None).plan
+    assert str(plan.first) == '0.1234567890123456789'
+    assert plan.prices == [0.1234567890123456789, 1.10]
+
+
+def test_json_decimal_top_level_alias_path(env):
+    class Item(BaseModel):
+        price: Decimal
+        ratio: float
+
+    # Both fields read the `cfg` value; the one decoded for `item` must not round the number `amount` takes.
+    class Settings(BaseSettings):
+        amount: Decimal = Field(validation_alias=AliasPath('cfg', 'ratio'))
+        item: Item = Field(validation_alias=AliasPath('cfg', 'item'))
+
+    env.set('CFG', '{"item": {"price": 1.10, "ratio": 0.5}, "ratio": 0.1234567890123456789}')
+    s = Settings(_env_file=None)
+    assert str(s.amount) == '0.1234567890123456789'
+    assert str(s.item.price) == '1.10'
+    assert s.item.ratio == 0.5
+
+
+def test_json_decimal_self_referential_root_model(env):
+    class Node(RootModel['Node | Decimal']):
+        pass
+
+    Node.model_rebuild()
+
+    class Plan(BaseModel):
+        price: Decimal
+        node: Node
+        raw: JsonValue = None
+
+    class Settings(BaseSettings):
+        plan: Plan
+
+    env.set('PLAN', '{"price": 1.10, "node": 0.1234567890123456789, "raw": 0.5}')
+    plan = Settings(_env_file=None).plan
+    assert str(plan.node.root) == '0.1234567890123456789'
+    assert plan.raw == 0.5 and type(plan.raw) is float
 
 
 def test_merge_dict(env):
