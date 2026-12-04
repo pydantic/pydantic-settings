@@ -4803,6 +4803,123 @@ def test_cli_serialize_positional_args():
     assert CliApp.run(Cfg, cli_args=serialized_cli_args).model_dump() == cfg.model_dump()
 
 
+@pytest.mark.parametrize('base', [BaseModel, BaseSettings])
+@pytest.mark.parametrize('positionals_first', [False, True])
+def test_cli_serialize_preserves_default_before_provided_positional(base, positionals_first):
+    class Cfg(base):
+        first: CliPositionalArg[str] = 'first'
+        second: CliPositionalArg[str] = 'second'
+        last: CliPositionalArg[str] = 'last'
+        option: str = 'default'
+
+    assert CliApp.serialize(Cfg()) == []
+    assert CliApp.serialize(Cfg(first='provided')) == ['provided']
+
+    cfg = Cfg(second='provided', option='value')
+    args = CliApp.serialize(cfg, positionals_first=positionals_first)
+    positionals = ['first', 'provided']
+    optional = ['--option', 'value']
+    assert args == (positionals + optional if positionals_first else optional + positionals)
+    assert CliApp.run(Cfg, cli_args=args) == cfg
+
+
+def test_cli_serialize_omits_default_before_required_positional():
+    class Cfg(BaseSettings):
+        first: CliPositionalArg[str] = 'first'
+        second: CliPositionalArg[str]
+
+    cfg = Cfg(second='provided')
+    args = CliApp.serialize(cfg)
+    assert args == ['provided']
+    assert CliApp.run(Cfg, cli_args=args) == cfg
+
+
+@pytest.mark.parametrize('values', [[], ['a', 'b']])
+def test_cli_serialize_preserves_default_before_variadic_positional(values):
+    class Cfg(BaseSettings):
+        remaining: CliPositionalArg[list[str]] = ['remaining']
+        first: CliPositionalArg[str] = 'first'
+
+    cfg = Cfg(remaining=values)
+    args = CliApp.serialize(cfg)
+    assert args == ['first', *(values or ['[]'])]
+    assert CliApp.run(Cfg, cli_args=args) == cfg
+
+
+def test_cli_serialize_preserves_defaults_at_nested_positional_slots():
+    class Nested(BaseModel):
+        item: CliPositionalArg[str] = 'nested'
+        option: str = 'default'
+
+    class Cfg(BaseSettings):
+        first: Nested = Nested(option='outer')
+        second: Nested = Nested()
+        root: CliPositionalArg[str] = 'root'
+
+    cfg = Cfg(second=Nested(item='provided'))
+    args = CliApp.serialize(cfg)
+    assert args == ['--first.option', 'outer', 'root', 'nested', 'provided']
+    assert CliApp.run(Cfg, cli_args=args) == cfg
+
+
+def test_cli_serialize_uses_positional_requiredness_of_each_nested_model():
+    class Child(BaseModel):
+        item: CliPositionalArg[str]
+
+    class Cfg(BaseSettings):
+        first: CliPositionalArg[str] = '--literal-default'
+        required: Child
+        optional: Child = Child(item='keep')
+
+    cfg = Cfg(required=Child(item='provided'))
+    args = CliApp.serialize(cfg)
+    assert args == ['provided']
+    assert CliApp.run(Cfg, cli_args=args) == cfg
+
+
+def test_cli_serialize_preserves_default_inside_subcommand():
+    class Command(BaseModel):
+        first: CliPositionalArg[str] = 'first'
+        second: CliPositionalArg[str] = 'second'
+
+    class Cfg(BaseSettings):
+        root: CliPositionalArg[str]
+        command: CliSubCommand[Command]
+
+    cfg = Cfg(root='root', command=Command(second='provided'))
+    args = CliApp.serialize(cfg)
+    assert args == ['root', 'command', 'first', 'provided']
+    assert CliApp.run(Cfg, cli_args=args) == cfg
+
+
+def test_cli_serialize_omits_default_positional_with_an_alias_path():
+    class AliasChild(BaseModel):
+        alias_value: CliPositionalArg[str] = Field('intrinsic', validation_alias=AliasPath('values', 0))
+
+    class PositionalChild(BaseModel):
+        value: CliPositionalArg[str] = 'second'
+
+    class Cfg(BaseSettings):
+        first: AliasChild = AliasChild(values=['outer default'])
+        second: PositionalChild = PositionalChild()
+
+    cfg = Cfg(second=PositionalChild(value='provided'))
+    args = CliApp.serialize(cfg)
+    assert args == ['provided']
+    assert CliApp.run(Cfg, cli_args=args) == cfg
+
+
+def test_cli_serialize_omits_default_root_model():
+    class Cfg(BaseSettings):
+        value: RootModel[str] = RootModel[str]('default')
+        count: int = 0
+
+    cfg = Cfg(count=2)
+    args = CliApp.serialize(cfg)
+    assert args == ['--count', '2']
+    assert CliApp.run(Cfg, cli_args=args) == cfg
+
+
 def test_cli_app_with_separate_parser(monkeypatch):
     class Cfg(BaseSettings):
         model_config = SettingsConfigDict(cli_parse_args=True)
