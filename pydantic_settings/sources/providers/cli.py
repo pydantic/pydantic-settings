@@ -31,7 +31,9 @@ from typing import (
     Any,
     Generic,
     Literal,
+    NamedTuple,
     NoReturn,
+    TypedDict,
     TypeVar,
     cast,
     get_args,
@@ -81,6 +83,22 @@ from ..utils import (
     parse_env_vars,
 )
 from .env import EnvSettingsSource
+
+
+class _SerializedPositional(NamedTuple):
+    tokens: list[str]
+    is_default: bool
+    minimum_tokens: int
+    options: tuple[str, ...] = ()
+    needs_terminator: bool = False
+
+
+class _SerializedArgs(TypedDict):
+    optional: list[str]
+    positional: list[_SerializedPositional]
+    subcommand: list[str]
+    unknown: list[str]
+
 
 if TYPE_CHECKING:
     from pydantic_settings.main import BaseSettings
@@ -1114,6 +1132,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         self._parser_map: defaultdict[str | FieldInfo, dict[int | str | type[BaseModel] | None, _CliArg]] = defaultdict(
             dict
         )
+        self._registered_args_by_path: dict[tuple[str, FieldInfo], _CliArg] = {}
         self._add_default_help()
         self._add_parser_args(
             parser=self.root_parser,
@@ -1372,6 +1391,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     arg.args = [f'{flag_prefix[: 1 if len(name) == 1 else None]}{name}' for name in arg_names]
                     self._add_env_var_names(arg.dest, arg.kwargs['help'], env_var_names)
                     self._add_argument(context, *arg.args, **arg.kwargs)
+                    self._registered_args_by_path[arg_prefix, field_info] = arg
                     added_args += list(arg_names)
 
         self._add_parser_alias_paths(parser, alias_path_args, added_args, arg_prefix, subcommand_prefix, group)
@@ -1829,14 +1849,33 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
 
     @staticmethod
     def _flatten_serialized_args(
-        serialized_args: dict[str, list[str]],
+        serialized_args: _SerializedArgs,
         positionals_first: bool,
+        allow_terminator: bool = True,
     ) -> list[str]:
-        known = (
-            serialized_args['optional'] + serialized_args['positional']
-            if not positionals_first
-            else serialized_args['positional'] + serialized_args['optional']
-        )
+        positional_chunks: list[_SerializedPositional] = []
+        preserve_defaults = False
+        for arg in reversed(serialized_args['positional']):
+            if preserve_defaults or not arg.is_default:
+                positional_chunks.append(arg)
+            # Tokens beyond a required positional's minimum can otherwise be assigned to an earlier default.
+            preserve_defaults |= not arg.is_default and len(arg.tokens) > arg.minimum_tokens
+        positional_chunks.reverse()
+        needs_terminator = any(arg.needs_terminator for arg in positional_chunks)
+        if needs_terminator and (
+            not allow_terminator
+            or serialized_args['unknown']
+            or serialized_args['subcommand']
+            or (positionals_first and (serialized_args['optional'] or any(arg.options for arg in positional_chunks)))
+        ):
+            # A terminator can change which parser consumes a token in these layouts. Keep the prior omission of
+            # default-valued positionals in this segment so padding cannot introduce an executable option.
+            positional_chunks = [arg for arg in positional_chunks if not arg.is_default]
+            needs_terminator = False
+        positionals = ['--'] if needs_terminator else []
+        positionals.extend(chain.from_iterable(arg.tokens for arg in positional_chunks))
+        optionals = serialized_args['optional'] + list(chain.from_iterable(arg.options for arg in positional_chunks))
+        known = positionals + optionals if positionals_first else optionals + positionals
         # This level's unknown args are emitted before its subcommand tokens. Everything after a subcommand token
         # is parsed by that subcommand, so unknowns placed there would come back on the wrong field. That ordering
         # also keeps them after the known args of this level, so an unknown positional cannot be consumed as a known
@@ -1856,6 +1895,58 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             return [f'{arg_name}={value}']
         return [arg_name, value]
 
+    def _serialize_positional_arg(self, arg: _CliArg, value: Any, is_default: bool) -> _SerializedPositional:
+        if isinstance(value, list) and (value or arg.is_no_decode):
+            tokens = [self._serialize_value(item) for item in value]
+        else:
+            # Keep an empty list as '[]' so it is not dropped and replaced by the default when parsed.
+            tokens = [self._serialize_value(value)]
+        needs_terminator = is_default and any(
+            token == '--' or arg.parser._parse_optional(token) is not None for token in tokens
+        )
+        return _SerializedPositional(
+            tokens, is_default, int(arg.kwargs.get('nargs') not in ('?', '*')), needs_terminator=needs_terminator
+        )
+
+    def _serialize_named_arg(
+        self,
+        arg: _CliArg,
+        model_default: Any,
+        alias_path_defaults: dict[str, Any],
+        list_style: Literal['json', 'argparse', 'lazy'],
+        dict_style: Literal['json', 'env'],
+    ) -> list[str | list[Any] | dict[str, Any]]:
+        matched = re.match(r'(-*)(.+)', arg.preferred_arg_name)
+        flag_chars, arg_name = matched.groups() if matched else ('', '')
+        value: str | list[Any] | dict[str, Any] = self._serialize_value(model_default)
+
+        if arg.is_alias_path_only:
+            # Keep the alias container by reference until every field has contributed its value.
+            value = self._update_alias_path_only_default(arg_name, value, arg.field_info, alias_path_defaults)
+
+        # Prepend 'no-' for a negative boolean flag unless it has a short option.
+        if arg.kwargs.get('action') == BooleanOptionalAction and model_default is False and flag_chars == '--':
+            flag_chars += 'no-'
+
+        tokens: list[str | list[Any] | dict[str, Any]] = []
+        for index, converted in enumerate(
+            self._coerce_value_styles(model_default, value, list_style, dict_style, is_no_decode=arg.is_no_decode)
+        ):
+            if index == 0 or arg.kwargs.get('nargs') not in ('*', '+'):
+                tokens += self._serialize_optional_arg(arg, f'{flag_chars}{arg_name}', converted)
+            else:
+                tokens.append(converted)
+        return tokens
+
+    def _get_arg_for_serialization(
+        self, field_info: FieldInfo, arg_prefix: str, is_positional: bool, is_default: bool
+    ) -> _CliArg | None:
+        arg = self._registered_args_by_path.get((arg_prefix, field_info))
+        if arg is not None or (is_positional and is_default):
+            return arg
+        field_args = iter(self._parser_map[field_info].values())
+        return next(field_args, None) if is_default else next(field_args)
+
     def _serialized_args(
         self,
         model: PydanticModel,
@@ -1863,87 +1954,106 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         dict_style: Literal['json', 'env'] = 'json',
         positionals_first: bool = False,
         _is_submodel: bool = False,
-    ) -> dict[str, list[str]]:
+        _is_default_model: bool = False,
+        _arg_prefix: str | None = None,
+        _parser: ArgumentParser | None = None,
+        _allow_terminator: bool = True,
+    ) -> _SerializedArgs:
+        arg_prefix = self.env_prefix if _arg_prefix is None else _arg_prefix
+        parser = cast(ArgumentParser, self.root_parser) if _parser is None else _parser
         alias_path_only_defaults: dict[str, Any] = {}
         optional_args: list[str | list[Any] | dict[str, Any]] = []
-        positional_args: list[str | list[Any] | dict[str, Any]] = []
+        positional_args: list[_SerializedPositional] = []
+        variadic_positionals: list[_SerializedPositional] = []
+        nested_positionals: list[_SerializedPositional] = []
         subcommand_args: list[str] = []
         unknown_args: list[str] = []
         for field_name, field_info in _get_model_fields(type(model) if _is_submodel else self.settings_cls).items():
             model_default = getattr(model, field_name)
-            if field_info.default == model_default:
+            is_default = field_info.default == model_default
+            is_positional = _CliPositionalArg in field_info.metadata
+            is_model = _is_model_or_dataclass(type(model_default))
+            if is_default and not (is_positional or is_model):
                 continue
-            if _CliSubCommand in field_info.metadata and model_default is None:
+            if _CliSubCommand in field_info.metadata and (is_default or model_default is None):
                 continue
             if _CliUnknownArgs in field_info.metadata:
                 # Unknown args are registered without option names or positional metadata, so there is no parser map
                 # entry to serialize from. Replay the captured args verbatim in their own segment.
                 unknown_args += model_default
                 continue
-            arg = next(iter(self._parser_map[field_info].values()))
+            is_default_positional = is_positional and _is_default_model
+            arg = self._get_arg_for_serialization(
+                field_info, arg_prefix, is_positional, is_default or is_default_positional
+            )
+            if arg is None:
+                continue
+            next_prefix = f'{arg_prefix}{arg.preferred_alias}.'
             if arg.subcommand_dest:
-                subcommand_args.append(arg.subcommand_alias(type(model_default)))
+                sub_model = type(model_default)
+                subcommand_args.append(arg.subcommand_alias(sub_model))
+                # A child delimiter can be counted as a positional by a parent with variable arity.
+                child_allows_terminator = _allow_terminator and not any(
+                    action.nargs in ('?', '*', '+') for action in parser._get_positional_actions()
+                )
                 sub_args = self._serialized_args(
                     model_default,
                     list_style=list_style,
                     dict_style=dict_style,
                     positionals_first=positionals_first,
                     _is_submodel=True,
+                    _arg_prefix=next_prefix,
+                    _parser=self._parser_map[arg.subcommand_dest][sub_model].parser,
+                    _allow_terminator=child_allows_terminator,
                 )
                 # Everything after the subcommand token is parsed by the subcommand, so its unknown args stay in its
                 # own segment instead of being lifted into this level's. That keeps each level's unknowns with the
                 # level that captured them, which is what makes the round trip hold (#1048).
-                subcommand_args += self._flatten_serialized_args(sub_args, positionals_first)
+                subcommand_args += self._flatten_serialized_args(sub_args, positionals_first, child_allows_terminator)
                 continue
-            if _is_model_or_dataclass(type(model_default)):
+            if is_model:
+                if is_default and (
+                    not arg.is_parser_submodel or getattr(field_info.annotation, '__pydantic_root_model__', False)
+                ):
+                    continue
                 sub_args = self._serialized_args(
                     model_default,
                     list_style=list_style,
                     dict_style=dict_style,
                     positionals_first=positionals_first,
                     _is_submodel=True,
+                    _is_default_model=_is_default_model or is_default,
+                    _arg_prefix=next_prefix,
+                    _parser=parser,
+                    _allow_terminator=_allow_terminator,
                 )
-                optional_args += sub_args['optional']
-                positional_args += sub_args['positional']
-                subcommand_args += sub_args['subcommand']
-                unknown_args += sub_args['unknown']
+                sub_positionals = sub_args['positional']
+                if is_default:
+                    if sub_positionals and sub_args['optional']:
+                        # Supplying a positional can replace a whole nested default. Preserve that model's options
+                        # only when its first positional is retained as padding.
+                        first = sub_positionals[0]
+                        sub_positionals[0] = first._replace(options=tuple(sub_args['optional']) + first.options)
+                else:
+                    optional_args += sub_args['optional']
+                    subcommand_args += sub_args['subcommand']
+                    unknown_args += sub_args['unknown']
+                nested_positionals += sub_positionals
                 continue
 
-            matched = re.match(r'(-*)(.+)', arg.preferred_arg_name)
-            flag_chars, arg_name = matched.groups() if matched else ('', '')
-            value: str | list[Any] | dict[str, Any] = self._serialize_value(model_default)
-
-            if arg.is_alias_path_only:
-                # For alias path only, we won't know the complete value until we've finished parsing the entire class. In
-                # this case, insert value as a non-string reference pointing to the relevant alias_path_only_defaults
-                # entry and convert into completed string value later.
-                value = self._update_alias_path_only_default(arg_name, value, field_info, alias_path_only_defaults)
-
-            if _CliPositionalArg in field_info.metadata:
-                if isinstance(model_default, list) and (model_default or arg.is_no_decode):
-                    positional_args += [self._serialize_value(value) for value in model_default]
-                else:
-                    # Keep an empty list as '[]' so it is not dropped and replaced by the default when parsed.
-                    positional_args.append(self._serialize_value(model_default))
+            if is_positional:
+                chunks = variadic_positionals if arg.is_append_action else positional_args
+                chunks.append(self._serialize_positional_arg(arg, model_default, _is_default_model or is_default))
                 continue
 
-            # Note: prepend 'no-' for boolean optional action flag if model_default value is False and flag is not a short option
-            if arg.kwargs.get('action') == BooleanOptionalAction and model_default is False and flag_chars == '--':
-                flag_chars += 'no-'
-
-            for index, coerced_value in enumerate(
-                self._coerce_value_styles(
-                    model_default, value, list_style=list_style, dict_style=dict_style, is_no_decode=arg.is_no_decode
-                )
-            ):
-                if index == 0 or arg.kwargs.get('nargs') not in ('*', '+'):
-                    optional_args += self._serialize_optional_arg(arg, f'{flag_chars}{arg_name}', coerced_value)
-                else:
-                    optional_args.append(coerced_value)
+            optional_args += self._serialize_named_arg(
+                arg, model_default, alias_path_only_defaults, list_style, dict_style
+            )
 
         return {
             'optional': [json.dumps(value) if not isinstance(value, str) else value for value in optional_args],
-            'positional': [json.dumps(value) if not isinstance(value, str) else value for value in positional_args],
+            # The parser registers local scalars, local variadics, then nested positional arguments.
+            'positional': positional_args + variadic_positionals + nested_positionals,
             'subcommand': subcommand_args,
             'unknown': unknown_args,
         }
