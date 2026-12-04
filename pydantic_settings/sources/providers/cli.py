@@ -510,6 +510,8 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             env_parse_enums=True,
             env_prefix=self.cli_prefix,
             case_sensitive=case_sensitive,
+            # An explicitly empty CLI argument is a value, not an unset one.
+            env_ignore_empty=False,
             env_nested_max_split=0,
             _init_state=_init_state,
         )
@@ -655,7 +657,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         if selected_subcommands:
             last_selected_subcommand = max(selected_subcommands, key=len)
             if not any(field_name for field_name in parsed_args if f'{last_selected_subcommand}.' in field_name):
-                parsed_args[last_selected_subcommand] = '{}'
+                parsed_args.setdefault(last_selected_subcommand, '{}')
         else:
             last_selected_subcommand = ''
 
@@ -742,7 +744,14 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         if arg.is_alias_path_only and arg.arg_prefix.endswith('.'):
             del parsed_args[field_name]
             nested_dest = arg.arg_prefix[:-1]
-            nested_val = f'"{arg.preferred_alias}": {self._merge_parsed_list(val, field_name)}'
+            merged_val = self._merge_parsed_list(val, field_name)
+            try:
+                # Only splice in one complete JSON value, so it cannot close itself early and inject sibling keys
+                # into the parent object. The original text is kept to preserve number precision.
+                json.loads(merged_val)
+            except ValueError as e:
+                raise SettingsError(f'Parsing error encountered for {field_name}: {e}') from e
+            nested_val = f'{json.dumps(arg.preferred_alias)}: {merged_val}'
             parsed_args[nested_dest] = (
                 f'{{{nested_val}}}'
                 if nested_dest not in parsed_args
@@ -1578,21 +1587,23 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             if group is not None:
                 context = self._add_group(parser, **group) if isinstance(group, dict) else group
             for name, index in alias_path_args.items():
+                dest = f'{arg_prefix}{name}'
                 arg_name = (
-                    f'{arg_prefix}{name}'
+                    dest
                     if subcommand_prefix == self.env_prefix
                     else f'{arg_prefix.replace(subcommand_prefix, "", 1)}{name}'
                 )
                 kwargs: dict[str, Any] = {}
+                kwargs['dest'] = dest
                 kwargs['default'] = CLI_SUPPRESS
                 kwargs['help'] = 'pydantic alias path'
                 kwargs['action'] = 'append'
                 kwargs['metavar'] = 'list'
                 if index is None:
                     kwargs['metavar'] = 'dict'
-                    self._cli_dict_args[arg_name] = dict
+                    self._cli_dict_args[dest] = dict
                 args = [f'{self._cli_flag_prefix}{arg_name}']
-                for arg in self._parser_map[arg_name].values():
+                for arg in self._parser_map[dest].values():
                     arg.args, arg.kwargs = args, kwargs
                 self._add_argument(context, *args, **kwargs)
                 added_args.append(arg_name)
@@ -1880,6 +1891,19 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         # one, and an end-of-options marker cannot swallow a known arg that follows it.
         return known + serialized_args['unknown'] + serialized_args['subcommand']
 
+    def _serialize_optional_arg(
+        self, arg: _CliArg, arg_name: str, value: str | list[Any] | dict[str, Any]
+    ) -> list[str | list[Any] | dict[str, Any]]:
+        if arg.kwargs.get('action') in (BooleanOptionalAction, 'store_true', 'store_false'):
+            return [arg_name]
+        if (
+            arg.kwargs.get('nargs') not in ('*', '+')
+            and isinstance(value, str)
+            and (value == '--' or value.startswith(self.cli_flag_prefix_char))
+        ):
+            return [f'{arg_name}={value}']
+        return [arg_name, value]
+
     def _serialized_args(
         self,
         model: PydanticModel,
@@ -1956,10 +1980,8 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                 )
             ):
                 if index == 0 or arg.kwargs.get('nargs') not in ('*', '+'):
-                    optional_args.append(f'{flag_chars}{arg_name}')
-
-                # If implicit bool flag, do not add a value
-                if arg.kwargs.get('action') not in (BooleanOptionalAction, 'store_true', 'store_false'):
+                    optional_args += self._serialize_optional_arg(arg, f'{flag_chars}{arg_name}', coerced_value)
+                else:
                     optional_args.append(coerced_value)
 
         return {

@@ -2,13 +2,15 @@
 
 from __future__ import annotations as _annotations
 
+import math
 import os
+import sys
 import warnings
 from collections import deque
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import is_dataclass
-from decimal import Decimal
+from decimal import Decimal, DecimalException
 from enum import Enum
 from itertools import islice
 from pathlib import Path
@@ -435,6 +437,27 @@ def _annotation_contains_decimal(annotation: Any, _seen: tuple[Any, ...] = ()) -
     return any(_annotation_contains_decimal(arg, _seen) for arg in get_args(annotation))
 
 
+def _parse_json_float(value: str) -> Decimal | float:
+    """`parse_float` for `json.loads` that keeps the precision of numbers bound for `Decimal` fields.
+
+    Numbers outside the float range, or with more digits than Python's int digit limit, are read as floats,
+    as when no `Decimal` field is involved, so validating them as `int` can't expand them into huge ints.
+    """
+    as_float = float(value)
+    try:
+        number = Decimal(value)
+    except DecimalException:  # exponent beyond what `Decimal` supports
+        return as_float
+    max_digits = sys.get_int_max_str_digits()
+    if (
+        math.isinf(as_float)
+        or (as_float == 0 and not number.is_zero())
+        or (max_digits and len(number.as_tuple().digits) > max_digits)
+    ):
+        return as_float
+    return number
+
+
 def _get_alias_names(
     field_name: str,
     field_info: FieldInfo,
@@ -540,6 +563,7 @@ __all__ = [
     '_is_model_or_dataclass',
     '_literal_has_numeric_enum',
     '_parse_env_none_str',
+    '_parse_json_float',
     '_resolve_config_file',
     '_resolve_setting',
     '_resolve_type_alias',
