@@ -1767,6 +1767,30 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         _help = field_info.description or ''
         return _help == CLI_SUPPRESS or CLI_SUPPRESS in field_info.metadata
 
+    @staticmethod
+    def _mapping_alias_descendant_matches(existing: Any, tail: tuple[str | int, ...], proposed: Any) -> bool:
+        for key in tail:
+            if not isinstance(existing, dict) or key not in existing:
+                return False
+            existing = existing[key]
+        return json.dumps(existing, sort_keys=True) == json.dumps(proposed, sort_keys=True)
+
+    def _mapping_alias_subtree_matches(
+        self,
+        existing: Any,
+        proposed: Any,
+        path: tuple[str | int, ...],
+        mapping_paths: dict[tuple[str | int, ...], bool],
+    ) -> bool:
+        # List-index alias paths can also have populated a key outside the mapping tracker.
+        if mapping_paths.get(path, True):
+            return json.dumps(existing, sort_keys=True) == json.dumps(proposed, sort_keys=True)
+        # This mapping was built for prior descendants; a proposed owning field must contain them all.
+        return isinstance(proposed, dict) and all(
+            key in proposed and self._mapping_alias_subtree_matches(value, proposed[key], (*path, key), mapping_paths)
+            for key, value in existing.items()
+        )
+
     def _update_alias_path_only_default(
         self,
         arg_name: str,
@@ -1780,18 +1804,19 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             root = alias_path_only_defaults.setdefault(arg_name, {})
             parent = root
             path = (arg_name, *alias_path.path[1:])
+            # The mapping is already the JSON argument, so the leaf keeps its JSON type.
+            leaf = to_jsonable_python(value)
             for index, key in enumerate(path[1:-1], start=1):
-                # A field can own a mapping as its value. Only descend into mappings we created for the path.
                 if mapping_paths.setdefault(path[: index + 1], False):
+                    # A field already owns the ancestor. A compatible descendant needs no further writes.
+                    if self._mapping_alias_descendant_matches(parent[key], path[index + 1 :], leaf):
+                        return root
                     raise SettingsError(f'Conflicting CLI alias paths for {arg_name!r}')
                 parent = parent.setdefault(key, {})
-            # The mapping is already the JSON argument, so the leaf keeps its JSON type.
             key = path[-1]
-            leaf = to_jsonable_python(value)
-            if not mapping_paths.setdefault(path, True) or (
-                key in parent and json.dumps(parent[key], sort_keys=True) != json.dumps(leaf, sort_keys=True)
-            ):
+            if key in parent and not self._mapping_alias_subtree_matches(parent[key], leaf, path, mapping_paths):
                 raise SettingsError(f'Conflicting CLI alias paths for {arg_name!r}')
+            mapping_paths[path] = True
             parent[key] = leaf
             return root
 

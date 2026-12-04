@@ -43,6 +43,7 @@ from pydantic import (
     IPvAnyAddress,
     RootModel,
     SecretStr,
+    StrictBool,
     StrictInt,
     Tag,
     ValidationError,
@@ -4993,6 +4994,47 @@ def test_cli_serialize_identical_mapping_alias_paths():
 
     cfg = CliApp.run(Cfg, cli_args=['--bundle', '{"shared": "sample"}'])
     assert CliApp.run(Cfg, cli_args=CliApp.serialize(cfg)).model_dump() == cfg.model_dump()
+
+
+@pytest.mark.parametrize('base', [BaseModel, BaseSettings])
+@pytest.mark.parametrize('reverse', [False, True])
+def test_cli_serialize_compatible_mapping_alias_overlap(base, reverse):
+    fields = [
+        ('owner', (dict[str, dict[str, int]], Field(validation_alias=AliasPath('bundle', 'shared')))),
+        ('leaf', (StrictInt, Field(validation_alias=AliasPath('bundle', 'shared', 'nested', 'count')))),
+    ]
+    if reverse:
+        fields.reverse()
+    Cfg = create_model('Cfg', __base__=base, **dict(fields))
+
+    owner = {'nested': {'count': 8, 'sibling': 3}, 'other': {'value': 4}}
+    payload = {'shared': owner}
+    cfg = CliApp.run(Cfg, cli_args=['--bundle', json.dumps(payload)])
+    assert cfg.model_dump() == {'owner': owner, 'leaf': 8}
+
+    args = CliApp.serialize(cfg)
+    assert CliApp.run(Cfg, cli_args=args).model_dump() == cfg.model_dump()
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+def test_cli_serialize_rejects_different_json_types_with_overlapping_mapping_aliases(reverse):
+    owner_path = AliasChoices(AliasPath('bundle', 'shared'), AliasPath('owner_fallback', 'value'))
+    leaf_path = AliasChoices(AliasPath('bundle', 'shared', 'item'), AliasPath('leaf_fallback', 'value'))
+    fields = [
+        ('owner', (dict[str, int], Field(validation_alias=owner_path))),
+        ('leaf', (StrictBool, Field(validation_alias=leaf_path))),
+    ]
+    if reverse:
+        fields.reverse()
+    Cfg = create_model('Cfg', __base__=BaseSettings, **dict(fields))
+
+    cfg = CliApp.run(Cfg, cli_args=['--owner_fallback', '{"value": {"item": 1}}', '--leaf_fallback', '{"value": true}'])
+    observed = cfg.model_dump()
+    assert type(observed['owner']['item']) is int
+    assert observed['leaf'] is True
+
+    with pytest.raises(SettingsError, match="Conflicting CLI alias paths for 'bundle'"):
+        CliApp.serialize(cfg)
 
 
 # argparse drops the literal value `--` in `--opt=--` before Python 3.11.8 and 3.12.2
