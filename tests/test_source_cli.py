@@ -4940,10 +4940,10 @@ def test_cli_serialize_omits_option_like_padding_with_captured_unknowns():
         spare: CliPositionalArg[str] = 'spare'
         unknown: CliUnknownArgs
 
-    cfg = Cfg(second='new', unknown=['--foreign', 'x'])
+    cfg = Cfg(second='new', unknown=['--foreign=x'])
     args = CliApp.serialize(cfg)
-    assert args == ['new', '--foreign', 'x']
-    assert CliApp.run(Cfg, cli_args=args) == Cfg(first='new', unknown=['--foreign', 'x'])
+    assert args == ['new', '--foreign=x']
+    assert CliApp.run(Cfg, cli_args=args) == Cfg(first='new', unknown=['--foreign=x'])
 
 
 def test_cli_serialize_option_like_padding_is_scoped_to_the_subcommand():
