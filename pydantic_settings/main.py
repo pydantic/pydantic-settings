@@ -7,15 +7,17 @@ import threading
 import warnings
 from argparse import Namespace
 from collections.abc import Mapping
+from contextvars import ContextVar
 from types import SimpleNamespace
 from typing import Any, ClassVar, Literal, Self, TextIO, TypeVar, cast
 from weakref import WeakKeyDictionary
 
-from pydantic import AliasChoices, AliasPath, ConfigDict
+from pydantic import AliasChoices, AliasPath, ConfigDict, model_validator
 from pydantic._internal._config import config_keys
 from pydantic._internal._utils import is_model_class
 from pydantic.dataclasses import is_pydantic_dataclass
 from pydantic.fields import FieldInfo
+from pydantic.functional_validators import ModelWrapValidatorHandler
 from pydantic.main import BaseModel
 
 from .exceptions import SettingsError
@@ -58,6 +60,14 @@ T = TypeVar('T')
 _settings_cache: WeakKeyDictionary[type[BaseSettings], BaseSettings] = WeakKeyDictionary()
 _settings_cache_locks: WeakKeyDictionary[type[BaseSettings], threading.Lock] = WeakKeyDictionary()
 _settings_cache_guard = threading.Lock()
+
+# Set by `BaseSettings._settings_validate_input` while a settings class is validated from input data: the class
+# and the input keys matching an instantiation argument, which `BaseSettings.__init__` then treats as inputs.
+_settings_validation: ContextVar[tuple[type[BaseSettings], dict[str, Any]] | None] = ContextVar(
+    '_settings_validation', default=None
+)
+# Set by `BaseSettings._settings_init` while it validates the values built from the sources into an instance.
+_settings_initializing: ContextVar[type[BaseSettings] | None] = ContextVar('_settings_initializing', default=None)
 
 
 class SettingsConfigDict(ConfigDict, total=False):
@@ -253,44 +263,88 @@ class BaseSettings(BaseModel):
         _build_sources: tuple[tuple[PydanticBaseSettingsSource, ...], dict[str, Any]] | None = None,
         **values: Any,
     ) -> None:
-        sources, init_kwargs = (
-            _build_sources
-            if _build_sources is not None
-            else __pydantic_self__.__class__._settings_init_sources(
-                _case_sensitive=_case_sensitive,
-                _nested_model_default_partial_update=_nested_model_default_partial_update,
-                _env_prefix=_env_prefix,
-                _env_prefix_target=_env_prefix_target,
-                _env_file=_env_file,
-                _env_file_encoding=_env_file_encoding,
-                _env_file_depth=_env_file_depth,
-                _env_ignore_empty=_env_ignore_empty,
-                _env_nested_delimiter=_env_nested_delimiter,
-                _env_nested_max_split=_env_nested_max_split,
-                _env_parse_none_str=_env_parse_none_str,
-                _env_parse_enums=_env_parse_enums,
-                _cli_prog_name=_cli_prog_name,
-                _cli_parse_args=_cli_parse_args,
-                _cli_settings_source=_cli_settings_source,
-                _cli_parse_none_str=_cli_parse_none_str,
-                _cli_hide_none_type=_cli_hide_none_type,
-                _cli_avoid_json=_cli_avoid_json,
-                _cli_enforce_required=_cli_enforce_required,
-                _cli_use_class_docs_for_groups=_cli_use_class_docs_for_groups,
-                _cli_show_env_vars=_cli_show_env_vars,
-                _cli_exit_on_error=_cli_exit_on_error,
-                _cli_prefix=_cli_prefix,
-                _cli_flag_prefix_char=_cli_flag_prefix_char,
-                _cli_implicit_flags=_cli_implicit_flags,
-                _cli_ignore_unknown_args=_cli_ignore_unknown_args,
-                _cli_kebab_case=_cli_kebab_case,
-                _cli_shortcuts=_cli_shortcuts,
-                _secrets_dir=_secrets_dir,
-                _init_kwargs=values,
+        validation = _settings_validation.get()
+        # Pydantic calls this `__init__` with the input data when validating a settings class. Keys of that data
+        # matching an instantiation argument were moved aside by `_settings_validate_input`, and are given back
+        # here as ordinary init kwargs, so they are validated as inputs instead of configuring the sources.
+        if validation is not None and validation[0] is type(__pydantic_self__):
+            values = {**validation[1], **values}
+        token = _settings_validation.set(None)
+        try:
+            sources, init_kwargs = (
+                _build_sources
+                if _build_sources is not None
+                else __pydantic_self__.__class__._settings_init_sources(
+                    _case_sensitive=_case_sensitive,
+                    _nested_model_default_partial_update=_nested_model_default_partial_update,
+                    _env_prefix=_env_prefix,
+                    _env_prefix_target=_env_prefix_target,
+                    _env_file=_env_file,
+                    _env_file_encoding=_env_file_encoding,
+                    _env_file_depth=_env_file_depth,
+                    _env_ignore_empty=_env_ignore_empty,
+                    _env_nested_delimiter=_env_nested_delimiter,
+                    _env_nested_max_split=_env_nested_max_split,
+                    _env_parse_none_str=_env_parse_none_str,
+                    _env_parse_enums=_env_parse_enums,
+                    _cli_prog_name=_cli_prog_name,
+                    _cli_parse_args=_cli_parse_args,
+                    _cli_settings_source=_cli_settings_source,
+                    _cli_parse_none_str=_cli_parse_none_str,
+                    _cli_hide_none_type=_cli_hide_none_type,
+                    _cli_avoid_json=_cli_avoid_json,
+                    _cli_enforce_required=_cli_enforce_required,
+                    _cli_use_class_docs_for_groups=_cli_use_class_docs_for_groups,
+                    _cli_show_env_vars=_cli_show_env_vars,
+                    _cli_exit_on_error=_cli_exit_on_error,
+                    _cli_prefix=_cli_prefix,
+                    _cli_flag_prefix_char=_cli_flag_prefix_char,
+                    _cli_implicit_flags=_cli_implicit_flags,
+                    _cli_ignore_unknown_args=_cli_ignore_unknown_args,
+                    _cli_kebab_case=_cli_kebab_case,
+                    _cli_shortcuts=_cli_shortcuts,
+                    _secrets_dir=_secrets_dir,
+                    _init_kwargs=values,
+                )
             )
-        )
+            __pydantic_self__._settings_init(__pydantic_self__.__class__._settings_build_values(sources, init_kwargs))
+        finally:
+            _settings_validation.reset(token)
 
-        super().__init__(**__pydantic_self__.__class__._settings_build_values(sources, init_kwargs))
+    def _settings_init(self, values: dict[str, Any], /) -> None:
+        """Validate `values`, built from the settings sources, into this instance."""
+        token = _settings_initializing.set(self.__class__)
+        try:
+            super().__init__(**values)
+        finally:
+            _settings_initializing.reset(token)
+
+    @model_validator(mode='wrap')
+    @classmethod
+    def _settings_validate_input(cls, data: Any, handler: ModelWrapValidatorHandler[Self]) -> Self:
+        """Keep keys of validated data from being taken as instantiation arguments.
+
+        When a settings class is validated, e.g. by `model_validate()`, a `TypeAdapter` or as a field of another
+        model, Pydantic builds the instance by calling `__init__` with the input data as keyword arguments. Keys
+        of the data matching an instantiation argument, such as `_env_file`, would then configure the settings
+        sources. They are moved aside here, and `__init__` validates them as ordinary inputs instead.
+        """
+        if _settings_initializing.get() is cls:
+            # `__init__` is validating the values built from the sources into the instance.
+            initializing_token = _settings_initializing.set(None)
+            try:
+                return handler(data)
+            finally:
+                _settings_initializing.reset(initializing_token)
+        init_args: dict[str, Any] = {}
+        if isinstance(data, dict) and not _SETTINGS_INIT_ARGS.isdisjoint(data):
+            init_args = {k: v for k, v in data.items() if k in _SETTINGS_INIT_ARGS}
+            data = {k: v for k, v in data.items() if k not in _SETTINGS_INIT_ARGS}
+        validation_token = _settings_validation.set((cls, init_args))
+        try:
+            return handler(data)
+        finally:
+            _settings_validation.reset(validation_token)
 
     @classmethod
     def settings_cached(cls) -> Self:
@@ -762,6 +816,14 @@ def _is_unchanged(value: Any, default: Any) -> bool:
         return False
 
 
+# Names of the `BaseSettings.__init__` arguments, which validated data must not set.
+_SETTINGS_INIT_ARGS = frozenset(
+    name
+    for name, param in inspect.signature(BaseSettings.__init__).parameters.items()
+    if param.kind is not inspect.Parameter.VAR_KEYWORD
+)
+
+
 class CliApp:
     """
     A utility class for running Pydantic `BaseSettings`, `BaseModel`, or `pydantic.dataclasses.dataclass` as
@@ -936,11 +998,11 @@ class CliApp:
                 _cli_settings_source=cli_settings,
                 _init_kwargs=model_init_data,
             )
-            values = base_settings_cls._settings_build_values(sources, init_kwargs)
             # Validate the built values as `BaseSettings.__init__` does, without loading the sources a second time:
             # values stripped as equal to a nested default would otherwise lose to env, dotenv or secrets.
+            values = base_settings_cls._settings_build_values(sources, init_kwargs)
             model = base_settings_cls.__new__(base_settings_cls)
-            super(BaseSettings, model).__init__(**values)
+            model._settings_init(values)
             config = _get_model_config(model_cls)
             validate_by_alias = _validate_by_alias_enabled(config)
             validate_by_name = _validate_by_name_enabled(config)

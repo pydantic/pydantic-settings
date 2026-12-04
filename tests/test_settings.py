@@ -43,6 +43,7 @@ from pydantic import (
     StrictBool,
     StrictInt,
     Tag,
+    TypeAdapter,
     ValidationError,
     computed_field,
     field_serializer,
@@ -6566,3 +6567,188 @@ def test_debug_secret_file_resolution(env, caplog, tmp_path):
     messages = [r.getMessage() for r in caplog.records]
     assert any(f'Loading secret file: {(tmp_path / "name").resolve()}' == m for m in messages)
     assert any('Secret file not found, skipping' in m and 'missing' in m for m in messages)
+
+
+class _InitArgsSettings(BaseSettings):
+    expected: str = 'DEFAULT'
+
+    model_config = SettingsConfigDict(extra='forbid')
+
+
+class _InitArgsIgnoreSettings(BaseSettings):
+    expected: str = 'DEFAULT'
+
+    model_config = SettingsConfigDict(extra='ignore')
+
+
+class _InitArgsEnvelope(BaseModel):
+    settings: _InitArgsSettings
+    ignore_settings: _InitArgsIgnoreSettings | None = None
+
+
+class _InitArgsParentSettings(BaseSettings):
+    settings: _InitArgsSettings | None = None
+    ignore_settings: _InitArgsIgnoreSettings | None = None
+
+
+class _InitArgsRecursiveSettings(BaseSettings):
+    expected: str = 'DEFAULT'
+    child: '_InitArgsRecursiveSettings | None' = None
+
+
+def _validate_settings_data(path: str, data: dict[str, Any], ignore: bool = False) -> Any:
+    """Validate `data` as a settings class through one of the validation paths."""
+    cls = _InitArgsIgnoreSettings if ignore else _InitArgsSettings
+    key = 'ignore_settings' if ignore else 'settings'
+    if path == 'model_validate':
+        return cls.model_validate(data)
+    if path == 'model_validate_json':
+        return cls.model_validate_json(json.dumps(data))
+    if path == 'model_validate_strings':
+        return cls.model_validate_strings(data)
+    if path == 'type_adapter_python':
+        return TypeAdapter(cls).validate_python(data)
+    if path == 'type_adapter_json':
+        return TypeAdapter(cls).validate_json(json.dumps(data))
+    if path == 'model_field':
+        return getattr(_InitArgsEnvelope.model_validate({'settings': {}, key: data}), key)
+    if path == 'model_field_json':
+        return getattr(_InitArgsEnvelope.model_validate_json(json.dumps({'settings': {}, key: data})), key)
+    if path == 'model_init':
+        return getattr(_InitArgsEnvelope(**{'settings': {}, key: data}), key)
+    assert path == 'settings_field'
+    return getattr(_InitArgsParentSettings(**{key: data}), key)
+
+
+_VALIDATION_PATHS = [
+    'model_validate',
+    'model_validate_json',
+    'model_validate_strings',
+    'type_adapter_python',
+    'type_adapter_json',
+    'model_field',
+    'model_field_json',
+    'model_init',
+    'settings_field',
+]
+
+
+@pytest.mark.parametrize('path', _VALIDATION_PATHS)
+def test_validation_data_init_arg_is_rejected_as_extra(env, tmp_path, path):
+    """Keys matching instantiation arguments in validated data are inputs, not settings source configuration."""
+    env_file = tmp_path / 'sensitive.env'
+    env_file.write_text('unrelated_secret=TOP_SECRET_12345\nexpected=FROM_FILE\n')
+
+    with pytest.raises(ValidationError) as exc_info:
+        _validate_settings_data(path, {'_env_file': str(env_file)})
+
+    errors = exc_info.value.errors()
+    assert [(e['type'], e['loc'][-1]) for e in errors] == [('extra_forbidden', '_env_file')]
+    assert 'TOP_SECRET_12345' not in str(exc_info.value)
+    assert 'FROM_FILE' not in str(exc_info.value)
+
+
+@pytest.mark.parametrize('path', _VALIDATION_PATHS)
+@pytest.mark.parametrize(
+    'key,value',
+    [
+        ('_env_file', 'ENV_FILE'),
+        ('_secrets_dir', 'SECRETS_DIR'),
+        ('_env_prefix', 'PREFIX_'),
+        ('_case_sensitive', True),
+        ('_cli_parse_args', ['--expected', 'FROM_CLI']),
+    ],
+)
+def test_validation_data_init_arg_is_ignored(env, tmp_path, path, key, value):
+    """With `extra='ignore'`, keys matching instantiation arguments are dropped instead of configuring sources."""
+    env_file = tmp_path / 'sensitive.env'
+    env_file.write_text('expected=FROM_FILE\n')
+    (tmp_path / 'expected').write_text('FROM_SECRET')
+    env.set('PREFIX_EXPECTED', 'FROM_PREFIX')
+    env.set('EXPECTED', 'FROM_ENV')
+    if value == 'ENV_FILE':
+        value = str(env_file)
+    elif value == 'SECRETS_DIR':
+        value = str(tmp_path)
+
+    settings = _validate_settings_data(path, {key: value}, ignore=True)
+
+    # `_case_sensitive=True` would make the lower-case field miss the upper-case env var.
+    assert settings.expected == 'FROM_ENV'
+    assert not hasattr(settings, key)
+
+
+@pytest.mark.parametrize('path', _VALIDATION_PATHS)
+def test_validation_still_applies_settings_sources(env, path):
+    env.set('EXPECTED', 'FROM_ENV')
+
+    assert _validate_settings_data(path, {}).expected == 'FROM_ENV'
+    assert _validate_settings_data(path, {'expected': 'FROM_DATA'}).expected == 'FROM_DATA'
+
+
+def test_validation_data_init_arg_in_recursive_settings(env, tmp_path):
+    env_file = tmp_path / 'sensitive.env'
+    env_file.write_text('unrelated_secret=TOP_SECRET_12345\n')
+
+    for build in (
+        lambda data: _InitArgsRecursiveSettings(child=data),
+        lambda data: _InitArgsRecursiveSettings.model_validate({'child': data}),
+    ):
+        with pytest.raises(ValidationError) as exc_info:
+            build({'_env_file': str(env_file)})
+        assert [(e['type'], e['loc']) for e in exc_info.value.errors()] == [('extra_forbidden', ('child', '_env_file'))]
+        assert 'TOP_SECRET_12345' not in str(exc_info.value)
+
+
+def test_direct_call_init_args_configure_sources(env, tmp_path):
+    env_file = tmp_path / 'settings.env'
+    env_file.write_text('expected=FROM_FILE\n')
+
+    assert _InitArgsSettings(_env_file=env_file).expected == 'FROM_FILE'
+    kwargs: dict[str, Any] = {'_env_file': env_file}
+    assert _InitArgsSettings(**kwargs).expected == 'FROM_FILE'
+    assert _InitArgsRecursiveSettings(_env_file=env_file, child={}).expected == 'FROM_FILE'
+
+
+@pytest.mark.parametrize('validate', [True, False])
+def test_direct_call_during_validation_configures_sources(env, tmp_path, validate):
+    """Settings built directly by user code that runs during validation still honour instantiation arguments."""
+    env_file = tmp_path / 'settings.env'
+    env_file.write_text('expected=FROM_FILE\n')
+    built: list[str] = []
+
+    class Settings(BaseSettings):
+        expected: str = 'DEFAULT'
+        name: str = 'outer'
+
+        @field_validator('name')
+        @classmethod
+        def build_directly(cls, value: str) -> str:
+            if value == 'outer':
+                built.append(Settings(_env_file=env_file, name='inner').expected)
+                built.append(_InitArgsSettings(_env_file=env_file).expected)
+            return value
+
+    settings = Settings.model_validate({}) if validate else Settings()
+
+    assert settings.expected == 'DEFAULT'
+    assert built == ['FROM_FILE', 'FROM_FILE']
+
+
+def test_validation_with_custom_init_honours_own_init_args(env, tmp_path):
+    """A subclass `__init__` may still pass instantiation arguments itself when called by validation."""
+    env_file = tmp_path / 'settings.env'
+    env_file.write_text('expected=FROM_FILE\n')
+
+    class Settings(BaseSettings):
+        expected: str = 'DEFAULT'
+
+        model_config = SettingsConfigDict(extra='forbid')
+
+        def __init__(self, **values: Any) -> None:
+            super().__init__(_env_file=env_file, **values)
+
+    assert Settings.model_validate({}).expected == 'FROM_FILE'
+    with pytest.raises(ValidationError) as exc_info:
+        Settings.model_validate({'_env_file': None})
+    assert [(e['type'], e['loc']) for e in exc_info.value.errors()] == [('extra_forbidden', ('_env_file',))]
