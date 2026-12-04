@@ -1648,6 +1648,11 @@ For optional arguments that take one value per occurrence, `--` and values start
 Round-tripping the literal value `--` requires Python 3.11.8 or later, or 3.12.2 or later. Earlier releases discard it
 because of an [argparse bug](https://github.com/python/cpython/issues/81691).
 
+Serialization can retain a default-valued positional to keep later values in their own slots. When it needs to protect
+an option-looking default, it inserts `--` before the positionals in that parser. It omits default-valued positionals
+instead when a marker could change token ownership. This includes captured unknown arguments, an active child
+subcommand, an ancestor with optional positionals, and named options that follow positionals with `positionals_first=True`.
+
 ```py
 from pydantic import BaseModel
 

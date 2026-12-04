@@ -90,6 +90,7 @@ class _SerializedPositional(NamedTuple):
     is_default: bool
     minimum_tokens: int
     options: tuple[str, ...] = ()
+    needs_terminator: bool = False
 
 
 class _SerializedArgs(TypedDict):
@@ -1850,18 +1851,30 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
     def _flatten_serialized_args(
         serialized_args: _SerializedArgs,
         positionals_first: bool,
+        allow_terminator: bool = True,
     ) -> list[str]:
-        positional_chunks = []
-        default_model_options = []
+        positional_chunks: list[_SerializedPositional] = []
         preserve_defaults = False
         for arg in reversed(serialized_args['positional']):
             if preserve_defaults or not arg.is_default:
-                positional_chunks.append(arg.tokens)
-                default_model_options.append(arg.options)
+                positional_chunks.append(arg)
             # Tokens beyond a required positional's minimum can otherwise be assigned to an earlier default.
             preserve_defaults |= not arg.is_default and len(arg.tokens) > arg.minimum_tokens
-        positionals = list(chain.from_iterable(reversed(positional_chunks)))
-        optionals = serialized_args['optional'] + list(chain.from_iterable(reversed(default_model_options)))
+        positional_chunks.reverse()
+        needs_terminator = any(arg.needs_terminator for arg in positional_chunks)
+        if needs_terminator and (
+            not allow_terminator
+            or serialized_args['unknown']
+            or serialized_args['subcommand']
+            or (positionals_first and (serialized_args['optional'] or any(arg.options for arg in positional_chunks)))
+        ):
+            # A terminator can change which parser consumes a token in these layouts. Keep the prior omission of
+            # default-valued positionals in this segment so padding cannot introduce an executable option.
+            positional_chunks = [arg for arg in positional_chunks if not arg.is_default]
+            needs_terminator = False
+        positionals = ['--'] if needs_terminator else []
+        positionals.extend(chain.from_iterable(arg.tokens for arg in positional_chunks))
+        optionals = serialized_args['optional'] + list(chain.from_iterable(arg.options for arg in positional_chunks))
         known = positionals + optionals if positionals_first else optionals + positionals
         # This level's unknown args are emitted before its subcommand tokens. Everything after a subcommand token
         # is parsed by that subcommand, so unknowns placed there would come back on the wrong field. That ordering
@@ -1888,7 +1901,12 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         else:
             # Keep an empty list as '[]' so it is not dropped and replaced by the default when parsed.
             tokens = [self._serialize_value(value)]
-        return _SerializedPositional(tokens, is_default, int(arg.kwargs.get('nargs') not in ('?', '*')))
+        needs_terminator = is_default and any(
+            token == '--' or arg.parser._parse_optional(token) is not None for token in tokens
+        )
+        return _SerializedPositional(
+            tokens, is_default, int(arg.kwargs.get('nargs') not in ('?', '*')), needs_terminator=needs_terminator
+        )
 
     def _serialize_named_arg(
         self,
@@ -1938,8 +1956,11 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         _is_submodel: bool = False,
         _is_default_model: bool = False,
         _arg_prefix: str | None = None,
+        _parser: ArgumentParser | None = None,
+        _allow_terminator: bool = True,
     ) -> _SerializedArgs:
         arg_prefix = self.env_prefix if _arg_prefix is None else _arg_prefix
+        parser = cast(ArgumentParser, self.root_parser) if _parser is None else _parser
         alias_path_only_defaults: dict[str, Any] = {}
         optional_args: list[str | list[Any] | dict[str, Any]] = []
         positional_args: list[_SerializedPositional] = []
@@ -1969,7 +1990,12 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                 continue
             next_prefix = f'{arg_prefix}{arg.preferred_alias}.'
             if arg.subcommand_dest:
-                subcommand_args.append(arg.subcommand_alias(type(model_default)))
+                sub_model = type(model_default)
+                subcommand_args.append(arg.subcommand_alias(sub_model))
+                # A child delimiter can be counted as a positional by a parent with variable arity.
+                child_allows_terminator = _allow_terminator and not any(
+                    action.nargs in ('?', '*', '+') for action in parser._get_positional_actions()
+                )
                 sub_args = self._serialized_args(
                     model_default,
                     list_style=list_style,
@@ -1977,11 +2003,13 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     positionals_first=positionals_first,
                     _is_submodel=True,
                     _arg_prefix=next_prefix,
+                    _parser=self._parser_map[arg.subcommand_dest][sub_model].parser,
+                    _allow_terminator=child_allows_terminator,
                 )
                 # Everything after the subcommand token is parsed by the subcommand, so its unknown args stay in its
                 # own segment instead of being lifted into this level's. That keeps each level's unknowns with the
                 # level that captured them, which is what makes the round trip hold (#1048).
-                subcommand_args += self._flatten_serialized_args(sub_args, positionals_first)
+                subcommand_args += self._flatten_serialized_args(sub_args, positionals_first, child_allows_terminator)
                 continue
             if is_model:
                 if is_default and (
@@ -1996,6 +2024,8 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     _is_submodel=True,
                     _is_default_model=_is_default_model or is_default,
                     _arg_prefix=next_prefix,
+                    _parser=parser,
+                    _allow_terminator=_allow_terminator,
                 )
                 sub_positionals = sub_args['positional']
                 if is_default:
