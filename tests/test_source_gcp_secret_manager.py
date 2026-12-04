@@ -7,6 +7,7 @@ from typing import Annotated
 import pytest
 from pydantic import BaseModel, Field, ValidationError
 from pytest_mock import MockerFixture
+from typing_extensions import TypeAliasType
 
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 from pydantic_settings.sources import GoogleSecretManagerSettingsSource
@@ -23,6 +24,22 @@ except ImportError:
 
 
 SECRET_VALUES = {'test-secret': 'test-value'}
+
+PinnedSecret = TypeAliasType('PinnedSecret', Annotated[str, SecretVersion('1')])
+MissingPinnedSecret = TypeAliasType('MissingPinnedSecret', Annotated[str, SecretVersion('missing')])
+
+
+def _pinned_annotations(version: str) -> dict[str, object]:
+    pinned = Annotated[str, SecretVersion(version)]
+    alias = PinnedSecret if version == '1' else MissingPinnedSecret
+    return {
+        'annotated': pinned,
+        'optional': pinned | None,
+        'union': int | pinned,
+        'alias': alias,
+        'chained alias': TypeAliasType('ChainedSecret', alias),
+        'optional alias': alias | None,
+    }
 
 
 @pytest.fixture
@@ -1230,3 +1247,115 @@ class TestGoogleSecretManagerSettingsSource:
 
         assert Settings().database.host == 'db.internal'
         client.list_secrets.assert_not_called()
+
+    @pytest.mark.parametrize('case_sensitive', [True, False])
+    @pytest.mark.parametrize('missing_version', [False, True])
+    @pytest.mark.parametrize('kind', list(_pinned_annotations('1')))
+    def test_secret_version_on_union_member_and_type_alias(
+        self, mock_secret_client_factory, case_sensitive, missing_version, kind
+    ):
+        client = mock_secret_client_factory(
+            [
+                {'name': 'test-secret', 'value': 'latest-value'},
+                {'name': 'test-secret', 'version': '1', 'value': 'pinned-value'},
+            ]
+        )
+        pinned_type = _pinned_annotations('missing' if missing_version else '1')[kind]
+
+        class Settings(BaseSettings):
+            model_config = SettingsConfigDict(populate_by_name=True)
+            pinned: pinned_type = Field(default='default', alias='test-secret' if case_sensitive else 'TEST-SECRET')
+            latest: str | None = Field(default=None, alias='test-secret')
+
+            @classmethod
+            def settings_customise_sources(
+                cls,
+                settings_cls: type[BaseSettings],
+                init_settings: PydanticBaseSettingsSource,
+                env_settings: PydanticBaseSettingsSource,
+                dotenv_settings: PydanticBaseSettingsSource,
+                file_secret_settings: PydanticBaseSettingsSource,
+            ) -> tuple[PydanticBaseSettingsSource, ...]:
+                return (
+                    GoogleSecretManagerSettingsSource(
+                        settings_cls, secret_client=client, project_id='test-project', case_sensitive=case_sensitive
+                    ),
+                )
+
+        s = Settings()
+        assert s.pinned == ('default' if missing_version else 'pinned-value')
+        assert s.latest == 'latest-value'
+
+    @pytest.mark.parametrize('case_sensitive', [True, False])
+    @pytest.mark.parametrize('missing_version', [False, True])
+    @pytest.mark.parametrize('kind', list(_pinned_annotations('1')))
+    def test_secret_version_on_nested_field(self, mock_secret_client_factory, case_sensitive, missing_version, kind):
+        client = mock_secret_client_factory(
+            [
+                {'name': 'database__password', 'value': 'latest-value'},
+                {'name': 'database__password', 'version': '1', 'value': 'pinned-value'},
+                {'name': 'database__user', 'value': 'latest-user'},
+                {'name': 'database__user', 'version': '1', 'value': 'pinned-user'},
+                {'name': 'database__tokens__api', 'value': 'latest-token'},
+                {'name': 'database__tokens__api', 'version': '1', 'value': 'pinned-token'},
+            ]
+        )
+        pinned_type = _pinned_annotations('missing' if missing_version else '1')[kind]
+
+        class Database(BaseModel):
+            password: pinned_type = 'default'
+            user: str | None = None
+            tokens: dict[str, pinned_type] = {}
+
+        class Settings(BaseSettings):
+            model_config = SettingsConfigDict(env_nested_delimiter='__')
+            database: Database = Database()
+
+            @classmethod
+            def settings_customise_sources(
+                cls,
+                settings_cls: type[BaseSettings],
+                init_settings: PydanticBaseSettingsSource,
+                env_settings: PydanticBaseSettingsSource,
+                dotenv_settings: PydanticBaseSettingsSource,
+                file_secret_settings: PydanticBaseSettingsSource,
+            ) -> tuple[PydanticBaseSettingsSource, ...]:
+                return (
+                    GoogleSecretManagerSettingsSource(
+                        settings_cls, secret_client=client, project_id='test-project', case_sensitive=case_sensitive
+                    ),
+                )
+
+        s = Settings()
+        if missing_version:
+            assert s.database.password == 'default'
+            assert s.database.tokens == {}
+        else:
+            assert s.database.password == 'pinned-value'
+            assert s.database.tokens == {'api': 'pinned-token'}
+        assert s.database.user == 'latest-user'
+
+    def test_secret_version_on_nested_field_without_latest_version(self, mock_secret_client_factory):
+        client = mock_secret_client_factory([{'name': 'database__password', 'version': '1', 'value': 'pinned-value'}])
+
+        class Database(BaseModel):
+            password: Annotated[str, SecretVersion('1')]
+
+        class Settings(BaseSettings):
+            model_config = SettingsConfigDict(env_nested_delimiter='__')
+            database: Database
+
+            @classmethod
+            def settings_customise_sources(
+                cls,
+                settings_cls: type[BaseSettings],
+                init_settings: PydanticBaseSettingsSource,
+                env_settings: PydanticBaseSettingsSource,
+                dotenv_settings: PydanticBaseSettingsSource,
+                file_secret_settings: PydanticBaseSettingsSource,
+            ) -> tuple[PydanticBaseSettingsSource, ...]:
+                return (
+                    GoogleSecretManagerSettingsSource(settings_cls, secret_client=client, project_id='test-project'),
+                )
+
+        assert Settings().database.password == 'pinned-value'
