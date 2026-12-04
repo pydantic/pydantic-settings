@@ -657,7 +657,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         if selected_subcommands:
             last_selected_subcommand = max(selected_subcommands, key=len)
             if not any(field_name for field_name in parsed_args if f'{last_selected_subcommand}.' in field_name):
-                parsed_args[last_selected_subcommand] = '{}'
+                parsed_args.setdefault(last_selected_subcommand, '{}')
         else:
             last_selected_subcommand = ''
 
@@ -1587,21 +1587,23 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             if group is not None:
                 context = self._add_group(parser, **group) if isinstance(group, dict) else group
             for name, index in alias_path_args.items():
+                dest = f'{arg_prefix}{name}'
                 arg_name = (
-                    f'{arg_prefix}{name}'
+                    dest
                     if subcommand_prefix == self.env_prefix
                     else f'{arg_prefix.replace(subcommand_prefix, "", 1)}{name}'
                 )
                 kwargs: dict[str, Any] = {}
+                kwargs['dest'] = dest
                 kwargs['default'] = CLI_SUPPRESS
                 kwargs['help'] = 'pydantic alias path'
                 kwargs['action'] = 'append'
                 kwargs['metavar'] = 'list'
                 if index is None:
                     kwargs['metavar'] = 'dict'
-                    self._cli_dict_args[arg_name] = dict
+                    self._cli_dict_args[dest] = dict
                 args = [f'{self._cli_flag_prefix}{arg_name}']
-                for arg in self._parser_map[arg_name].values():
+                for arg in self._parser_map[dest].values():
                     arg.args, arg.kwargs = args, kwargs
                 self._add_argument(context, *args, **kwargs)
                 added_args.append(arg_name)
