@@ -4664,7 +4664,18 @@ def test_cli_serialize_ordering():
     ]
 
 
-@pytest.mark.parametrize('value', ['--help', '-x', '--', '-1e3', '-name=value', 'ordinary'])
+# argparse drops the literal value `--` in `--opt=--` before Python 3.11.8 and 3.12.2
+# (https://github.com/python/cpython/issues/81691).
+requires_literal_double_dash_value = pytest.mark.skipif(
+    sys.version_info < (3, 11, 8) or (3, 12) <= sys.version_info < (3, 12, 2),
+    reason='argparse discards the literal value `--` before Python 3.11.8 and 3.12.2',
+)
+
+
+@pytest.mark.parametrize(
+    'value',
+    ['--help', '-x', pytest.param('--', marks=requires_literal_double_dash_value), '-1e3', '-name=value', 'ordinary'],
+)
 def test_cli_serialize_option_like_values(value):
     class Cfg(BaseModel):
         pattern: str
@@ -4677,7 +4688,7 @@ def test_cli_serialize_option_like_values(value):
 
 
 @pytest.mark.parametrize('prefix', ['-', '+'])
-@pytest.mark.parametrize('end_of_options', [False, True])
+@pytest.mark.parametrize('end_of_options', [False, pytest.param(True, marks=requires_literal_double_dash_value)])
 def test_cli_serialize_option_like_nested_values(prefix, end_of_options):
     class Nested(BaseModel):
         pattern: str
