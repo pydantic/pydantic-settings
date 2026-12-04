@@ -5587,6 +5587,50 @@ def test_cli_app_run_alias_path_shared_list():
     assert (result.first, result.second) == (7, 9)
 
 
+def test_cli_app_run_subcommand_alias_path_does_not_overwrite_root_field():
+    class Sync(BaseModel):
+        first: str = Field('default', validation_alias=AliasPath('hosts', 0))
+
+    class Root(BaseModel):
+        hosts: list[str] = []
+        sync: CliSubCommand[Sync]
+
+    result = CliApp.run(Root, cli_args=['--hosts', 'primary', '--hosts', 'replica', 'sync', '--hosts', 'other'])
+    assert result.hosts == ['primary', 'replica']
+    assert result.sync.first == 'other'
+
+
+@pytest.mark.parametrize(
+    'path,arguments',
+    [
+        (AliasPath('hosts', 1), ['sync', '--hosts', 'a,b']),
+        (AliasPath('hosts', 'name'), ['sync', '--hosts', '{"name":"b"}']),
+        (AliasPath('my-hosts', 0), ['sync', '--my-hosts', 'b']),
+    ],
+)
+def test_cli_app_run_subcommand_alias_path(path, arguments):
+    class Sync(BaseModel):
+        value: str = Field('default', validation_alias=path)
+
+    class Root(BaseModel):
+        sync: CliSubCommand[Sync]
+
+    assert CliApp.run(Root, cli_args=arguments).sync.value == 'b'
+
+
+def test_cli_app_run_subcommand_dict_alias_path_does_not_change_root_parsing():
+    class Sync(BaseModel):
+        value: str = Field('default', validation_alias=AliasPath('hosts', 'name'))
+
+    class Root(BaseModel):
+        hosts: list[str] = []
+        sync: CliSubCommand[Sync]
+
+    result = CliApp.run(Root, cli_args=['--hosts', 'a,b', 'sync', '--hosts', '{"name":"c"}'])
+    assert result.hosts == ['a', 'b']
+    assert result.sync.value == 'c'
+
+
 @pytest.mark.parametrize(
     'path,first,second',
     [
