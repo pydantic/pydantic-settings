@@ -8,6 +8,7 @@ import re
 import sys
 import threading
 import time
+import traceback
 import typing
 import uuid
 import warnings
@@ -6285,6 +6286,20 @@ def test_env_strict_coercion_json_decodes_to_str(env):
             'input': '"hello"',
         }
     ]
+
+
+def test_env_strict_coercion_json_fallback_error_hides_input(env):
+    """An error from the JSON fallback is not chained to the strict validation error holding the input."""
+
+    class Settings(BaseSettings, strict=True, hide_input_in_errors=True):
+        my_int: int = 0
+
+    # Too deeply nested for `json.loads`, which raises a `RecursionError` rather than a `JSONDecodeError`.
+    env.set('MY_INT', '[' * 100_000 + 'my-secret')
+    with pytest.raises(ValidationError) as exc_info:
+        Settings()
+    assert exc_info.value.errors(include_input=False)[0]['loc'] == ('my_int',)
+    assert 'my-secret' not in ''.join(traceback.format_exception(exc_info.value))
 
 
 def test_matches_alias_path_head_non_field_info():

@@ -525,13 +525,16 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
                     try:
                         return TypeAdapter(cast('Any', field.annotation)).validate_python(value)
                     except ValidationError:
-                        # Try JSON decoding as fallback (e.g. 'true' -> True for StrictBool)
-                        decoded = json.loads(value)
-                        if not isinstance(decoded, str):
-                            return TypeAdapter(cast('Any', field.annotation)).validate_python(decoded)
-                        raise
-        except (ValidationError, json.JSONDecodeError):
-            # Allow validation error to be raised at time of instantiation
+                        pass
+                    # Try JSON decoding as fallback (e.g. 'true' -> True for StrictBool). This is done outside the
+                    # `except` block so that the validation error above, which holds the input value, is not
+                    # chained to an error raised here (e.g. a `RecursionError`) and shown despite `hide_input_in_errors`.
+                    decoded = json.loads(value)
+                    if not isinstance(decoded, str):
+                        return TypeAdapter(cast('Any', field.annotation)).validate_python(decoded)
+        except (ValidationError, json.JSONDecodeError, RecursionError):
+            # Allow validation error to be raised at time of instantiation. `RecursionError`: a value nested too deeply
+            # for `json.loads` is left as is, like any other value that isn't valid JSON.
             pass
         return value
 
