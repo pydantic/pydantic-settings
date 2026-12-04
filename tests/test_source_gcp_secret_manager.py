@@ -975,3 +975,258 @@ class TestGoogleSecretManagerSettingsSource:
         assert s.v1 == s.v2
         # One of them is definitely wrong (or both if overridden by something else, but here one wins)
         assert s.v1 != 'v1-val' or s.v2 != 'v2-val'
+
+    def test_case_insensitive_iteration_lists_each_secret_once(self, mock_secret_client_factory):
+        client = mock_secret_client_factory(
+            [
+                {'name': 'database__password', 'value': 'operator'},
+                {'name': 'database__PASSWORD', 'value': 'attacker'},
+                {'name': 'Other', 'value': 'other'},
+            ]
+        )
+        mapping = GoogleSecretManagerMapping(client, project_id='test-project', case_sensitive=False)
+
+        with pytest.warns(UserWarning, match="Using 'database__password'"):
+            assert list(mapping) == ['database__password', 'other']
+        assert len(mapping) == 2
+        assert dict(mapping) == {'database__password': 'operator', 'other': 'other'}
+
+    def test_case_insensitive_nested_case_variant_does_not_override(self, mock_secret_client_factory):
+        # Secret Manager lists newest first, so the older variant comes last.
+        client = mock_secret_client_factory(
+            [
+                {'name': 'database__password', 'value': 'operator'},
+                {'name': 'database__PASSWORD', 'value': 'attacker'},
+                {'name': 'database__pool__size', 'value': '5'},
+                {'name': 'database__POOL__timeout', 'value': '30'},
+            ]
+        )
+
+        class Pool(BaseModel):
+            size: int = 1
+            timeout: int = 10
+
+        class Database(BaseModel):
+            password: str
+            pool: Pool = Pool()
+
+        class Settings(BaseSettings):
+            model_config = SettingsConfigDict(case_sensitive=False, env_nested_delimiter='__')
+            database: Database
+
+            @classmethod
+            def settings_customise_sources(
+                cls,
+                settings_cls: type[BaseSettings],
+                init_settings: PydanticBaseSettingsSource,
+                env_settings: PydanticBaseSettingsSource,
+                dotenv_settings: PydanticBaseSettingsSource,
+                file_secret_settings: PydanticBaseSettingsSource,
+            ) -> tuple[PydanticBaseSettingsSource, ...]:
+                return (GoogleSecretManagerSettingsSource(settings_cls, secret_client=client, case_sensitive=False),)
+
+        with pytest.warns(UserWarning, match="Using 'database__password'"):
+            s = Settings()
+        assert s.database.password == 'operator'
+        assert s.database.pool == Pool(size=5, timeout=30)
+
+    @pytest.mark.parametrize(
+        'field_kwargs, env_prefix, secret_name',
+        [
+            pytest.param({}, None, 'DB_PASSWORD', id='field name'),
+            pytest.param({'alias': 'DB_PASSWORD'}, None, 'DB_PASSWORD', id='alias'),
+            pytest.param({}, 'APP_', 'APP_DB_PASSWORD', id='prefix'),
+        ],
+    )
+    def test_case_insensitive_exact_match_beats_case_variant(
+        self, mock_secret_client_factory, field_kwargs, env_prefix, secret_name
+    ):
+        client = mock_secret_client_factory(
+            [
+                {'name': secret_name, 'value': 'operator'},
+                {'name': secret_name.lower(), 'value': 'attacker'},
+            ]
+        )
+
+        class Settings(BaseSettings):
+            model_config = SettingsConfigDict(case_sensitive=False)
+            DB_PASSWORD: str = Field(**field_kwargs)
+
+            @classmethod
+            def settings_customise_sources(
+                cls,
+                settings_cls: type[BaseSettings],
+                init_settings: PydanticBaseSettingsSource,
+                env_settings: PydanticBaseSettingsSource,
+                dotenv_settings: PydanticBaseSettingsSource,
+                file_secret_settings: PydanticBaseSettingsSource,
+            ) -> tuple[PydanticBaseSettingsSource, ...]:
+                return (
+                    GoogleSecretManagerSettingsSource(
+                        settings_cls, secret_client=client, case_sensitive=False, env_prefix=env_prefix
+                    ),
+                )
+
+        with pytest.warns(UserWarning, match='Secret collision'):
+            assert Settings().DB_PASSWORD == 'operator'
+
+    def test_case_insensitive_falls_back_to_case_variant(self, mock_secret_client_factory):
+        client = mock_secret_client_factory([{'name': 'db_password', 'value': 'value'}])
+
+        class Settings(BaseSettings):
+            model_config = SettingsConfigDict(case_sensitive=False)
+            DB_PASSWORD: str
+
+            @classmethod
+            def settings_customise_sources(
+                cls,
+                settings_cls: type[BaseSettings],
+                init_settings: PydanticBaseSettingsSource,
+                env_settings: PydanticBaseSettingsSource,
+                dotenv_settings: PydanticBaseSettingsSource,
+                file_secret_settings: PydanticBaseSettingsSource,
+            ) -> tuple[PydanticBaseSettingsSource, ...]:
+                return (GoogleSecretManagerSettingsSource(settings_cls, secret_client=client, case_sensitive=False),)
+
+        assert Settings().DB_PASSWORD == 'value'
+
+    def test_secret_version_case_insensitive_exact_match_beats_case_variant(self, mock_secret_client_factory):
+        client = mock_secret_client_factory(
+            [
+                {'name': 'DB_PASSWORD', 'version': '1', 'value': 'operator'},
+                {'name': 'db_password', 'version': '1', 'value': 'attacker'},
+            ]
+        )
+
+        class Settings(BaseSettings):
+            model_config = SettingsConfigDict(case_sensitive=False)
+            password: Annotated[str, Field(alias='DB_PASSWORD'), SecretVersion('1')]
+
+            @classmethod
+            def settings_customise_sources(
+                cls,
+                settings_cls: type[BaseSettings],
+                init_settings: PydanticBaseSettingsSource,
+                env_settings: PydanticBaseSettingsSource,
+                dotenv_settings: PydanticBaseSettingsSource,
+                file_secret_settings: PydanticBaseSettingsSource,
+            ) -> tuple[PydanticBaseSettingsSource, ...]:
+                return (GoogleSecretManagerSettingsSource(settings_cls, secret_client=client, case_sensitive=False),)
+
+        with pytest.warns(UserWarning, match='Secret collision'):
+            assert Settings().password == 'operator'
+
+    @pytest.mark.parametrize('case_sensitive', [True, False])
+    @pytest.mark.parametrize(
+        'parent_value, expected', [('{"allowed_networks": ["10.0.0.0/8"]}', ['10.0.0.0/8']), (None, ['default'])]
+    )
+    def test_unreadable_nested_secret_is_skipped(
+        self, mock_secret_client_factory, mocker, case_sensitive, parent_value, expected
+    ):
+        secrets = [{'name': 'api__allowed_networks', 'value': 'unreadable'}]
+        if parent_value is not None:
+            secrets.append({'name': 'api', 'value': parent_value})
+        client = mock_secret_client_factory(secrets)
+        access = client.access_secret_version.side_effect
+
+        def deny_nested(name: str):
+            if '/api__allowed_networks/' in name:
+                raise PermissionDenied('Access denied')
+            return access(name)
+
+        client.access_secret_version.side_effect = deny_nested
+
+        class Api(BaseModel):
+            allowed_networks: list[str] | None = ['default']
+
+        class Settings(BaseSettings):
+            model_config = SettingsConfigDict(env_nested_delimiter='__')
+            api: Api = Api()
+
+            @classmethod
+            def settings_customise_sources(
+                cls,
+                settings_cls: type[BaseSettings],
+                init_settings: PydanticBaseSettingsSource,
+                env_settings: PydanticBaseSettingsSource,
+                dotenv_settings: PydanticBaseSettingsSource,
+                file_secret_settings: PydanticBaseSettingsSource,
+            ) -> tuple[PydanticBaseSettingsSource, ...]:
+                return (
+                    GoogleSecretManagerSettingsSource(
+                        settings_cls, secret_client=client, case_sensitive=case_sensitive
+                    ),
+                )
+
+        assert Settings().api.allowed_networks == expected
+
+    @pytest.mark.parametrize('case_sensitive', [True, False])
+    def test_listed_secret_without_version_does_not_break_nested_loading(
+        self, mock_secret_client_factory, case_sensitive
+    ):
+        client = mock_secret_client_factory(
+            [
+                {'name': 'database__host', 'value': 'db.internal'},
+                # listed, but has no `latest` version, so reading it raises NotFound
+                {'name': 'unrelated', 'version': '1', 'value': 'x'},
+            ]
+        )
+
+        class Database(BaseModel):
+            host: str
+
+        class Settings(BaseSettings):
+            model_config = SettingsConfigDict(env_nested_delimiter='__')
+            database: Database
+
+            @classmethod
+            def settings_customise_sources(
+                cls,
+                settings_cls: type[BaseSettings],
+                init_settings: PydanticBaseSettingsSource,
+                env_settings: PydanticBaseSettingsSource,
+                dotenv_settings: PydanticBaseSettingsSource,
+                file_secret_settings: PydanticBaseSettingsSource,
+            ) -> tuple[PydanticBaseSettingsSource, ...]:
+                return (
+                    GoogleSecretManagerSettingsSource(
+                        settings_cls, secret_client=client, case_sensitive=case_sensitive
+                    ),
+                )
+
+        assert Settings().database.host == 'db.internal'
+
+    def test_explode_env_vars_accepts_plain_mapping(self, mock_secret_client):
+        class Database(BaseModel):
+            host: str
+
+        class Settings(BaseSettings):
+            model_config = SettingsConfigDict(env_nested_delimiter='__')
+            database: Database
+
+        source = GoogleSecretManagerSettingsSource(Settings, secret_client=mock_secret_client)
+        field = Settings.model_fields['database']
+        assert source.explode_env_vars('database', field, {'database__host': 'db.internal'}) == {'host': 'db.internal'}
+
+    def test_complex_field_without_nested_delimiter_does_not_list_secrets(self, mock_secret_client_factory):
+        client = mock_secret_client_factory([{'name': 'database', 'value': '{"host": "db.internal"}'}])
+
+        class Database(BaseModel):
+            host: str
+
+        class Settings(BaseSettings):
+            database: Database
+
+            @classmethod
+            def settings_customise_sources(
+                cls,
+                settings_cls: type[BaseSettings],
+                init_settings: PydanticBaseSettingsSource,
+                env_settings: PydanticBaseSettingsSource,
+                dotenv_settings: PydanticBaseSettingsSource,
+                file_secret_settings: PydanticBaseSettingsSource,
+            ) -> tuple[PydanticBaseSettingsSource, ...]:
+                return (GoogleSecretManagerSettingsSource(settings_cls, secret_client=client),)
+
+        assert Settings().database.host == 'db.internal'
+        client.list_secrets.assert_not_called()

@@ -63,6 +63,7 @@ class GoogleSecretManagerMapping(Mapping[str, str | None]):
         env_parse_none_str: str | None = None,
     ) -> None:
         self._loaded_secrets = {}
+        self._unreadable_secrets: set[str] = set()
         self._secret_client = secret_client
         self._project_id = project_id
         self._case_sensitive = case_sensitive
@@ -112,49 +113,65 @@ class GoogleSecretManagerMapping(Mapping[str, str | None]):
 
     @property
     def _secret_names(self) -> list[str]:
+        if not self._case_sensitive:
+            # List each secret once, under its lower-cased name, so a case variant can't
+            # override the secret chosen in `_select_case_insensitive_secret`.
+            return list(dict.fromkeys(name.lower() for name in self._secret_name_map))
         return list(self._secret_name_map.keys())
 
     def _secret_version_path(self, key: str, version: str = 'latest') -> str:
         return self._secret_client.secret_version_path(self._project_id, key, version)
 
-    def _get_secret_value(self, gcp_secret_name: str, version: str = 'latest') -> str | None:
-        try:
-            value = self._secret_client.access_secret_version(
-                name=self._secret_version_path(gcp_secret_name, version)
-            ).payload.data.decode('UTF-8')
-        except Exception:
-            return None
+    def _read_secret_value(self, gcp_secret_name: str, version: str = 'latest') -> str | None:
+        value = self._secret_client.access_secret_version(
+            name=self._secret_version_path(gcp_secret_name, version)
+        ).payload.data.decode('UTF-8')
         return _parse_env_none_str(value, self._env_parse_none_str)
 
-    def _get_secret_value_or_raise(self, gcp_secret_name: str) -> str | None:
+    def _get_secret_value(self, gcp_secret_name: str, version: str = 'latest') -> str | None:
         try:
-            value = self._secret_client.access_secret_version(
-                name=self._secret_version_path(gcp_secret_name)
-            ).payload.data.decode('UTF-8')
-        except Exception as e:
-            if _is_not_found_error(e):
-                raise KeyError(gcp_secret_name) from e
+            return self._read_secret_value(gcp_secret_name, version)
+        except Exception:
             return None
-        return _parse_env_none_str(value, self._env_parse_none_str)
+
+    def _load_secret(self, key: str, gcp_secret_name: str) -> str | None:
+        try:
+            value = self._read_secret_value(gcp_secret_name)
+        except Exception as e:
+            if self._case_sensitive and _is_not_found_error(e):
+                raise KeyError(gcp_secret_name) from e
+            # Remembered so `_readable_items` can tell an unreadable secret from one whose value is None.
+            self._unreadable_secrets.add(key)
+            value = None
+        self._loaded_secrets[key] = value
+        return value
+
+    def _readable_items(self) -> dict[str, str | None]:
+        """Return the listed secrets that can be read, leaving out those that are missing or inaccessible."""
+        items: dict[str, str | None] = {}
+        for key in self:
+            try:
+                value = self[key]
+            except KeyError:
+                continue
+            if key not in self._unreadable_secrets:
+                items[key] = value
+        return items
 
     def __getitem__(self, key: str) -> str | None:
         if key in self._loaded_secrets:
             return self._loaded_secrets[key]
 
         if self._case_sensitive:
-            self._loaded_secrets[key] = self._get_secret_value_or_raise(key)
-            return self._loaded_secrets[key]
+            return self._load_secret(key, key)
 
         gcp_secret_name = self._secret_name_map.get(key)
         if gcp_secret_name is None:
             gcp_secret_name = self._secret_name_map.get(key.lower())
 
-        if gcp_secret_name:
-            self._loaded_secrets[key] = self._get_secret_value(gcp_secret_name)
-        else:
+        if not gcp_secret_name:
             raise KeyError(key)
-
-        return self._loaded_secrets[key]
+        return self._load_secret(key, gcp_secret_name)
 
     def __len__(self) -> int:
         return len(self._secret_names)
@@ -230,6 +247,27 @@ class GoogleSecretManagerSettingsSource(EnvSettingsSource):
         # __init__ is past; subsequent _load_env_vars() calls may now resolve the project.
         self._env_vars_loaded = True
 
+    def _declared_env_name(self, field_key: str, env_name: str) -> str:
+        """Return `env_name` as declared on the field, before `_extract_field_info` lower-cased it.
+
+        Looking secrets up by the declared spelling lets an exactly named secret win over its
+        case variants when case-insensitive; the mapping falls back to those otherwise.
+        """
+        if self.case_sensitive:
+            return env_name
+        prefixed_name = self.env_prefix + field_key
+        return prefixed_name if prefixed_name.lower() == env_name else field_key
+
+    def explode_env_vars(self, field_name: str, field: FieldInfo, env_vars: Mapping[str, str | None]) -> dict[str, Any]:
+        if not self.env_nested_delimiter:
+            # As in `EnvSettingsSource`; checked first so no secrets are listed or read for nothing.
+            return {}
+        if isinstance(env_vars, GoogleSecretManagerMapping):
+            # A listed secret that can't be read is not set, as for top-level fields: it must neither
+            # set a nested field to None nor, when missing, stop the other secrets from loading.
+            env_vars = env_vars._readable_items()
+        return super().explode_env_vars(field_name, field, env_vars)
+
     def get_field_value(self, field: FieldInfo, field_name: str) -> tuple[Any, str, bool]:
         """Override get_field_value to get the secret value from GCP Secret Manager.
         Look for a SecretVersion metadata field to specify a particular SecretVersion.
@@ -245,19 +283,22 @@ class GoogleSecretManagerSettingsSource(EnvSettingsSource):
         """
 
         secret_version = next((m.version for m in field.metadata if isinstance(m, SecretVersion)), None)
+        field_info = [
+            (field_key, self._declared_env_name(field_key, env_name), value_is_complex)
+            for field_key, env_name, value_is_complex in self._extract_field_info(field, field_name)
+        ]
 
         # If a secret version is specified, try to get that specific version of the secret from
         # GCP Secret Manager via the GoogleSecretManagerMapping. This allows different versions
         # of the same secret name to be retrieved independently and cached in the GoogleSecretManagerMapping
         if secret_version and isinstance(self.env_vars, GoogleSecretManagerMapping):
-            for field_key, env_name, value_is_complex in self._extract_field_info(field, field_name):
+            for field_key, env_name, value_is_complex in field_info:
                 if self.case_sensitive:
                     gcp_secret_name: str | None = env_name
                 else:
+                    # Prefer the exactly named secret over its case variants.
                     gcp_secret_name = self.env_vars._secret_name_map.get(env_name)
-                    if gcp_secret_name is None:  # pragma: no cover
-                        # Unreachable in practice: `_extract_field_info` already lower-cases
-                        # `env_name` when case-insensitive. Kept as a defensive fallback.
+                    if gcp_secret_name is None:
                         gcp_secret_name = self.env_vars._secret_name_map.get(env_name.lower())
 
                 if gcp_secret_name:
@@ -273,7 +314,12 @@ class GoogleSecretManagerSettingsSource(EnvSettingsSource):
             # as that would be incorrect. We return None to indicate the value was not found.
             return None, field_name, False
 
-        val, key, is_complex = super().get_field_value(field, field_name)
+        val: str | None = None
+        # `key` and `is_complex` are deliberately read after the loop, as in `EnvSettingsSource`.
+        for key, env_name, is_complex in field_info:  # noqa: B007
+            val = self.env_vars.get(env_name)
+            if val is not None:
+                break
 
         # If validation by name is enabled, we need to return the field_name as the key
         # without this being enabled, you cannot load two secrets with the same name but different versions
