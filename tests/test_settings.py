@@ -623,6 +623,63 @@ def test_parse_json_float(value, expected):
     assert result == expected
 
 
+@pytest.mark.parametrize('strict', [False, True])
+def test_nested_env_json_decimal_keeps_precision(env, strict):
+    class Settings(BaseSettings, strict=strict, env_nested_delimiter='__'):
+        amounts: dict[str, list[Decimal]]
+
+    env.set('amounts__key', '[1.10,0.1234567890123456789]')
+
+    assert [str(amount) for amount in Settings().amounts['key']] == ['1.10', '0.1234567890123456789']
+
+
+def test_nested_env_decimal_precision_keeps_other_numeric_types(env):
+    class Settings(BaseSettings, env_nested_delimiter='__'):
+        floats: dict[str, list[float]]
+        mixed: dict[str, list[float | Decimal]]
+
+    env.set('floats__key', '[1.125]')
+    env.set('mixed__key', '[1.125]')
+
+    settings = Settings()
+    assert type(settings.floats['key'][0]) is float
+    assert type(settings.mixed['key'][0]) is float
+
+
+@pytest.mark.parametrize('enable_decoding', [False, True])
+def test_nested_env_decimal_precision_keeps_opt_out_decoding(env, enable_decoding):
+    class Settings(BaseSettings, env_nested_delimiter='__', enable_decoding=enable_decoding):
+        amounts: Annotated[dict[str, list[Decimal]], NoDecode]
+        plain: dict[str, list[Decimal]]
+
+    env.set('amounts__key', '[1.10]')
+    env.set('plain__key', '[1.10]')
+
+    settings = Settings()
+    # Raw dict leaves still use the legacy fieldless decoding path with an opt-out.
+    assert [str(amount) for amount in settings.amounts['key']] == ['1.1']
+    assert [str(amount) for amount in settings.plain['key']] == (['1.10'] if enable_decoding else ['1.1'])
+
+
+def test_nested_env_decimal_precision_keeps_custom_decoder(env):
+    class SettingsSource(EnvSettingsSource):
+        def decode_complex_value(self, field_name, field, value):
+            if field is None:
+                return value.split(',')
+            return super().decode_complex_value(field_name, field, value)
+
+    class Settings(BaseSettings, env_nested_delimiter='__'):
+        amounts: dict[str, list[Decimal]]
+
+        @classmethod
+        def settings_customise_sources(cls, settings_cls, **kwargs):
+            return (SettingsSource(settings_cls),)
+
+    env.set('amounts__key', '1.10,2.125')
+
+    assert [str(amount) for amount in Settings().amounts['key']] == ['1.10', '2.125']
+
+
 def test_merge_dict(env):
     class Settings(BaseSettings):
         top: dict[str, str]
