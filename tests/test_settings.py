@@ -5,6 +5,7 @@ import logging
 import os
 import pathlib
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -6583,3 +6584,9 @@ def test_debug_secret_file_resolution(env, caplog, tmp_path):
     messages = [r.getMessage() for r in caplog.records]
     assert any(f'Loading secret file: {(tmp_path / "name").resolve()}' == m for m in messages)
     assert any('Secret file not found, skipping' in m and 'missing' in m for m in messages)
+
+
+def test_import_does_not_load_asyncio():
+    code = 'import sys, pydantic_settings; print("asyncio" in sys.modules)'
+    result = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, check=True)
+    assert result.stdout.strip() == 'False'
