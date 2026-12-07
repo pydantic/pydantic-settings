@@ -487,6 +487,54 @@ def test_yaml_config_section_with_literal_dots(tmp_path):
 
 
 @pytest.mark.skipif(yaml is None, reason='pyYAML is not installed')
+def test_yaml_config_section_falls_back_to_shorter_prefix(tmp_path):
+    """A longer literal-dot key that doesn't contain the rest of the path must not hide a shorter prefix that does."""
+    p = tmp_path / 'config.yaml'
+    p.write_text(
+        """
+    "db.primary":
+      host: "legacy.example.com"
+    "app.debug": true
+    db:
+      primary:
+        replica:
+          host: "replica.example.com"
+    app:
+      debug:
+        server:
+          host: "debug.example.com"
+    """
+    )
+
+    class Settings(BaseSettings):
+        host: str
+
+        @classmethod
+        def settings_customise_sources(
+            cls,
+            settings_cls: type[BaseSettings],
+            init_settings: PydanticBaseSettingsSource,
+            env_settings: PydanticBaseSettingsSource,
+            dotenv_settings: PydanticBaseSettingsSource,
+            file_secret_settings: PydanticBaseSettingsSource,
+        ) -> tuple[PydanticBaseSettingsSource, ...]:
+            return (YamlConfigSettingsSource(settings_cls),)
+
+    # "db.primary" exists but has no "replica", so "db" -> "primary" -> "replica" must be tried next
+    Settings.model_config = SettingsConfigDict(yaml_file=p, yaml_config_section='db.primary.replica')
+    assert Settings().host == 'replica.example.com'
+
+    # "app.debug" exists but is not a mapping, so "app" -> "debug" -> "server" must be tried next
+    Settings.model_config = SettingsConfigDict(yaml_file=p, yaml_config_section='app.debug.server')
+    assert Settings().host == 'debug.example.com'
+
+    # The path is still reported as missing when no prefix leads to it
+    Settings.model_config = SettingsConfigDict(yaml_file=p, yaml_config_section='db.primary.missing')
+    with pytest.raises(KeyError, match=r'yaml_config_section key "db\.primary\.missing" not found in .+'):
+        Settings()
+
+
+@pytest.mark.skipif(yaml is None, reason='pyYAML is not installed')
 @pytest.mark.parametrize('file_exists', [True, False])
 def test_yaml_config_section_empty_path(tmp_path, file_exists):
     """Test that empty section path is rejected, even when the yaml file does not exist."""
