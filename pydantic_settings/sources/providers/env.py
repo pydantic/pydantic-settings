@@ -221,6 +221,7 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
             return value
         if isinstance(value, str):
             return convert(annotation, value)
+        annotation = _resolve_type_alias(annotation)
         origin = get_origin(annotation)
         args = get_args(annotation)
         if typing_objects.is_annotated(origin):
