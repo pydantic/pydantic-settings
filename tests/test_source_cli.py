@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import json
 import os
 import re
 import sys
@@ -1785,6 +1786,38 @@ def test_cli_list_json_value_parsing(arg_spaces):
 
     assert CliApp.run(Cfg, cli_args=['--json_list', '"","","",""']).model_dump() == {'json_list': ['', '', '', '']}
     assert CliApp.run(Cfg, cli_args=['--json_list', ',,,']).model_dump() == {'json_list': ['', '', '', '']}
+
+
+def test_cli_list_arg_preserves_json_escapes():
+    class Cfg(BaseSettings):
+        values: list[str]
+
+    values = ['He said "hello"', 'line1\nline2', 'C:\\x', 'plain']
+
+    assert CliApp.run(Cfg, cli_args=['--values', json.dumps(values)]).values == values
+    assert CliApp.run(Cfg, cli_args=CliApp.serialize(Cfg(values=values))).values == values
+
+
+def test_cli_list_arg_keeps_raw_backslashes():
+    class Cfg(BaseSettings):
+        values: list[str]
+
+    assert CliApp.run(Cfg, cli_args=['--values', 'C:\\path']).values == ['C:\\path']
+    # a raw segment starting with a JSON escape letter must not be decoded
+    assert CliApp.run(Cfg, cli_args=['--values', 'C:\\repo\\file']).values == ['C:\\repo\\file']
+
+
+def test_cli_list_arg_keeps_raw_backslashes_nodecode():
+    class Cfg(BaseSettings):
+        values: Annotated[list[str], NoDecode]
+
+        @field_validator('values', mode='before')
+        @classmethod
+        def split_values(cls, values: str) -> list[str]:
+            return values.split(',')
+
+    values = ['C:\\repo\\file', 'plain']
+    assert CliApp.run(Cfg, cli_args=['--values', ','.join(values)]).values == values
 
 
 @pytest.mark.parametrize('arg_spaces', [no_add_cli_arg_spaces, add_cli_arg_spaces])

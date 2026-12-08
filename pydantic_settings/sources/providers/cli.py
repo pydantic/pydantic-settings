@@ -773,7 +773,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
 
         return merge_type, inferred_type
 
-    def _merged_list_to_str(self, merged_list: list[str], field_name: str) -> str:
+    def _merged_list_to_str(self, merged_list: list[str], field_name: str, raw_indices: set[int]) -> str:
         if not merged_list:
             # `nargs='*'` accepts the option with no values, which consumes nothing.
             # There is no cli_arg left to infer decoding from, and '' is not decodable.
@@ -794,7 +794,8 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             elif is_use_decode != is_decode:
                 raise SettingsError('Mixing Decode and NoDecode across different AliasPath fields is not allowed')
             if is_use_decode:
-                item = item.replace('\\', '\\\\')
+                if index in raw_indices:
+                    item = item.replace('\\', '\\\\')
                 unquoted_item = item[1:-1] if item.startswith('"') and item.endswith('"') else item
                 if _JSON_NUMBER.fullmatch(unquoted_item):
                     item = f'"{unquoted_item}"' if is_num_type_str else unquoted_item
@@ -807,6 +808,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
     def _merge_parsed_list(self, parsed_list: list[str], field_name: str) -> str:
         try:
             merged_list: list[str] = []
+            raw_indices: set[int] = set()
             is_last_consumed_a_value = False
             merge_type, inferred_type = self._get_merge_parsed_list_types(parsed_list, field_name)
             for val in parsed_list:
@@ -829,12 +831,12 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                             val = self._consume_object_or_array(val, merged_list)
                         else:
                             try:
-                                val = self._consume_string_or_number(val, merged_list, merge_type)
+                                val = self._consume_string_or_number(val, merged_list, merge_type, raw_indices)
                             except ValueError:
                                 if merge_type is inferred_type:
                                     raise
                                 merge_type = inferred_type
-                                val = self._consume_string_or_number(val, merged_list, merge_type)
+                                val = self._consume_string_or_number(val, merged_list, merge_type, raw_indices)
                         is_last_consumed_a_value = True
                 if not is_last_consumed_a_value and not is_empty_array:
                     # An explicitly empty array contributes no items, unlike a missing value.
@@ -843,7 +845,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             if merge_type is str:
                 return merged_list[0]
             if merge_type is list:
-                return self._merged_list_to_str(merged_list, field_name)
+                return self._merged_list_to_str(merged_list, field_name, raw_indices)
             merged_dict: dict[str, str] = {}
             for item in merged_list:
                 merged_dict.update(json.loads(item))
@@ -874,7 +876,13 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     return item[consumed + 1 :]
         raise SettingsError(f'Missing end delimiter "{close_delim}"')
 
-    def _consume_string_or_number(self, item: str, merged_list: list[str], merge_type: type[Any] | None) -> str:
+    def _consume_string_or_number(
+        self,
+        item: str,
+        merged_list: list[str],
+        merge_type: type[Any] | None,
+        raw_indices: set[int],
+    ) -> str:
         consumed = 0 if merge_type is not str else len(item)
         is_find_end_quote = False
         while consumed < len(item):
@@ -891,6 +899,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                 if val_string == self.cli_parse_none_str:
                     val_string = 'null'
                 if val_string not in ('true', 'false', 'null') and not val_string.startswith('"'):
+                    raw_indices.add(len(merged_list))
                     val_string = f'"{val_string}"'
             merged_list.append(val_string)
         else:
