@@ -4832,6 +4832,30 @@ def test_cli_app_with_separate_parser(monkeypatch):
     assert parsed_args.str_list == ['abc']
 
 
+@pytest.mark.parametrize('default_kind', ['optional', 'instance', 'factory'])
+def test_cli_serialize_nested_parent_defaults(default_kind):
+    class Connection(BaseModel):
+        host: str = 'localhost'
+        port: int = 5432
+
+    if default_kind == 'optional':
+
+        class Cfg(BaseModel):
+            db: Connection | None = None
+    elif default_kind == 'instance':
+
+        class Cfg(BaseModel):
+            db: Connection = Connection(host='prod', port=1234)
+    else:
+
+        class Cfg(BaseModel):
+            db: Connection = Field(default_factory=lambda: Connection(host='prod', port=1234))
+
+    for connection in (Connection(), Connection(port=5433), Connection(host='other', port=1234)):
+        cfg = Cfg(db=connection)
+        assert CliApp.run(Cfg, cli_args=CliApp.serialize(cfg)) == cfg
+
+
 def test_cli_serialize_non_default_values():
     class Cfg(BaseSettings):
         default_val: int = 123

@@ -1863,6 +1863,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         dict_style: Literal['json', 'env'] = 'json',
         positionals_first: bool = False,
         _is_submodel: bool = False,
+        _include_defaults: bool = False,
     ) -> dict[str, list[str]]:
         alias_path_only_defaults: dict[str, Any] = {}
         optional_args: list[str | list[Any] | dict[str, Any]] = []
@@ -1871,7 +1872,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         unknown_args: list[str] = []
         for field_name, field_info in _get_model_fields(type(model) if _is_submodel else self.settings_cls).items():
             model_default = getattr(model, field_name)
-            if field_info.default == model_default:
+            if not _include_defaults and field_info.default == model_default:
                 continue
             if _CliSubCommand in field_info.metadata and model_default is None:
                 continue
@@ -1896,13 +1897,24 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                 subcommand_args += self._flatten_serialized_args(sub_args, positionals_first)
                 continue
             if _is_model_or_dataclass(type(model_default)):
+                # A nested model can inherit defaults from its containing field
+                # or be absent entirely. Include its values without calling
+                # a user-provided default factory.
+                include_defaults = (
+                    _include_defaults
+                    or field_info.default is not PydanticUndefined
+                    or field_info.default_factory is not None
+                )
                 sub_args = self._serialized_args(
                     model_default,
                     list_style=list_style,
                     dict_style=dict_style,
                     positionals_first=positionals_first,
                     _is_submodel=True,
+                    _include_defaults=include_defaults,
                 )
+                if not any(sub_args.values()):
+                    optional_args += [arg.preferred_arg_name, '{}']
                 optional_args += sub_args['optional']
                 positional_args += sub_args['positional']
                 subcommand_args += sub_args['subcommand']
