@@ -5025,6 +5025,63 @@ def test_cli_serialize_lazy_variadic_list_no_decode():
     assert args == ['--patterns=--help,last']
 
 
+def test_cli_serialize_lazy_variadic_list_numeric_alias():
+    Numbers = typing_extensions.TypeAliasType('Numbers', list[int] | None)
+
+    class Cfg(BaseModel):
+        values: CliVariadicArg[Numbers]
+
+    cfg = Cfg(values=[-12, 34])
+    args = CliApp.serialize(cfg, list_style='lazy')
+
+    assert CliApp.run(Cfg, cli_args=args, cli_exit_on_error=False) == cfg
+    assert args == ['--values=-12,34']
+
+
+@pytest.mark.parametrize('wrapped', [False, True])
+def test_cli_serialize_lazy_variadic_list_mapping_union(wrapped):
+    choices = list[str] | dict[str, str]
+    annotation = typing_extensions.TypeAliasType('Choices', choices | None) if wrapped else choices
+
+    class Cfg(BaseModel):
+        values: CliVariadicArg[annotation]
+
+    cfg = Cfg(values=['--literal=a=b', 'tail'])
+    args = CliApp.serialize(cfg, list_style='lazy')
+
+    assert args == ['--values', '--literal=a=b,tail']
+    with pytest.raises(SettingsError, match='error parsing CLI'):
+        CliApp.run(Cfg, cli_args=args, cli_exit_on_error=False)
+    assert CliApp.run(Cfg, cli_args=CliApp.serialize(cfg, list_style='json')) == cfg
+
+    mapping = Cfg(values={'--literal': 'tail'})
+    assert CliApp.run(Cfg, cli_args=CliApp.serialize(mapping, list_style='lazy')) == mapping
+
+
+@pytest.mark.parametrize('item', ['second,third', '"quoted"'])
+def test_cli_serialize_lazy_variadic_list_preserves_ambiguous_values(item):
+    class Cfg(BaseModel):
+        values: CliVariadicArg[list[str]]
+
+    cfg = Cfg(values=['--literal', item])
+    args = CliApp.serialize(cfg, list_style='lazy')
+
+    assert args == ['--values', f'--literal,{item}']
+    with pytest.raises(SettingsError, match='error parsing CLI'):
+        CliApp.run(Cfg, cli_args=args, cli_exit_on_error=False)
+
+
+def test_cli_serialize_lazy_variadic_list_equals_prefix():
+    class Cfg(BaseSettings, cli_flag_prefix_char='='):
+        values: CliVariadicArg[list[str]]
+
+    cfg = Cfg(values=['==literal with space', 'tail'])
+    args = CliApp.serialize(cfg, list_style='lazy')
+
+    assert CliApp.run(Cfg, cli_args=args, cli_exit_on_error=False) == cfg
+    assert args == ['==values', '==literal with space,tail']
+
+
 def test_cli_serialize_styles():
     class Cfg(BaseModel):
         my_list: list[int]
