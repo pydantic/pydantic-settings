@@ -1803,6 +1803,9 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         if isinstance(value, Enum):
             value = value.value
         if isinstance(value, (Mapping, Sequence, AbstractSet)) and not isinstance(value, (str, bytes, bytearray)):
+            if not isinstance(value, (dict, list, tuple, set, frozenset)):
+                # pydantic-core does not serialise every container type, e.g. a deque, so convert them first
+                value = dict(value) if isinstance(value, Mapping) else list(value)
             return json.dumps(to_jsonable_python(value))
         return str(value)
 
