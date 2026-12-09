@@ -5058,6 +5058,31 @@ def test_cli_serialize_lazy_variadic_list_mapping_union(wrapped):
     assert CliApp.run(Cfg, cli_args=CliApp.serialize(mapping, list_style='lazy')) == mapping
 
 
+@pytest.mark.parametrize(
+    ('annotation', 'values', 'lazy_value'),
+    [
+        (list[str] | list[int], ['--literal', 'tail'], '--literal,tail'),
+        (list[Any], ['--literal', 7], '--literal,7'),
+    ],
+    ids=['list-union', 'any-items'],
+)
+def test_cli_serialize_lazy_variadic_list_requires_an_unambiguous_annotation(annotation, values, lazy_value):
+    class Cfg(BaseModel):
+        items: CliVariadicArg[annotation]
+
+    cfg = Cfg(items=values)
+    args = CliApp.serialize(cfg, list_style='lazy')
+
+    assert args == ['--items', lazy_value]
+    with pytest.raises(SettingsError, match='error parsing CLI'):
+        CliApp.run(Cfg, cli_args=args, cli_exit_on_error=False)
+
+    ordinary = Cfg(items=['first', 'last'])
+    args = CliApp.serialize(ordinary, list_style='lazy')
+    assert args == ['--items', 'first,last']
+    assert CliApp.run(Cfg, cli_args=args, cli_exit_on_error=False) == ordinary
+
+
 @pytest.mark.parametrize('item', ['second,third', '"quoted"'])
 def test_cli_serialize_lazy_variadic_list_preserves_ambiguous_values(item):
     class Cfg(BaseModel):
