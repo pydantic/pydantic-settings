@@ -1646,7 +1646,7 @@ For optional arguments that take one value per occurrence, `--` and values start
 `=`. For example, `pattern='--help'` is serialized as `['--pattern=--help']` so it is parsed as a value.
 For named `CliVariadicArg` lists of strings, integers, or floats, `list_style='lazy'` can also attach the comma-separated
 value when its items can be read back without escaping and the CLI flag prefix is different from `=`. Use `list_style='json'`
-for values that require escaping or list fields that can also accept mappings.
+for a list such as `['--draft', 'red,blue']`, including when the field also accepts a mapping.
 
 Round-tripping the literal value `--` requires Python 3.11.8 or later, or 3.12.2 or later. Earlier releases discard it
 because of an [argparse bug](https://github.com/python/cpython/issues/81691).
