@@ -4984,6 +4984,47 @@ def test_cli_serialize_option_like_list_values(list_style):
     assert CliApp.run(Cfg, cli_args=args, cli_exit_on_error=False) == cfg
 
 
+@pytest.mark.parametrize(
+    ('prefix', 'patterns', 'expected'),
+    [
+        ('-', ['--help', 'last'], ['--patterns=--help,last']),
+        ('-', ['--', 'last'], ['--patterns=--,last']),
+        ('-', ['-2', 'last'], ['--patterns=-2,last']),
+        ('+', ['++help', 'last'], ['++patterns=++help,last']),
+        ('-', ['first', '--help'], ['--patterns', 'first,--help']),
+        ('+', ['--help', 'last'], ['++patterns', '--help,last']),
+    ],
+)
+def test_cli_serialize_lazy_variadic_list_values(prefix, patterns, expected):
+    class Cfg(BaseSettings):
+        model_config = SettingsConfigDict(cli_flag_prefix_char=prefix)
+
+        patterns: CliVariadicArg[list[str]]
+        label: str
+
+    cfg = Cfg(patterns=patterns, label='kept')
+    args = CliApp.serialize(cfg, list_style='lazy')
+
+    assert CliApp.run(Cfg, cli_args=args, cli_exit_on_error=False) == cfg
+    assert args == [*expected, f'{prefix}{prefix}label', 'kept']
+
+
+def test_cli_serialize_lazy_variadic_list_no_decode():
+    class Cfg(BaseSettings):
+        patterns: Annotated[CliVariadicArg[list[str]], NoDecode] = []
+
+        @field_validator('patterns', mode='before')
+        @classmethod
+        def split_patterns(cls, value):
+            return value.split(',') if isinstance(value, str) else value
+
+    cfg = Cfg(patterns=['--help', 'last'])
+    args = CliApp.serialize(cfg, list_style='lazy')
+
+    assert CliApp.run(Cfg, cli_args=args, cli_exit_on_error=False) == cfg
+    assert args == ['--patterns=--help,last']
+
+
 def test_cli_serialize_styles():
     class Cfg(BaseModel):
         my_list: list[int]

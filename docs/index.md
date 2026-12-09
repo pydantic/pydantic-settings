@@ -1643,7 +1643,8 @@ options:
 An instantiated Pydantic model can be serialized into its CLI arguments using the `CliApp.serialize` method. Serialization styles can be controlled using the `list_style`, `dict_style`, and `positionals_first` flags.
 
 For optional arguments that take one value per occurrence, `--` and values starting with the CLI flag prefix are attached with
-`=`. For example, `pattern='--help'` is serialized as `['--pattern=--help']` so it is parsed as a value.
+`=`. For example, `pattern='--help'` is serialized as `['--pattern=--help']` so it is parsed as a value. This also applies to
+named `CliVariadicArg` lists when `list_style='lazy'` emits a single comma-separated value.
 
 Round-tripping the literal value `--` requires Python 3.11.8 or later, or 3.12.2 or later. Earlier releases discard it
 because of an [argparse bug](https://github.com/python/cpython/issues/81691).

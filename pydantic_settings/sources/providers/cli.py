@@ -1844,15 +1844,11 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         return known + serialized_args['unknown'] + serialized_args['subcommand']
 
     def _serialize_optional_arg(
-        self, arg: _CliArg, arg_name: str, value: str | list[Any] | dict[str, Any]
+        self, arg: _CliArg, arg_name: str, value: str | list[Any] | dict[str, Any], attach_value: bool
     ) -> list[str | list[Any] | dict[str, Any]]:
         if arg.kwargs.get('action') in (BooleanOptionalAction, 'store_true', 'store_false'):
             return [arg_name]
-        if (
-            arg.kwargs.get('nargs') not in ('*', '+')
-            and isinstance(value, str)
-            and (value == '--' or value.startswith(self.cli_flag_prefix_char))
-        ):
+        if attach_value and isinstance(value, str) and (value == '--' or value.startswith(self.cli_flag_prefix_char)):
             return [f'{arg_name}={value}']
         return [arg_name, value]
 
@@ -1931,13 +1927,18 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             if arg.kwargs.get('action') == BooleanOptionalAction and model_default is False and flag_chars == '--':
                 flag_chars += 'no-'
 
+            is_variadic = arg.kwargs.get('nargs') in ('*', '+')
+            # Lazy lists already occupy one complete token, even for variadic options.
+            attach_value = not is_variadic or (list_style == 'lazy' and isinstance(model_default, list))
             for index, coerced_value in enumerate(
                 self._coerce_value_styles(
                     model_default, value, list_style=list_style, dict_style=dict_style, is_no_decode=arg.is_no_decode
                 )
             ):
-                if index == 0 or arg.kwargs.get('nargs') not in ('*', '+'):
-                    optional_args += self._serialize_optional_arg(arg, f'{flag_chars}{arg_name}', coerced_value)
+                if index == 0 or not is_variadic:
+                    optional_args += self._serialize_optional_arg(
+                        arg, f'{flag_chars}{arg_name}', coerced_value, attach_value
+                    )
                 else:
                     optional_args.append(coerced_value)
 
