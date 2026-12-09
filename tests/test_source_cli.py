@@ -665,6 +665,73 @@ def test_cli_case_insensitive_options_scoped_to_subcommand():
     assert cfg.check.name is True
 
 
+@pytest.mark.parametrize('has_default', [False, True])
+def test_cli_case_insensitive_positional_matching_sibling_command(has_default):
+    class Serve(BaseModel):
+        name: str = Field('default', validation_alias='n')
+
+    class Check(BaseModel):
+        name: bool = Field(False, validation_alias='n')
+        verbose: bool = Field(False, validation_alias='v')
+
+    class Commands(BaseSettings, cli_exit_on_error=False, cli_implicit_flags=True):
+        target: CliPositionalArg[str] = 'default' if has_default else ...
+        serve: CliSubCommand[Serve]
+        check: CliSubCommand[Check]
+
+    cfg = CliApp.run(Commands, cli_args=['serve', 'check', '-NV'])
+    assert cfg.target == 'serve'
+    assert cfg.check.model_dump() == {'name': True, 'verbose': True}
+
+    cfg = CliApp.run(Commands, cli_args=['check', 'serve', '-NMiX'])
+    assert cfg.target == 'check'
+    assert cfg.serve.name == 'MiX'
+
+    with pytest.raises(SettingsError, match='unrecognized arguments: -NV'):
+        Commands(_cli_parse_args=['serve', 'check', '-NV'], _case_sensitive=True)
+
+
+@pytest.mark.parametrize(
+    ('args', 'normalized'),
+    [
+        (['--VaLuE', 'MiX'], ['--value', 'MiX']),
+        (['--VeRbOsE', 'workspace', 'sub', '--NaMe', 'MiX'], ['--verbose', 'workspace', 'sub', '--name', 'MiX']),
+        (['--VaLuEs', 'ONE', 'TWO', '--VaLuE=MiX'], ['--values', 'ONE', 'TWO', '--value=MiX']),
+        (
+            ['--VaLuE=MiX', '--', '-literal', 'sub', '--name', 'MiX'],
+            ['--value=MiX', '--', '-literal', 'sub', '--name', 'MiX'],
+        ),
+    ],
+)
+def test_cli_case_insensitive_custom_parse_callback_receives_normalized_argv(args, normalized):
+    class Sub(BaseModel):
+        name: str
+
+    class Settings(BaseSettings, cli_implicit_flags=True):
+        target: CliPositionalArg[str] = 'default'
+        value: str = 'default'
+        values: CliVariadicArg[list[str]] = []
+        verbose: bool = False
+        sub: CliSubCommand[Sub]
+
+    def parse_args(parser, args, namespace):
+        assert args == normalized
+        assert namespace is None
+        return parser.parse_args(args, namespace)
+
+    source = CliSettingsSource(Settings, case_sensitive=False, parse_args_method=parse_args)
+    assert source(args=tuple(args))()
+
+
+def test_cli_case_insensitive_preserves_negative_positional():
+    class Settings(BaseSettings, cli_exit_on_error=False):
+        offset: CliPositionalArg[int]
+        width: int = 1
+
+    cfg = CliApp.run(Settings, cli_args=['-3', '--WiDtH', '2'])
+    assert cfg.model_dump() == {'offset': -3, 'width': 2}
+
+
 @pytest.mark.parametrize('case_sensitive', [True, False])
 @pytest.mark.parametrize('alias', [None, 'Serve'])
 def test_cli_subcommand_preserves_case(case_sensitive, alias):
