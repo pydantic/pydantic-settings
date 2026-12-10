@@ -1348,7 +1348,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                         subcommand_prefix,
                         flag_prefix,
                         arg_names,
-                        arg.kwargs,
+                        arg,
                         field_name,
                         field_info,
                         arg.alias_names,
@@ -1491,7 +1491,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         subcommand_prefix: str,
         flag_prefix: str,
         arg_names: list[str],
-        kwargs: dict[str, Any],
+        arg: _CliArg,
         field_name: str,
         field_info: FieldInfo,
         alias_names: tuple[str, ...],
@@ -1507,6 +1507,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             # exclusive group.
             raise SettingsError('cannot have nested models in a CliMutuallyExclusiveGroup')
 
+        kwargs = arg.kwargs
         model_group_kwargs: dict[str, Any] = {}
         model_group_kwargs['title'] = f'{arg_names[0]} options'
         model_group_kwargs['description'] = field_info.description
@@ -1552,7 +1553,8 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         )
         self._add_env_var_names(kwargs['dest'], kwargs['help'], env_var_names)
         model_group = self._add_group(parser, **model_group_kwargs)
-        self._add_argument(model_group, *(f'{flag_prefix}{name}' for name in arg_names), **kwargs)
+        arg.args = [f'{flag_prefix}{name}' for name in arg_names]
+        self._add_argument(model_group, *arg.args, **kwargs)
         discriminator_vals: dict[str, set[Any]] = (
             {f'{arg_prefix}{preferred_alias}.{field_info.discriminator}': set()} if field_info.discriminator else {}
         )
@@ -1856,6 +1858,29 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             return [f'{arg_name}={value}']
         return [arg_name, value]
 
+    def _serialize_optional_args(
+        self,
+        arg: _CliArg,
+        flag_chars: str,
+        arg_name: str,
+        model_value: Any,
+        value: str | list[Any] | dict[str, Any],
+        list_style: Literal['json', 'argparse', 'lazy'],
+        dict_style: Literal['json', 'env'],
+    ) -> list[str | list[Any] | dict[str, Any]]:
+        if arg.kwargs.get('action') == BooleanOptionalAction and model_value is False and flag_chars == '--':
+            flag_chars += 'no-'
+        values = self._coerce_value_styles(
+            model_value, value, list_style=list_style, dict_style=dict_style, is_no_decode=arg.is_no_decode
+        )
+        options: list[str | list[Any] | dict[str, Any]] = []
+        for index, coerced_value in enumerate(values):
+            if index == 0 or arg.kwargs.get('nargs') not in ('*', '+'):
+                options += self._serialize_optional_arg(arg, f'{flag_chars}{arg_name}', coerced_value)
+            else:
+                options.append(coerced_value)
+        return options
+
     def _serialized_args(
         self,
         model: PydanticModel,
@@ -1863,8 +1888,9 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         dict_style: Literal['json', 'env'] = 'json',
         positionals_first: bool = False,
         _is_submodel: bool = False,
-        _include_defaults: bool = False,
+        _defaults_arg: _CliArg | None = None,
     ) -> dict[str, list[str]]:
+        json_defaults: dict[str, Any] = {}
         alias_path_only_defaults: dict[str, Any] = {}
         optional_args: list[str | list[Any] | dict[str, Any]] = []
         positional_args: list[str | list[Any] | dict[str, Any]] = []
@@ -1872,7 +1898,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         unknown_args: list[str] = []
         for field_name, field_info in _get_model_fields(type(model) if _is_submodel else self.settings_cls).items():
             model_default = getattr(model, field_name)
-            if not _include_defaults and field_info.default == model_default:
+            if _defaults_arg is None and field_info.default == model_default:
                 continue
             if _CliSubCommand in field_info.metadata and model_default is None:
                 continue
@@ -1901,7 +1927,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                 # or be absent entirely. Include its values without calling
                 # a user-provided default factory.
                 include_defaults = (
-                    _include_defaults
+                    _defaults_arg is not None
                     or field_info.default is not PydanticUndefined
                     or field_info.default_factory is not None
                 )
@@ -1911,7 +1937,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     dict_style=dict_style,
                     positionals_first=positionals_first,
                     _is_submodel=True,
-                    _include_defaults=include_defaults,
+                    _defaults_arg=arg if include_defaults else None,
                 )
                 if not any(sub_args.values()):
                     optional_args += [arg.preferred_arg_name, '{}']
@@ -1919,6 +1945,20 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                 positional_args += sub_args['positional']
                 subcommand_args += sub_args['subcommand']
                 unknown_args += sub_args['unknown']
+                continue
+
+            if _defaults_arg is not None and (
+                isinstance(model, CliMutuallyExclusiveGroup)
+                or (arg.kwargs.get('action') in ('store_true', 'store_false') and model_default == field_info.default)
+            ):
+                # A toggle can only express one value. An exclusive group can only accept one option.
+                # Use the parent JSON option to supply values those individual flags cannot represent.
+                alias = arg.case_sensitive_alias
+                json_value = to_jsonable_python(model_default)
+                if arg.is_alias_path_only:
+                    self._update_alias_path_only_default(alias, json_value, field_info, json_defaults)
+                else:
+                    json_defaults[alias] = json_value
                 continue
 
             matched = re.match(r'(-*)(.+)', arg.preferred_arg_name)
@@ -1939,19 +1979,12 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     positional_args.append(self._serialize_value(model_default))
                 continue
 
-            # Note: prepend 'no-' for boolean optional action flag if model_default value is False and flag is not a short option
-            if arg.kwargs.get('action') == BooleanOptionalAction and model_default is False and flag_chars == '--':
-                flag_chars += 'no-'
+            optional_args += self._serialize_optional_args(
+                arg, flag_chars, arg_name, model_default, value, list_style, dict_style
+            )
 
-            for index, coerced_value in enumerate(
-                self._coerce_value_styles(
-                    model_default, value, list_style=list_style, dict_style=dict_style, is_no_decode=arg.is_no_decode
-                )
-            ):
-                if index == 0 or arg.kwargs.get('nargs') not in ('*', '+'):
-                    optional_args += self._serialize_optional_arg(arg, f'{flag_chars}{arg_name}', coerced_value)
-                else:
-                    optional_args.append(coerced_value)
+        if _defaults_arg is not None and json_defaults:
+            optional_args[:0] = [_defaults_arg.preferred_arg_name, json_defaults]
 
         return {
             'optional': [json.dumps(value) if not isinstance(value, str) else value for value in optional_args],

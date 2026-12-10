@@ -4856,6 +4856,50 @@ def test_cli_serialize_nested_parent_defaults(default_kind):
         assert CliApp.run(Cfg, cli_args=CliApp.serialize(cfg)) == cfg
 
 
+def test_cli_serialize_required_nested_model_with_only_defaults():
+    class Connection(BaseModel):
+        host: str = 'localhost'
+
+    class Cfg(BaseSettings, cli_flag_prefix_char='+', cli_kebab_case=True):
+        db: Connection = Field(alias='database_config')
+
+    cfg = Cfg(database_config=Connection())
+    args = CliApp.serialize(cfg)
+    assert args == ['++database-config', '{}']
+    assert CliApp.run(Cfg, cli_args=args) == cfg
+
+
+@pytest.mark.parametrize('implicit', [False, True])
+def test_cli_serialize_default_valued_nested_toggle_flags(implicit):
+    flag = bool if implicit else CliToggleFlag[bool]
+
+    class Connection(BaseModel):
+        tls: flag = Field(False, validation_alias='TLS', serialization_alias='tls_enabled')
+        verify: flag = True
+        metrics: flag = True
+        host: str = 'localhost'
+
+    class Cfg(
+        BaseSettings, cli_implicit_flags='toggle' if implicit else False, nested_model_default_partial_update=True
+    ):
+        db: Connection = Connection(TLS=True, verify=False)
+
+    cfg = Cfg(db=Connection(host='example.net', metrics=False))
+    assert CliApp.run(Cfg, cli_args=CliApp.serialize(cfg)) == cfg
+
+
+def test_cli_serialize_nested_mutually_exclusive_options():
+    class Credentials(CliMutuallyExclusiveGroup):
+        api_token: str | None = Field(None, validation_alias=AliasPath('token', 0))
+        api_key: str | None = None
+
+    class Cfg(BaseModel):
+        choice: Credentials = Credentials(api_key='previous')
+
+    cfg = Cfg(choice=Credentials(token=['example']))
+    assert CliApp.run(Cfg, cli_args=CliApp.serialize(cfg), cli_exit_on_error=False) == cfg
+
+
 def test_cli_serialize_non_default_values():
     class Cfg(BaseSettings):
         default_val: int = 123
