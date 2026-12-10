@@ -86,6 +86,42 @@ if TYPE_CHECKING:
     from pydantic_settings.main import BaseSettings
 
 
+class _CliAliasPathValue:
+    """Collect a CLI option's alias paths before choosing the sizes of its lists."""
+
+    def __init__(self) -> None:
+        self.values: dict[tuple[str | int, ...], Any] = {}
+
+    @staticmethod
+    def _build(values: dict[tuple[str | int, ...], Any]) -> Any:
+        if () in values:
+            return values[()]
+
+        children: dict[str | int, dict[tuple[str | int, ...], Any]] = defaultdict(dict)
+        for (key, *suffix), value in values.items():
+            children[key][tuple(suffix)] = value
+
+        if isinstance(next(iter(children)), str):
+            return {key: _CliAliasPathValue._build(child) for key, child in children.items()}
+
+        indexed_children = cast(dict[int, dict[tuple[str | int, ...], Any]], children)
+        # Reserve separate space for the two kinds of index so a later value
+        # cannot move or overwrite a value at the opposite end.
+        positive_size = max(-1, *indexed_children) + 1
+        negative_size = -min(0, *indexed_children)
+        result: list[Any] = [''] * (positive_size + negative_size)
+        for index, child in indexed_children.items():
+            result[index] = _CliAliasPathValue._build(child)
+        return result
+
+    @staticmethod
+    def json_default(value: _CliAliasPathValue) -> Any:
+        return _CliAliasPathValue._build(value.values)
+
+
+_CliSerializedValue = str | dict[str, Any] | _CliAliasPathValue
+
+
 class _CliInternalArgParser(ArgumentParser):
     def __init__(self, cli_exit_on_error: bool = True, **kwargs: Any) -> None:
         super().__init__(**kwargs)
@@ -1771,30 +1807,16 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
 
     def _update_alias_path_only_default(
         self, arg_name: str, value: Any, field_info: FieldInfo, alias_path_only_defaults: dict[str, Any]
-    ) -> Any:
+    ) -> _CliAliasPathValue:
         alias_path: AliasPath = next(
             alias if isinstance(alias, AliasPath) else cast(AliasPath, alias.choices[0])
             for alias in (field_info.validation_alias, field_info.alias)
             if isinstance(alias, (AliasPath, AliasChoices))
         )
 
-        path = [arg_name, *alias_path.path[1:]]
-        target: Any = alias_path_only_defaults
-        for key, next_key in zip(path, [*path[1:], None], strict=True):
-            if isinstance(key, int):
-                if key < 0:
-                    target[:0] = [''] * max(-key - len(target), 0)
-                else:
-                    target.extend([''] * max(key + 1 - len(target), 0))
-            if next_key is None:
-                target[key] = value
-            else:
-                child = target[key] if isinstance(key, int) else target.get(key, '')
-                if child == '':
-                    child = [] if isinstance(next_key, int) else {}
-                    target[key] = child
-                target = child
-        return alias_path_only_defaults[arg_name]
+        default: _CliAliasPathValue = alias_path_only_defaults.setdefault(arg_name, _CliAliasPathValue())
+        default.values[tuple(alias_path.path[1:])] = value
+        return default
 
     def _serialize_value(self, value: Any) -> str:
         if value is None:
@@ -1810,11 +1832,11 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
     def _coerce_value_styles(
         self,
         model_default: Any,
-        value: str | list[Any] | dict[str, Any],
+        value: _CliSerializedValue,
         list_style: Literal['json', 'argparse', 'lazy'] = 'json',
         dict_style: Literal['json', 'env'] = 'json',
         is_no_decode: bool = False,
-    ) -> list[str | list[Any] | dict[str, Any]]:
+    ) -> list[_CliSerializedValue]:
         values = [value]
         if isinstance(value, str):
             if not is_no_decode and isinstance(model_default, (list, dict)) and not model_default:
@@ -1845,8 +1867,8 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         return known + serialized_args['unknown'] + serialized_args['subcommand']
 
     def _serialize_optional_arg(
-        self, arg: _CliArg, arg_name: str, value: str | list[Any] | dict[str, Any]
-    ) -> list[str | list[Any] | dict[str, Any]]:
+        self, arg: _CliArg, arg_name: str, value: _CliSerializedValue
+    ) -> list[_CliSerializedValue]:
         if arg.kwargs.get('action') in (BooleanOptionalAction, 'store_true', 'store_false'):
             return [arg_name]
         if (
@@ -1863,16 +1885,16 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         flag_chars: str,
         arg_name: str,
         model_value: Any,
-        value: str | list[Any] | dict[str, Any],
+        value: _CliSerializedValue,
         list_style: Literal['json', 'argparse', 'lazy'],
         dict_style: Literal['json', 'env'],
-    ) -> list[str | list[Any] | dict[str, Any]]:
+    ) -> list[_CliSerializedValue]:
         if arg.kwargs.get('action') == BooleanOptionalAction and model_value is False and flag_chars == '--':
             flag_chars += 'no-'
         values = self._coerce_value_styles(
             model_value, value, list_style=list_style, dict_style=dict_style, is_no_decode=arg.is_no_decode
         )
-        options: list[str | list[Any] | dict[str, Any]] = []
+        options: list[_CliSerializedValue] = []
         for index, coerced_value in enumerate(values):
             if index == 0 or arg.kwargs.get('nargs') not in ('*', '+'):
                 options += self._serialize_optional_arg(arg, f'{flag_chars}{arg_name}', coerced_value)
@@ -1891,8 +1913,8 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
     ) -> dict[str, list[str]]:
         json_defaults: dict[str, Any] = {}
         alias_path_only_defaults: dict[str, Any] = {}
-        optional_args: list[str | list[Any] | dict[str, Any]] = []
-        positional_args: list[str | list[Any] | dict[str, Any]] = []
+        optional_args: list[_CliSerializedValue] = []
+        positional_args: list[str] = []
         subcommand_args: list[str] = []
         unknown_args: list[str] = []
         for field_name, field_info in _get_model_fields(type(model) if _is_submodel else self.settings_cls).items():
@@ -1962,7 +1984,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
 
             matched = re.match(r'(-*)(.+)', arg.preferred_arg_name)
             flag_chars, arg_name = matched.groups() if matched else ('', '')
-            value: str | list[Any] | dict[str, Any] = self._serialize_value(model_default)
+            value: _CliSerializedValue = self._serialize_value(model_default)
 
             if arg.is_alias_path_only:
                 # For alias path only, we won't know the complete value until we've finished parsing the entire class. In
@@ -1986,8 +2008,11 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             optional_args[:0] = [_defaults_arg.preferred_arg_name, json_defaults]
 
         return {
-            'optional': [json.dumps(value) if not isinstance(value, str) else value for value in optional_args],
-            'positional': [json.dumps(value) if not isinstance(value, str) else value for value in positional_args],
+            'optional': [
+                value if isinstance(value, str) else json.dumps(value, default=_CliAliasPathValue.json_default)
+                for value in optional_args
+            ],
+            'positional': positional_args,
             'subcommand': subcommand_args,
             'unknown': unknown_args,
         }
