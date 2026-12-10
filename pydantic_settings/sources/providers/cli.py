@@ -1771,30 +1771,29 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
 
     def _update_alias_path_only_default(
         self, arg_name: str, value: Any, field_info: FieldInfo, alias_path_only_defaults: dict[str, Any]
-    ) -> list[Any] | dict[str, Any]:
+    ) -> Any:
         alias_path: AliasPath = next(
             alias if isinstance(alias, AliasPath) else cast(AliasPath, alias.choices[0])
-            for alias in (field_info.alias, field_info.validation_alias)
+            for alias in (field_info.validation_alias, field_info.alias)
             if isinstance(alias, (AliasPath, AliasChoices))
         )
 
-        alias_nested_paths: list[str] = alias_path.path[1:-1]  # type: ignore
-        if not alias_nested_paths:
-            alias_path_only_defaults.setdefault(arg_name, [])
-            alias_default = alias_path_only_defaults[arg_name]
-        else:
-            alias_path_only_defaults.setdefault(arg_name, {})
-            current_path = alias_path_only_defaults[arg_name]
-
-            for nested_path in alias_nested_paths[:-1]:
-                current_path.setdefault(nested_path, {})
-                current_path = current_path[nested_path]
-            current_path.setdefault(alias_nested_paths[-1], [])
-            alias_default = current_path[alias_nested_paths[-1]]
-
-        alias_path_index = cast(int, alias_path.path[-1])
-        alias_default.extend([''] * max(alias_path_index + 1 - len(alias_default), 0))
-        alias_default[alias_path_index] = value
+        path = [arg_name, *alias_path.path[1:]]
+        target: Any = alias_path_only_defaults
+        for key, next_key in zip(path, [*path[1:], None], strict=True):
+            if isinstance(key, int):
+                if key < 0:
+                    target[:0] = [''] * max(-key - len(target), 0)
+                else:
+                    target.extend([''] * max(key + 1 - len(target), 0))
+            if next_key is None:
+                target[key] = value
+            else:
+                child = target[key] if isinstance(key, int) else target.get(key, '')
+                if child == '':
+                    child = [] if isinstance(next_key, int) else {}
+                    target[key] = child
+                target = child
         return alias_path_only_defaults[arg_name]
 
     def _serialize_value(self, value: Any) -> str:

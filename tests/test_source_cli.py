@@ -4888,15 +4888,36 @@ def test_cli_serialize_default_valued_nested_toggle_flags(implicit):
     assert CliApp.run(Cfg, cli_args=CliApp.serialize(cfg)) == cfg
 
 
-def test_cli_serialize_nested_mutually_exclusive_options():
+@pytest.mark.parametrize(
+    'path,payload',
+    [
+        ((0,), ['example']),
+        (('token',), {'token': 'example'}),
+        (('tokens', 1, 'value'), {'tokens': ['', {'value': 'example'}]}),
+        ((-1, 'value'), [{'value': 'example'}]),
+    ],
+)
+def test_cli_serialize_nested_mutually_exclusive_options(path, payload):
     class Credentials(CliMutuallyExclusiveGroup):
-        api_token: str | None = Field(None, validation_alias=AliasPath('token', 0))
+        api_token: str | None = Field(None, validation_alias=AliasPath('auth', *path))
         api_key: str | None = None
 
     class Cfg(BaseModel):
-        choice: Credentials = Credentials(api_key='previous')
+        choice: Credentials = Field(default_factory=lambda: Credentials(api_key='previous'))
 
-    cfg = Cfg(choice=Credentials(token=['example']))
+    cfg = Cfg(choice=Credentials(auth=payload))
+    assert CliApp.run(Cfg, cli_args=CliApp.serialize(cfg), cli_exit_on_error=False) == cfg
+
+
+def test_cli_serialize_nested_mutually_exclusive_options_with_shared_alias_path():
+    class Credentials(CliMutuallyExclusiveGroup):
+        api_token: str | None = Field(None, validation_alias=AliasPath('auth', 'keys', 0, 'token'))
+        api_key: str | None = Field(None, validation_alias=AliasPath('auth', 'keys', 0, 'key'))
+
+    class Cfg(BaseModel):
+        choice: Credentials = Field(default_factory=lambda: Credentials(auth={'keys': [{'key': 'previous'}]}))
+
+    cfg = Cfg(choice=Credentials(auth={'keys': [{'token': 'example'}]}))
     assert CliApp.run(Cfg, cli_args=CliApp.serialize(cfg), cli_exit_on_error=False) == cfg
 
 
