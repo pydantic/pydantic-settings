@@ -1827,16 +1827,19 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                 values = [f'{k}={v}' for k, v in json.loads(value).items()]
         return values
 
-    @staticmethod
     def _flatten_serialized_args(
+        self,
         serialized_args: dict[str, list[str]],
         positionals_first: bool,
     ) -> list[str]:
-        known = (
-            serialized_args['optional'] + serialized_args['positional']
-            if not positionals_first
-            else serialized_args['positional'] + serialized_args['optional']
-        )
+        optional = serialized_args['optional']
+        positional = serialized_args['positional']
+        prefix = self.cli_flag_prefix_char
+        if any(value == '--' or (value.startswith(prefix) and value != prefix) for value in positional):
+            # A terminator would also consume any known options that follow it.
+            known = optional + ['--'] + positional
+        else:
+            known = positional + optional if positionals_first else optional + positional
         # This level's unknown args are emitted before its subcommand tokens. Everything after a subcommand token
         # is parsed by that subcommand, so unknowns placed there would come back on the wrong field. That ordering
         # also keeps them after the known args of this level, so an unknown positional cannot be consumed as a known
