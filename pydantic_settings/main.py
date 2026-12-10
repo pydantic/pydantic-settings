@@ -477,6 +477,8 @@ class BaseSettings(BaseModel):
             env_prefix=env_prefix,
             env_prefix_target=env_prefix_target,
             _init_state=dotenv_settings._init_state,
+            env_nested_delimiter=env_nested_delimiter,
+            env_nested_max_split=env_nested_max_split,
         )
         # Provide a hook to set built-in sources priority and add / remove sources
         sources = cls.settings_customise_sources(
@@ -774,11 +776,13 @@ class CliApp:
         if issubclass(model_cls, BaseSettings):
             return model_cls
 
-        # A pydantic dataclass's config is not inherited like a model's, so carry over how its fields are populated.
+        # A pydantic dataclass's config is not inherited like a model's, so carry over how its fields are populated
+        # and whether validation errors may show the input.
         alias_config = {
             key: value
             for key, value in _get_model_config(model_cls).items()
-            if is_pydantic_dataclass(model_cls) and key in ('populate_by_name', 'validate_by_alias', 'validate_by_name')
+            if is_pydantic_dataclass(model_cls)
+            and key in ('populate_by_name', 'validate_by_alias', 'validate_by_name', 'hide_input_in_errors')
         }
 
         class CliAppBaseSettings(BaseSettings, model_cls):  # type: ignore
@@ -933,7 +937,10 @@ class CliApp:
                 _init_kwargs=model_init_data,
             )
             values = base_settings_cls._settings_build_values(sources, init_kwargs)
-            model = base_settings_cls(**values)
+            # Validate the built values as `BaseSettings.__init__` does, without loading the sources a second time:
+            # values stripped as equal to a nested default would otherwise lose to env, dotenv or secrets.
+            model = base_settings_cls.__new__(base_settings_cls)
+            super(BaseSettings, model).__init__(**values)
             config = _get_model_config(model_cls)
             validate_by_alias = _validate_by_alias_enabled(config)
             validate_by_name = _validate_by_name_enabled(config)

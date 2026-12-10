@@ -9,7 +9,7 @@ from ...utils import path_type_label
 from ..base import PydanticBaseSettingsSource
 from ..utils import InitState, _as_list
 from .env import EnvSettingsSource
-from .secrets import SecretsSettingsSource
+from .secrets import SecretsSettingsSource, _decode_secret, _read_secret_file
 
 if TYPE_CHECKING:
     from ...main import BaseSettings
@@ -45,7 +45,8 @@ class NestedSecretsSettingsSource(EnvSettingsSource):
             'settings_cls',
             file_secret_settings,  # type: ignore[arg-type]
         )
-        # config options
+        # config options, the wrapped source's (which include those passed to Settings()) taking
+        # precedence over model_config
         conf = settings_cls.model_config
         self.secrets_dir: PathType | None = first_not_none(
             secrets_dir,
@@ -68,6 +69,7 @@ class NestedSecretsSettingsSource(EnvSettingsSource):
             secrets_case_sensitive,
             conf.get('secrets_case_sensitive'),
             case_sensitive,
+            getattr(file_secret_settings, 'case_sensitive', None),
             conf.get('case_sensitive'),
             False,
         )
@@ -75,6 +77,7 @@ class NestedSecretsSettingsSource(EnvSettingsSource):
             secrets_prefix,
             conf.get('secrets_prefix'),
             env_prefix,
+            getattr(file_secret_settings, 'env_prefix', None),
             conf.get('env_prefix'),
             '',
         )
@@ -83,6 +86,7 @@ class NestedSecretsSettingsSource(EnvSettingsSource):
         self.secrets_nested_delimiter: str | None = first_not_none(
             secrets_nested_delimiter,
             conf.get('secrets_nested_delimiter'),
+            getattr(file_secret_settings, 'env_nested_delimiter', None),
             conf.get('env_nested_delimiter'),
         )
         self.secrets_nested_subdir: bool = first_not_none(
@@ -106,7 +110,9 @@ class NestedSecretsSettingsSource(EnvSettingsSource):
             settings_cls,
             case_sensitive=self.case_sensitive,
             env_prefix=self.secrets_prefix,
+            env_prefix_target=getattr(file_secret_settings, 'env_prefix_target', None),
             env_nested_delimiter=self.secrets_nested_delimiter,
+            env_nested_max_split=getattr(file_secret_settings, 'env_nested_max_split', None),
             env_ignore_empty=False,  # match SecretsSettingsSource behaviour
             env_parse_enums=True,  # we can pass everything here, it will still behave as "True"
             env_parse_none_str=None,  # match SecretsSettingsSource behaviour
@@ -127,7 +133,7 @@ class NestedSecretsSettingsSource(EnvSettingsSource):
         # ``TOKEN`` could not displace an earlier ``token`` once names are case-folded.
         secrets: dict[str, str | None] = {}
         for path in self.secrets_paths:
-            secrets.update(self._parse_env_vars(self.load_secrets(path)))
+            secrets.update(self._parse_env_vars(self.load_secrets(path, self.secrets_dir_max_size)))
         return secrets
 
     def validate_secrets_path(self, path: Path) -> None:
@@ -144,22 +150,23 @@ class NestedSecretsSettingsSource(EnvSettingsSource):
             if not path.is_dir():
                 raise SettingsError(f'secrets_dir must reference a directory, not a {path_type_label(path)}')
             secrets_dir_size = 0
-            for f in self._iter_secret_files(path):
-                secrets_dir_size += f.stat().st_size
+            for _, resolved in self._iter_secret_files(path):
+                secrets_dir_size += resolved.stat().st_size
                 if secrets_dir_size > self.secrets_dir_max_size:
                     raise SettingsError(f'secrets_dir size is above {self.secrets_dir_max_size} bytes')
 
     @staticmethod
-    def _iter_secret_files(path: Path) -> Iterator[Path]:
-        """Yield the secret files contained in ``path``.
+    def _iter_secret_files(path: Path) -> Iterator[tuple[Path, Path]]:
+        """Yield the secret files contained in ``path``, as ``(entry, resolved)`` pairs.
 
         ``path`` is expected to already be resolved. The directory tree is walked
         explicitly so that symbolic links are handled safely:
 
         * a file is only yielded if its real location stays within ``path``; entries
-          that resolve outside of it (e.g. through a symbolic link) are skipped, so
-          they neither contribute to the ``secrets_dir_max_size`` accounting nor get
-          loaded;
+          that resolve outside of it (e.g. through a symbolic link), or that cannot be
+          resolved strictly, are skipped, so they neither contribute to the
+          ``secrets_dir_max_size`` accounting nor get loaded. ``entry`` names the
+          secret, but callers must stat and read ``resolved``, the path that was checked;
         * a symbolic link back to a directory on the current recursion path is not
           followed, so cyclic symlinks cannot make the walk loop. A directory reached
           through several links (e.g. the ``..data`` link of a Kubernetes secret
@@ -167,29 +174,38 @@ class NestedSecretsSettingsSource(EnvSettingsSource):
         * hidden entries (names starting with ``.``) are skipped, as the recursive
           glob used before did, so Kubernetes' ``..data`` and ``..<timestamp>``
           directories are not loaded as secrets;
-        * at most ``SECRETS_DIR_MAX_ENTRIES`` entries are examined, so a tree of
-          links that multiplies the walk cannot make it run unbounded, even when it
-          holds no data for ``secrets_dir_max_size`` to catch.
+        * at most ``SECRETS_DIR_MAX_ENTRIES`` listed names, hidden ones included, are
+          examined, so a tree of links that multiplies the walk cannot make it run
+          unbounded, even when it holds no data for ``secrets_dir_max_size`` to catch;
+        * an entry the OS cannot ``stat`` (e.g. a chain of more links than it follows)
+          is skipped before it is resolved, as ``Path.resolve()`` follows any number
+          of links.
 
         Because the size check and the loader share this iterator, they always see
         the same set of files.
         """
         entries_seen = 0
 
-        def walk(directory: Path, ancestors: frozenset[Path]) -> Iterator[Path]:
+        def walk(directory: Path, ancestors: frozenset[Path]) -> Iterator[tuple[Path, Path]]:
             nonlocal entries_seen
             try:
                 entries = sorted(directory.iterdir())
             except OSError:
                 return
             for entry in entries:
-                if entry.name.startswith('.'):
-                    continue
+                # counted before the hidden-name skip: a directory of hidden names reached
+                # through many links is still listed under each of them
                 entries_seen += 1
                 if entries_seen > SECRETS_DIR_MAX_ENTRIES:
                     raise SettingsError(f'secrets_dir has more than {SECRETS_DIR_MAX_ENTRIES} entries')
+                if entry.name.startswith('.'):
+                    continue
                 try:
-                    resolved = entry.resolve()
+                    # the OS bounds the links it follows, Path.resolve() does not
+                    entry.stat()
+                    # strict: a link that cannot be examined (e.g. through a path longer than
+                    # PATH_MAX) must not be taken as a plain name, which would hide its target
+                    resolved = entry.resolve(strict=True)
                 except (OSError, RuntimeError):
                     # Python < 3.13 raises RuntimeError on a symlink loop
                     continue
@@ -204,15 +220,24 @@ class NestedSecretsSettingsSource(EnvSettingsSource):
                     # Defense in depth: a file whose real location escapes
                     # secrets_dir (e.g. a symlink pointing outside of ``path``) is
                     # skipped from both the size accounting and the load.
-                    yield entry
+                    yield entry, resolved
 
         yield from walk(path, frozenset({path}))
 
     @classmethod
-    def load_secrets(cls, path: Path) -> dict[str, str]:
-        # Explicit encoding, matching SecretsSettingsSource: the locale default would
-        # corrupt UTF-8 secrets on a non-UTF-8 Windows code page.
-        return {str(p.relative_to(path)): p.read_text(encoding='utf-8').strip() for p in cls._iter_secret_files(path)}
+    def load_secrets(cls, path: Path, max_size: int | None = None) -> dict[str, str]:
+        # ``max_size`` is enforced on the bytes actually read: files can change after
+        # ``validate_secrets_path`` measured them.
+        secrets: dict[str, str] = {}
+        remaining = max_size
+        for entry, resolved in cls._iter_secret_files(path):
+            data = _read_secret_file(path, resolved, -1 if remaining is None else remaining + 1)
+            if remaining is not None:
+                remaining -= len(data)
+                if remaining < 0:
+                    raise SettingsError(f'secrets_dir size is above {max_size} bytes')
+            secrets[str(entry.relative_to(path))] = _decode_secret(data).strip()
+        return secrets
 
     def __repr__(self) -> str:
         return f'NestedSecretsSettingsSource(secrets_dir={self.secrets_dir!r})'
