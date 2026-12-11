@@ -1862,15 +1862,40 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         # one, and an end-of-options marker cannot swallow a known arg that follows it.
         return known + serialized_args['unknown'] + serialized_args['subcommand']
 
+    def _can_attach_lazy_list(self, arg: _CliArg, value: str, item_count: int) -> bool:
+        if self.cli_flag_prefix_char == '=' or arg.dest in self._cli_dict_args:
+            return False
+
+        # Only attach a lazy token when its list grammar can preserve the original items.
+        members = [member for member in _get_union_members(arg.field_info.annotation) if member is not type(None)]
+        if len(members) != 1 or get_origin(members[0]) is not list:
+            return False
+        item_types = get_args(members[0])
+        if len(item_types) != 1 or _get_union_members(item_types[0]) not in ((str,), (int,), (float,)):
+            return False
+
+        items = value.split(',')
+        return len(items) == item_count and all(
+            item == item.strip()
+            and (not item or item.isprintable())
+            and '"' not in item
+            and not item.startswith(('[', '{'))
+            and item not in ('true', 'false', 'null', self.cli_parse_none_str)
+            for item in items
+        )
+
     def _serialize_optional_arg(
-        self, arg: _CliArg, arg_name: str, value: str | list[Any] | dict[str, Any]
+        self, arg: _CliArg, arg_name: str, value: str | list[Any] | dict[str, Any], lazy_list_count: int | None
     ) -> list[str | list[Any] | dict[str, Any]]:
         if arg.kwargs.get('action') in (BooleanOptionalAction, 'store_true', 'store_false'):
             return [arg_name]
         if (
-            arg.kwargs.get('nargs') not in ('*', '+')
-            and isinstance(value, str)
+            isinstance(value, str)
             and (value == '--' or value.startswith(self.cli_flag_prefix_char))
+            and (
+                arg.kwargs.get('nargs') not in ('*', '+')
+                or (lazy_list_count is not None and self._can_attach_lazy_list(arg, value, lazy_list_count))
+            )
         ):
             return [f'{arg_name}={value}']
         return [arg_name, value]
@@ -1950,13 +1975,16 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             if arg.kwargs.get('action') == BooleanOptionalAction and model_default is False and flag_chars == '--':
                 flag_chars += 'no-'
 
+            lazy_list_count = len(model_default) if list_style == 'lazy' and isinstance(model_default, list) else None
             for index, coerced_value in enumerate(
                 self._coerce_value_styles(
                     model_default, value, list_style=list_style, dict_style=dict_style, is_no_decode=arg.is_no_decode
                 )
             ):
                 if index == 0 or arg.kwargs.get('nargs') not in ('*', '+'):
-                    optional_args += self._serialize_optional_arg(arg, f'{flag_chars}{arg_name}', coerced_value)
+                    optional_args += self._serialize_optional_arg(
+                        arg, f'{flag_chars}{arg_name}', coerced_value, lazy_list_count
+                    )
                 else:
                     optional_args.append(coerced_value)
 

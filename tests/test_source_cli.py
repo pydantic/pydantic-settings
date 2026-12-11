@@ -5037,6 +5037,129 @@ def test_cli_serialize_option_like_list_values(list_style):
     assert CliApp.run(Cfg, cli_args=args, cli_exit_on_error=False) == cfg
 
 
+@pytest.mark.parametrize(
+    ('prefix', 'patterns', 'expected'),
+    [
+        ('-', ['--help', 'last'], ['--patterns=--help,last']),
+        ('-', ['--', 'last'], ['--patterns=--,last']),
+        ('-', ['-2', 'last'], ['--patterns=-2,last']),
+        ('+', ['++help', 'last'], ['++patterns=++help,last']),
+        ('-', ['first', '--help'], ['--patterns', 'first,--help']),
+        ('+', ['--help', 'last'], ['++patterns', '--help,last']),
+    ],
+)
+def test_cli_serialize_lazy_variadic_list_values(prefix, patterns, expected):
+    class Cfg(BaseSettings):
+        model_config = SettingsConfigDict(cli_flag_prefix_char=prefix)
+
+        patterns: CliVariadicArg[list[str]]
+        label: str
+
+    cfg = Cfg(patterns=patterns, label='kept')
+    args = CliApp.serialize(cfg, list_style='lazy')
+
+    assert CliApp.run(Cfg, cli_args=args, cli_exit_on_error=False) == cfg
+    assert args == [*expected, f'{prefix}{prefix}label', 'kept']
+
+
+def test_cli_serialize_lazy_variadic_list_no_decode():
+    class Cfg(BaseSettings):
+        patterns: Annotated[CliVariadicArg[list[str]], NoDecode] = []
+
+        @field_validator('patterns', mode='before')
+        @classmethod
+        def split_patterns(cls, value):
+            return value.split(',') if isinstance(value, str) else value
+
+    cfg = Cfg(patterns=['--help', 'last'])
+    args = CliApp.serialize(cfg, list_style='lazy')
+
+    assert CliApp.run(Cfg, cli_args=args, cli_exit_on_error=False) == cfg
+    assert args == ['--patterns=--help,last']
+
+
+def test_cli_serialize_lazy_variadic_list_numeric_alias():
+    Numbers = typing_extensions.TypeAliasType('Numbers', list[int] | None)
+
+    class Cfg(BaseModel):
+        values: CliVariadicArg[Numbers]
+
+    cfg = Cfg(values=[-12, 34])
+    args = CliApp.serialize(cfg, list_style='lazy')
+
+    assert CliApp.run(Cfg, cli_args=args, cli_exit_on_error=False) == cfg
+    assert args == ['--values=-12,34']
+
+
+@pytest.mark.parametrize('wrapped', [False, True])
+def test_cli_serialize_lazy_variadic_list_mapping_union(wrapped):
+    choices = list[str] | dict[str, str]
+    annotation = typing_extensions.TypeAliasType('Choices', choices | None) if wrapped else choices
+
+    class Cfg(BaseModel):
+        values: CliVariadicArg[annotation]
+
+    cfg = Cfg(values=['--literal=a=b', 'tail'])
+    args = CliApp.serialize(cfg, list_style='lazy')
+
+    assert args == ['--values', '--literal=a=b,tail']
+    with pytest.raises(SettingsError, match='error parsing CLI'):
+        CliApp.run(Cfg, cli_args=args, cli_exit_on_error=False)
+    assert CliApp.run(Cfg, cli_args=CliApp.serialize(cfg, list_style='json')) == cfg
+
+    mapping = Cfg(values={'--literal': 'tail'})
+    assert CliApp.run(Cfg, cli_args=CliApp.serialize(mapping, list_style='lazy')) == mapping
+
+
+@pytest.mark.parametrize(
+    ('annotation', 'values', 'lazy_value'),
+    [
+        (list[str] | list[int], ['--literal', 'tail'], '--literal,tail'),
+        (list[Any], ['--literal', 7], '--literal,7'),
+    ],
+    ids=['list-union', 'any-items'],
+)
+def test_cli_serialize_lazy_variadic_list_requires_an_unambiguous_annotation(annotation, values, lazy_value):
+    class Cfg(BaseModel):
+        items: CliVariadicArg[annotation]
+
+    cfg = Cfg(items=values)
+    args = CliApp.serialize(cfg, list_style='lazy')
+
+    assert args == ['--items', lazy_value]
+    with pytest.raises(SettingsError, match='error parsing CLI'):
+        CliApp.run(Cfg, cli_args=args, cli_exit_on_error=False)
+
+    ordinary = Cfg(items=['first', 'last'])
+    args = CliApp.serialize(ordinary, list_style='lazy')
+    assert args == ['--items', 'first,last']
+    assert CliApp.run(Cfg, cli_args=args, cli_exit_on_error=False) == ordinary
+
+
+@pytest.mark.parametrize('item', ['second,third', '"quoted"'])
+def test_cli_serialize_lazy_variadic_list_preserves_ambiguous_values(item):
+    class Cfg(BaseModel):
+        values: CliVariadicArg[list[str]]
+
+    cfg = Cfg(values=['--literal', item])
+    args = CliApp.serialize(cfg, list_style='lazy')
+
+    assert args == ['--values', f'--literal,{item}']
+    with pytest.raises(SettingsError, match='error parsing CLI'):
+        CliApp.run(Cfg, cli_args=args, cli_exit_on_error=False)
+
+
+def test_cli_serialize_lazy_variadic_list_equals_prefix():
+    class Cfg(BaseSettings, cli_flag_prefix_char='='):
+        values: CliVariadicArg[list[str]]
+
+    cfg = Cfg(values=['==literal with space', 'tail'])
+    args = CliApp.serialize(cfg, list_style='lazy')
+
+    assert CliApp.run(Cfg, cli_args=args, cli_exit_on_error=False) == cfg
+    assert args == ['==values', '==literal with space,tail']
+
+
 def test_cli_serialize_styles():
     class Cfg(BaseModel):
         my_list: list[int]
