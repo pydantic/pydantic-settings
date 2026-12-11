@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import json
 import os
 import re
 import sys
@@ -462,8 +463,12 @@ def test_cli_alias_nested_arg_json_injection():
         'account': {'name': 'bob', 'is_admin': False}
     }
     # The value must not be able to close its JSON array and add sibling keys to the parent object.
+    injection = 'bob"], "is_admin": true, "names": ["bob'
+    assert CliApp.run(Cfg, cli_args=[f'--account.names={injection}']).model_dump() == {
+        'account': {'name': injection, 'is_admin': False}
+    }
     with pytest.raises(SettingsError, match=re.escape('Parsing error encountered for account.names')):
-        CliApp.run(Cfg, cli_args=['--account.names=bob"], "is_admin": true, "names": ["bob'])
+        CliApp.run(Cfg, cli_args=['--account.names="bob"], "is_admin": true, "names": ["bob"'])
 
 
 def test_cli_alias_exceptions(capsys, monkeypatch):
@@ -1762,6 +1767,54 @@ def test_cli_strict_list_and_dict_values(arg_spaces):
         cli_args=['--floats', arg_spaces('.5,1.5'), '--ints', arg_spaces('007,+1'), '--counts', arg_spaces('a=1,b=2')],
     )
     assert cfg.model_dump() == {'floats': [0.5, 1.5], 'ints': [7, 1], 'counts': {'a': 1, 'b': 2}}
+
+
+@pytest.mark.parametrize('value', ['a"b', 'a\\b', 'first\nsecond', '\tvalue', 'caf\u00e9', '\U0001f98a'])
+@pytest.mark.parametrize('roundtrip', [False, True])
+def test_cli_json_list_string_escapes(value, roundtrip):
+    class Settings(BaseSettings):
+        values: list[str]
+
+    values = [value, 'plain']
+    args = CliApp.serialize(Settings(values=values)) if roundtrip else ['--values', json.dumps(values)]
+    assert Settings(_cli_parse_args=args).values == values
+
+
+@pytest.mark.parametrize(
+    'args',
+    [
+        ['--values', r'C:\work\file.txt', '--values', 'plain'],
+        ['--values', r'C:\work\file.txt,plain'],
+        ['--values', r'"C:\work\file.txt",plain'],
+        ['--values', json.dumps([r'C:\work\file.txt', 'plain'])],
+    ],
+)
+def test_cli_list_windows_paths(args):
+    class Settings(BaseSettings):
+        values: list[str]
+
+    assert Settings(_cli_parse_args=args).values == [r'C:\work\file.txt', 'plain']
+
+
+def test_cli_list_quoted_value_backslashes_are_literal():
+    class Settings(BaseSettings):
+        values: list[str]
+
+    # outside a JSON array, quotes only group a value, so only `\"` is an escape
+    assert Settings(_cli_parse_args=['--values', r'"C:\new,dir","a\"b"']).values == [r'C:\new,dir', 'a"b']
+    # inside a JSON array, values are JSON strings
+    assert Settings(_cli_parse_args=['--values', r'["C:\\new", "a\nb"]']).values == [r'C:\new', 'a\nb']
+    with pytest.raises(SettingsError, match='Invalid'):
+        Settings(_cli_parse_args=['--values', r'["C:\x"]'])
+
+
+@pytest.mark.parametrize('value', ['["first" "second"]', '["first"suffix]'])
+def test_cli_quoted_list_values_require_a_separator(value):
+    class Settings(BaseSettings):
+        values: list[str]
+
+    with pytest.raises(SettingsError):
+        Settings(_cli_parse_args=['--values', value])
 
 
 @pytest.mark.parametrize('arg_spaces', [no_add_cli_arg_spaces, add_cli_arg_spaces])
