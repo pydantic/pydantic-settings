@@ -39,7 +39,7 @@ from typing import (
     overload,
 )
 
-from pydantic import AliasChoices, AliasPath, BaseModel, Field, PrivateAttr, TypeAdapter
+from pydantic import AliasChoices, AliasPath, BaseModel, Field, PrivateAttr, RootModel, TypeAdapter
 from pydantic._internal._repr import Representation
 from pydantic._internal._utils import is_model_class
 from pydantic.dataclasses import is_pydantic_dataclass
@@ -1914,7 +1914,13 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                 # level that captured them, which is what makes the round trip hold (#1048).
                 subcommand_args += self._flatten_serialized_args(sub_args, positionals_first)
                 continue
-            if _is_model_or_dataclass(type(model_default)):
+            field_value = model_default
+            if isinstance(model_default, RootModel) and getattr(
+                field_info.annotation, '__pydantic_root_model__', False
+            ):
+                # The parser registers a RootModel field as one argument for its root value.
+                field_value = model_default.model_dump(mode='json', by_alias=True, round_trip=True)
+            elif _is_model_or_dataclass(type(model_default)):
                 sub_args = self._serialized_args(
                     model_default,
                     list_style=list_style,
@@ -1930,7 +1936,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
 
             matched = re.match(r'(-*)(.+)', arg.preferred_arg_name)
             flag_chars, arg_name = matched.groups() if matched else ('', '')
-            value: str | list[Any] | dict[str, Any] = self._serialize_value(model_default)
+            value: str | list[Any] | dict[str, Any] = self._serialize_value(field_value)
 
             if arg.is_alias_path_only:
                 # For alias path only, we won't know the complete value until we've finished parsing the entire class. In
@@ -1943,11 +1949,11 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     positional_args += [self._serialize_value(value) for value in model_default]
                 else:
                     # Keep an empty list as '[]' so it is not dropped and replaced by the default when parsed.
-                    positional_args.append(self._serialize_value(model_default))
+                    positional_args.append(self._serialize_value(field_value))
                 continue
 
             # Note: prepend 'no-' for boolean optional action flag if model_default value is False and flag is not a short option
-            if arg.kwargs.get('action') == BooleanOptionalAction and model_default is False and flag_chars == '--':
+            if arg.kwargs.get('action') == BooleanOptionalAction and field_value is False and flag_chars == '--':
                 flag_chars += 'no-'
 
             for index, coerced_value in enumerate(

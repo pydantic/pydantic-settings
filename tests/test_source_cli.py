@@ -41,6 +41,7 @@ from pydantic import (
     Field,
     GetCoreSchemaHandler,
     IPvAnyAddress,
+    Json,
     RootModel,
     SecretStr,
     Tag,
@@ -5035,6 +5036,40 @@ def test_cli_serialize_option_like_list_values(list_style):
     args = CliApp.serialize(cfg, list_style=list_style)
 
     assert CliApp.run(Cfg, cli_args=args, cli_exit_on_error=False) == cfg
+
+
+@pytest.mark.parametrize('list_style', ['json', 'argparse', 'lazy'])
+def test_cli_serialize_root_model_values(list_style):
+    class Payload(BaseModel):
+        count: int = Field(alias='amount')
+
+    class Cfg(BaseModel):
+        pattern: RootModel[str | None] = Field(alias='p')
+        values: RootModel[list[int]]
+        payload: RootModel[Payload]
+        raw: Annotated[RootModel[Json[list[int]]], NoDecode]
+        positional: CliPositionalArg[RootModel[list[int]]]
+
+    cfg = CliApp.run(
+        Cfg,
+        cli_args=['-p=--help', '--values', '[1,2]', '--payload', '{"amount":3}', '--raw', '[4,5]', '[6,7]'],
+    )
+    args = CliApp.serialize(cfg, list_style=list_style)
+
+    assert args[0] == '-p=--help'
+    assert CliApp.run(Cfg, cli_args=args) == cfg
+
+
+@pytest.mark.parametrize('flag', ['--verbose', '--no-verbose'])
+def test_cli_serialize_root_model_boolean_flag(flag):
+    class Cfg(BaseSettings, cli_implicit_flags=True):
+        verbose: RootModel[bool]
+
+    cfg = CliApp.run(Cfg, cli_args=[flag])
+    args = CliApp.serialize(cfg)
+
+    assert args == [flag]
+    assert CliApp.run(Cfg, cli_args=args) == cfg
 
 
 def test_cli_serialize_styles():
