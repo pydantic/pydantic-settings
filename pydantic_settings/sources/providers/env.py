@@ -456,6 +456,7 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
         prefixes = [
             f'{env_name}{self.env_nested_delimiter}' for _, env_name, _ in self._extract_field_info(field, field_name)
         ]
+        matches: list[tuple[tuple[str, ...], str | None]] = []
         result: dict[str, Any] = {}
         for env_name, env_val in env_vars.items():
             try:
@@ -464,7 +465,19 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
                 continue
             # we remove the prefix before splitting in case the prefix has characters in common with the delimiter
             env_name_without_prefix = env_name[len(prefix) :]
-            *keys, last_key = env_name_without_prefix.split(self.env_nested_delimiter, self.maxsplit)
+            path = tuple(env_name_without_prefix.split(self.env_nested_delimiter, self.maxsplit))
+            matches.append((path, env_val))
+
+            # Reserve key positions in input order, independently of value precedence.
+            container = result
+            for key in path:
+                container = container.setdefault(key, {})
+
+        # Resolve more specific paths first. A parent JSON object supplies defaults
+        # for its descendants, regardless of the input mapping's iteration order.
+        descendants: dict[tuple[str, ...], Any] = {}
+        for path, env_val in sorted(matches, key=lambda match: len(match[0]), reverse=True):
+            *keys, last_key = path
             env_var = result
             target_field: FieldInfo | None = field
             # the closest field containing the target, its decoding settings apply to raw types
@@ -512,7 +525,13 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
             if isinstance(env_var, dict) and (
                 last_key not in env_var or not isinstance(env_val, EnvNoneType) or env_var[last_key] == {}
             ):
-                env_var[last_key] = self._coerce_env_val_strict(target_field, env_val)
+                # Remember the descendants before any of the aliases for this path
+                # assign a value, so equal paths keep their existing resolution order.
+                nested_values = descendants.setdefault(path, env_var.get(last_key))
+                value = self._coerce_env_val_strict(target_field, env_val)
+                if isinstance(value, dict) and isinstance(nested_values, dict) and nested_values:
+                    value = deep_update(value, nested_values)
+                env_var[last_key] = value
         return result
 
     def _coerce_env_val_strict(self, field: FieldInfo | None, value: Any) -> Any:
