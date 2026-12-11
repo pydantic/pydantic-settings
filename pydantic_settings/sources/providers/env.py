@@ -3,6 +3,7 @@ from __future__ import annotations as _annotations
 import json
 import os
 from collections.abc import Callable, Mapping, Sequence
+from decimal import Decimal
 from enum import Enum
 from typing import (
     TYPE_CHECKING,
@@ -19,13 +20,14 @@ from typing_inspection.introspection import is_union_origin
 
 from ...utils import _lenient_issubclass, deep_update
 from ..base import PydanticBaseEnvSettingsSource
-from ..types import EnvNoneType, EnvPrefixTarget
+from ..types import EnvNoneType, EnvPrefixTarget, NoDecode
 from ..utils import (
     InitState,
     _annotation_contains_types,
     _annotation_enum_name_to_val,
     _annotation_is_complex,
     _get_field_annotation_and_metadata,
+    _get_field_metadata,
     _get_model_config,
     _get_model_fields,
     _is_model_or_dataclass,
@@ -480,6 +482,17 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
                 if is_complex:
                     try:
                         field_info = target_field if isinstance(target_field, FieldInfo) else None
+                        if (
+                            field_info is None
+                            and get_origin(target_field) is list
+                            and get_args(target_field) == (Decimal,)
+                            and self.config.get('enable_decoding') is not False
+                            and NoDecode not in _get_field_metadata(parent_field)
+                            and self.decode_complex_value == super().decode_complex_value
+                        ):
+                            # Every fractional number in this list targets Decimal. Keep the fieldless
+                            # decoder path for mixed types, decoding opt-outs and custom decoders.
+                            field_info = FieldInfo(annotation=list[Decimal])
                         env_val = self.decode_complex_value(last_key, field_info, env_val)  # type: ignore
                     except ValueError:
                         if not allow_json_failure:
