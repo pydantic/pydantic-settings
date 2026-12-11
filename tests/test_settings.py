@@ -4698,6 +4698,68 @@ def test_env_parse_enums_does_not_reparse_str_enum_member(env):
     assert s.child.values == [Swapped.A]
 
 
+def test_env_parse_enums_in_optional_containers_with_equal_str_enum_value(env):
+    class Mode(StrEnum):
+        MATCH = 'MATCH'
+
+    class Settings(BaseSettings, strict=True, env_parse_enums=True):
+        modes: list[Mode] | None
+        by_name: dict[str, Mode] | None
+        by_mode: dict[Mode, int] | None
+
+    env.set('MODES', '["MATCH"]')
+    env.set('BY_NAME', '{"one":"MATCH"}')
+    env.set('BY_MODE', '{"MATCH":1}')
+
+    settings = Settings()
+    assert settings.modes is not None and settings.modes[0] is Mode.MATCH
+    assert settings.by_name is not None and settings.by_name['one'] is Mode.MATCH
+    assert settings.by_mode is not None and next(iter(settings.by_mode.items())) == (Mode.MATCH, 1)
+    assert next(iter(settings.by_mode)) is Mode.MATCH
+
+
+def test_env_parse_enums_selects_matching_union_with_equal_str_enum_value(env):
+    class Mode(StrEnum):
+        MATCH = 'MATCH'
+
+    class Settings(BaseSettings, strict=True, env_parse_enums=True):
+        enum_first: list[Mode] | list[str]
+        enum_last: list[str] | list[Mode]
+        unmatched: list[Mode] | list[str]
+
+    env.set('ENUM_FIRST', '["MATCH"]')
+    env.set('ENUM_LAST', '["MATCH"]')
+    env.set('UNMATCHED', '["MATCH","free"]')
+
+    settings = Settings()
+    assert settings.enum_first[0] is Mode.MATCH
+    assert settings.enum_last[0] is Mode.MATCH
+    assert settings.unmatched == ['MATCH', 'free']
+    assert type(settings.unmatched[0]) is str
+
+
+def test_env_parse_enums_selects_enum_union_branch_in_lax_mode(env):
+    class Mode(StrEnum):
+        MATCH = 'MATCH'
+
+    class Settings(BaseSettings, env_parse_enums=True):
+        modes: list[Mode] | list[str]
+
+    env.set('MODES', '["MATCH"]')
+    assert Settings().modes[0] is Mode.MATCH
+
+
+def test_strict_json_coercion_does_not_select_union_branch_for_equal_string_subclass(env):
+    class CoercedText(str):
+        pass
+
+    class Settings(BaseSettings, strict=True):
+        values: tuple[Annotated[str, AfterValidator(CoercedText)], ...] | list[int]
+
+    env.set('VALUES', '["007"]')
+    assert Settings().values == [7]
+
+
 def test_env_parse_none_str(env):
     env.set('x', 'null')
     env.set('y', 'y_override')
