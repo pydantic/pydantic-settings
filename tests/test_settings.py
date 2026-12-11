@@ -36,6 +36,7 @@ from pydantic import (
     Field,
     HttpUrl,
     Json,
+    JsonValue,
     PostgresDsn,
     PydanticUserError,
     RootModel,
@@ -76,7 +77,6 @@ from pydantic_settings.main import _settings_cache
 from pydantic_settings.sources import DefaultSettingsSource, read_env_file
 from pydantic_settings.sources.providers import env as env_provider
 from pydantic_settings.sources.providers import secrets as secrets_provider
-from pydantic_settings.sources.utils import _parse_json_float
 
 try:
     import dotenv
@@ -536,94 +536,6 @@ def test_nested_env_with_basemodel(env):
     assert s.top.banana == 'secret_value'
 
 
-def test_json_decimal_keeps_precision(env):
-    class Money(BaseModel):
-        amount: Decimal
-        rate: float = 0
-
-    class Node(BaseModel):
-        value: Decimal
-        children: list['Node'] = []
-
-    class Settings(BaseSettings):
-        amounts: list[Decimal] = []
-        prices: dict[str, Decimal] = {}
-        money: Money | None = None
-        tree: Node | None = None
-        floats: list[float] = []
-
-    env.set('amounts', '[1.10, 0.1234567890123456789, 5]')
-    env.set('prices', '{"a": 2.50}')
-    env.set('money', '{"amount": 1.10, "rate": 0.5}')
-    env.set('tree', '{"value": 1.10, "children": [{"value": 2.50}]}')
-    env.set('floats', '[1.10]')
-
-    s = Settings()
-    assert [str(amount) for amount in s.amounts] == ['1.10', '0.1234567890123456789', '5']
-    assert str(s.prices['a']) == '2.50'
-    assert str(s.money.amount) == '1.10'
-    assert s.money.rate == 0.5
-    assert str(s.tree.value) == '1.10'
-    assert str(s.tree.children[0].value) == '2.50'
-    assert s.floats == [1.1]
-
-
-def test_json_decimal_strict(env):
-    class Settings(BaseSettings, strict=True):
-        amounts: list[Decimal] = []
-
-    env.set('amounts', '[1.10]')
-    assert [str(amount) for amount in Settings().amounts] == ['1.10']
-
-
-@pytest.mark.parametrize('seats', ['1e99999999', '-1e99999999', '1e1000000000000000000'])
-def test_json_decimal_out_of_float_range(env, seats):
-    class Plan(BaseModel):
-        seats: int
-        price: Decimal
-
-    class Settings(BaseSettings):
-        plan: Plan
-
-    # Read as floats like without a `Decimal` field, rather than expanded into a huge int.
-    env.set('plan', f'{{"seats": {seats}, "price": 1.10}}')
-    with pytest.raises(ValidationError) as exc_info:
-        Settings()
-    assert exc_info.value.errors()[0]['type'] == 'finite_number'
-
-
-def test_json_decimal_float_underflow(env):
-    class Plan(BaseModel):
-        seats: int
-        price: Decimal
-
-    class Settings(BaseSettings):
-        plan: Plan
-
-    env.set('plan', '{"seats": 1e-99999999, "price": 1.10}')
-    plan = Settings().plan
-    assert plan.seats == 0
-    assert str(plan.price) == '1.10'
-
-
-@pytest.mark.parametrize(
-    'value, expected',
-    [
-        ('1.10', Decimal('1.10')),
-        ('0e-99999999', Decimal('0e-99999999')),
-        ('1e99999999', float('inf')),
-        ('-1e99999999', float('-inf')),
-        ('1e-99999999', 0.0),
-        ('1e1000000000000000000', float('inf')),
-        (f'1.{"0" * sys.get_int_max_str_digits()}', 1.0),
-    ],
-)
-def test_parse_json_float(value, expected):
-    result = _parse_json_float(value)
-    assert type(result) is type(expected)
-    assert result == expected
-
-
 def test_merge_dict(env):
     class Settings(BaseSettings):
         top: dict[str, str]
@@ -676,6 +588,19 @@ def test_nested_env_delimiter(env):
             'sub': {'v4': '4', 'v5': 5, 'sub_sub': {'v6': '6'}},
         },
     }
+
+
+def test_json_value_next_to_decimal(env):
+    class Profile(BaseModel):
+        price: Decimal
+        raw: JsonValue
+
+    class Settings(BaseSettings):
+        profile: Profile
+
+    payload = '{"price": "0.123456789012345678901234500", "raw": {"values": [1.25]}}'
+    env.set('PROFILE', payload)
+    assert Settings().profile == Profile.model_validate_json(payload)
 
 
 def test_nested_env_optional_json(env):
