@@ -4856,6 +4856,223 @@ def test_cli_serialize_positional_args():
     assert CliApp.run(Cfg, cli_args=serialized_cli_args).model_dump() == cfg.model_dump()
 
 
+@pytest.mark.parametrize('base', [BaseModel, BaseSettings])
+@pytest.mark.parametrize('positionals_first', [False, True])
+def test_cli_serialize_preserves_default_before_provided_positional(base, positionals_first):
+    class Cfg(base):
+        first: CliPositionalArg[str] = 'first'
+        second: CliPositionalArg[str] = 'second'
+        last: CliPositionalArg[str] = 'last'
+        option: str = 'default'
+
+    assert CliApp.serialize(Cfg()) == []
+    assert CliApp.serialize(Cfg(first='provided')) == ['provided']
+
+    cfg = Cfg(second='provided', option='value')
+    args = CliApp.serialize(cfg, positionals_first=positionals_first)
+    positionals = ['first', 'provided']
+    optional = ['--option', 'value']
+    assert args == (positionals + optional if positionals_first else optional + positionals)
+    assert CliApp.run(Cfg, cli_args=args) == cfg
+
+
+def test_cli_serialize_omits_default_before_required_positional():
+    class Cfg(BaseSettings):
+        first: CliPositionalArg[str] = 'first'
+        second: CliPositionalArg[str]
+
+    cfg = Cfg(second='provided')
+    args = CliApp.serialize(cfg)
+    assert args == ['provided']
+    assert CliApp.run(Cfg, cli_args=args) == cfg
+
+
+@pytest.mark.parametrize('values', [[], ['a', 'b']])
+def test_cli_serialize_preserves_default_before_variadic_positional(values):
+    class Cfg(BaseSettings):
+        remaining: CliPositionalArg[list[str]] = ['remaining']
+        first: CliPositionalArg[str] = 'first'
+
+    cfg = Cfg(remaining=values)
+    args = CliApp.serialize(cfg)
+    assert args == ['first', *(values or ['[]'])]
+    assert CliApp.run(Cfg, cli_args=args) == cfg
+
+
+def test_cli_serialize_preserves_defaults_at_nested_positional_slots():
+    class Nested(BaseModel):
+        item: CliPositionalArg[str] = 'nested'
+        option: str = 'default'
+
+    class Cfg(BaseSettings):
+        first: Nested = Nested(option='outer')
+        second: Nested = Nested()
+        root: CliPositionalArg[str] = 'root'
+
+    cfg = Cfg(second=Nested(item='provided'))
+    args = CliApp.serialize(cfg)
+    assert args == ['--first.option', 'outer', 'root', 'nested', 'provided']
+    assert CliApp.run(Cfg, cli_args=args) == cfg
+
+
+def test_cli_serialize_uses_positional_requiredness_of_each_nested_model():
+    class Child(BaseModel):
+        item: CliPositionalArg[str]
+
+    class Cfg(BaseSettings):
+        first: CliPositionalArg[str] = '--literal-default'
+        required: Child
+        optional: Child = Child(item='keep')
+
+    cfg = Cfg(required=Child(item='provided'))
+    args = CliApp.serialize(cfg)
+    assert args == ['provided']
+    assert CliApp.run(Cfg, cli_args=args) == cfg
+
+
+def test_cli_serialize_preserves_default_inside_subcommand():
+    class Command(BaseModel):
+        first: CliPositionalArg[str] = 'first'
+        second: CliPositionalArg[str] = 'second'
+
+    class Cfg(BaseSettings):
+        root: CliPositionalArg[str]
+        command: CliSubCommand[Command]
+
+    cfg = Cfg(root='root', command=Command(second='provided'))
+    args = CliApp.serialize(cfg)
+    assert args == ['root', 'command', 'first', 'provided']
+    assert CliApp.run(Cfg, cli_args=args) == cfg
+
+
+@pytest.mark.parametrize(
+    'prefix,value,needs_terminator',
+    [
+        ('-', '--help', True),
+        ('-', '--suffix', True),
+        ('-', '--', True),
+        ('+', '++help', True),
+        ('-', '-2', False),
+        ('-', '-', False),
+    ],
+)
+def test_cli_serialize_protects_option_like_positional_padding(prefix, value, needs_terminator):
+    class Cfg(BaseSettings):
+        model_config = SettingsConfigDict(cli_flag_prefix_char=prefix)
+        first: CliPositionalArg[str] = value
+        second: CliPositionalArg[str] = 'old'
+        suffix: str = 'plain'
+
+    cfg = Cfg(second='new')
+    args = CliApp.serialize(cfg)
+    assert args == (['--', value, 'new'] if needs_terminator else [value, 'new'])
+    assert CliApp.run(Cfg, cli_args=args) == cfg
+
+
+@pytest.mark.parametrize('positionals_first', [False, True])
+def test_cli_serialize_preserves_named_option_order_with_positional_padding(positionals_first):
+    class Cfg(BaseSettings):
+        first: CliPositionalArg[str] = '--help'
+        second: CliPositionalArg[str] = 'old'
+        suffix: str = 'plain'
+
+    cfg = Cfg(second='new', suffix='changed')
+    args = CliApp.serialize(cfg, positionals_first=positionals_first)
+    if positionals_first:
+        assert args == ['new', '--suffix', 'changed']
+        assert CliApp.run(Cfg, cli_args=args) == Cfg(first='new', suffix='changed')
+    else:
+        assert args == ['--suffix', 'changed', '--', '--help', 'new']
+        assert CliApp.run(Cfg, cli_args=args) == cfg
+
+
+def test_cli_serialize_omits_option_like_padding_with_captured_unknowns():
+    class Cfg(BaseSettings, cli_ignore_unknown_args=True):
+        first: CliPositionalArg[str] = '--help'
+        second: CliPositionalArg[str] = 'old'
+        spare: CliPositionalArg[str] = 'spare'
+        unknown: CliUnknownArgs
+
+    cfg = Cfg(second='new', unknown=['--foreign=x'])
+    args = CliApp.serialize(cfg)
+    assert args == ['new', '--foreign=x']
+    assert CliApp.run(Cfg, cli_args=args) == Cfg(first='new', unknown=['--foreign=x'])
+
+
+def test_cli_serialize_option_like_padding_is_scoped_to_the_subcommand():
+    class Command(BaseModel):
+        first: CliPositionalArg[str] = '--help'
+        second: CliPositionalArg[str] = 'old'
+
+    class FixedParent(BaseSettings):
+        first: CliPositionalArg[str]
+        command: CliSubCommand[Command]
+
+    fixed = FixedParent(first='parent', command=Command(second='child'))
+    args = CliApp.serialize(fixed)
+    assert args == ['parent', 'command', '--', '--help', 'child']
+    assert CliApp.run(FixedParent, cli_args=args) == fixed
+
+    class FlexibleParent(BaseSettings):
+        first: CliPositionalArg[str] = '--help'
+        second: CliPositionalArg[str] = 'old'
+        command: CliSubCommand[Command]
+
+    flexible = FlexibleParent(second='parent', command=Command(second='child'))
+    assert CliApp.serialize(flexible) == ['parent', 'command', 'child']
+
+
+def test_cli_serialize_does_not_treat_explicit_positional_values_as_padding():
+    class Cfg(BaseSettings):
+        first: CliPositionalArg[str]
+
+    assert CliApp.serialize(Cfg(first='--help')) == ['--help']
+
+
+def test_cli_serialize_preserves_positional_order_with_default_nested_options():
+    class Child(BaseModel):
+        first: CliPositionalArg[str] = '--help'
+        option: str = 'inner'
+
+    class Cfg(BaseSettings):
+        child: Child = Child(option='outer')
+        later: Child
+
+    cfg = Cfg(later=Child(first='new'))
+    assert CliApp.serialize(cfg, positionals_first=True) == ['new']
+    args = CliApp.serialize(cfg)
+    assert args == ['--child.option', 'outer', '--', '--help', 'new']
+    assert CliApp.run(Cfg, cli_args=args) == cfg
+
+
+def test_cli_serialize_omits_default_positional_with_an_alias_path():
+    class AliasChild(BaseModel):
+        alias_value: CliPositionalArg[str] = Field('intrinsic', validation_alias=AliasPath('values', 0))
+
+    class PositionalChild(BaseModel):
+        value: CliPositionalArg[str] = 'second'
+
+    class Cfg(BaseSettings):
+        first: AliasChild = AliasChild(values=['outer default'])
+        second: PositionalChild = PositionalChild()
+
+    cfg = Cfg(second=PositionalChild(value='provided'))
+    args = CliApp.serialize(cfg)
+    assert args == ['provided']
+    assert CliApp.run(Cfg, cli_args=args) == cfg
+
+
+def test_cli_serialize_omits_default_root_model():
+    class Cfg(BaseSettings):
+        value: RootModel[str] = RootModel[str]('default')
+        count: int = 0
+
+    cfg = Cfg(count=2)
+    args = CliApp.serialize(cfg)
+    assert args == ['--count', '2']
+    assert CliApp.run(Cfg, cli_args=args) == cfg
+
+
 def test_cli_app_with_separate_parser(monkeypatch):
     class Cfg(BaseSettings):
         model_config = SettingsConfigDict(cli_parse_args=True)
