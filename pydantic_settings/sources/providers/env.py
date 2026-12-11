@@ -475,7 +475,7 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
 
         # Resolve more specific paths first. A parent JSON object supplies defaults
         # for its descendants, regardless of the input mapping's iteration order.
-        descendants: dict[tuple[str, ...], Any] = {}
+        descendants: dict[tuple[str, ...], dict[str, Any]] = {}
         for path, env_val in sorted(matches, key=lambda match: len(match[0]), reverse=True):
             *keys, last_key = path
             env_var = result
@@ -486,8 +486,7 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
                 target_field = self.next_field(target_field, key, self.case_sensitive)
                 if isinstance(target_field, FieldInfo):
                     parent_field = target_field
-                if isinstance(env_var, dict):
-                    env_var = env_var.setdefault(key, {})
+                env_var = env_var[key]
 
             # get proper field with last_key
             target_field = self.next_field(target_field, last_key, self.case_sensitive)
@@ -522,14 +521,12 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
                 if self.env_parse_enums:
                     target_annotation = target_field.annotation if isinstance(target_field, FieldInfo) else target_field
                     env_val = self._parse_enum_names(target_annotation, env_val)
-            if isinstance(env_var, dict) and (
-                last_key not in env_var or not isinstance(env_val, EnvNoneType) or env_var[last_key] == {}
-            ):
+            if not isinstance(env_val, EnvNoneType) or env_var[last_key] == {}:
                 # Remember the descendants before any of the aliases for this path
                 # assign a value, so equal paths keep their existing resolution order.
-                nested_values = descendants.setdefault(path, env_var.get(last_key))
+                nested_values = descendants.setdefault(path, env_var[last_key])
                 value = self._coerce_env_val_strict(target_field, env_val)
-                if isinstance(value, dict) and isinstance(nested_values, dict) and nested_values:
+                if isinstance(value, dict) and nested_values:
                     value = deep_update(value, nested_values)
                 env_var[last_key] = value
         return result
