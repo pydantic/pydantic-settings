@@ -4486,6 +4486,30 @@ def test_env_json_field(env):
     ]
 
 
+@pytest.mark.parametrize('source', ['env', 'dotenv'])
+def test_settings_converts_json_items_through_named_type_aliases(env, tmp_path, source):
+    T = TypeVar('T')
+    Values = TypeAliasType('Values', list[T], type_params=(T,))
+
+    class Settings(BaseSettings, env_parse_enums=True, strict=True):
+        numbers: Values[int]
+        fruits: Values[FruitsEnum]
+
+    values = {'numbers': '["4", 5]', 'fruits': '["kiwi", "lime"]'}
+    if source == 'env':
+        for name, value in values.items():
+            env.set(name, value)
+        settings = Settings()
+    else:
+        dotenv_file = tmp_path / '.env'
+        dotenv_file.write_text('\n'.join(f'{name}={value}' for name, value in values.items()), encoding='utf-8')
+        settings = Settings(_env_file=dotenv_file)
+
+    assert settings.numbers == [4, 5]
+    assert settings.fruits[0] is FruitsEnum.kiwi
+    assert settings.fruits[1] is FruitsEnum.lime
+
+
 def test_env_parse_enums(env):
     class NestedEnum(BaseModel):
         fruit: FruitsEnum
