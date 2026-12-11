@@ -3687,6 +3687,35 @@ def test_cli_flag_prefix_char():
     assert cfg.model_dump() == {'my_var': 'hello'}
 
 
+@pytest.mark.parametrize('prefix', ['-', '+', '/'])
+def test_cli_dual_flag_prefix_char(prefix):
+    class Cfg(BaseSettings, cli_flag_prefix_char=prefix):
+        color: CliDualFlag[bool] = Field(True, validation_alias=AliasChoices('color', 'c'))
+
+    positive, negative = f'{prefix * 2}color', f'{prefix * 2}no-color'
+    assert negative in CliApp.format_help(Cfg)
+    assert CliApp.run(Cfg, cli_args=[positive]).color is True
+    assert CliApp.run(Cfg, cli_args=[f'{prefix}c']).color is True
+    cfg = CliApp.run(Cfg, cli_args=[positive, negative])
+    assert cfg.color is False
+    assert CliApp.serialize(cfg) == [negative]
+    assert CliApp.run(Cfg, cli_args=CliApp.serialize(cfg)) == cfg
+
+
+@pytest.mark.parametrize('prefix', ['+', '/'])
+def test_cli_dual_flag_serialization_with_preferred_short_alias(prefix):
+    class Cfg(BaseSettings, cli_flag_prefix_char=prefix):
+        color: CliDualFlag[bool] = Field(validation_alias=AliasChoices('c', 'color'))
+
+    cfg = Cfg(c=False)
+    assert CliApp.serialize(cfg) == [f'{prefix * 2}no-color']
+    assert CliApp.run(Cfg, cli_args=CliApp.serialize(cfg)) == cfg
+
+    cfg = Cfg(c=True)
+    assert CliApp.serialize(cfg) == [f'{prefix}c']
+    assert CliApp.run(Cfg, cli_args=CliApp.serialize(cfg)) == cfg
+
+
 def test_cli_prefix_from_model_config():
     class Cfg(BaseSettings, cli_prefix='cfg'):
         my_var: str
