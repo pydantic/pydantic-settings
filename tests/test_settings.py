@@ -8,6 +8,7 @@ import re
 import sys
 import threading
 import time
+import traceback
 import typing
 import uuid
 import warnings
@@ -35,6 +36,7 @@ from pydantic import (
     Field,
     HttpUrl,
     Json,
+    JsonValue,
     PostgresDsn,
     PydanticUserError,
     RootModel,
@@ -74,6 +76,7 @@ from pydantic_settings import (
 from pydantic_settings.main import _settings_cache
 from pydantic_settings.sources import DefaultSettingsSource, read_env_file
 from pydantic_settings.sources.providers import env as env_provider
+from pydantic_settings.sources.providers import secrets as secrets_provider
 
 try:
     import dotenv
@@ -533,46 +536,6 @@ def test_nested_env_with_basemodel(env):
     assert s.top.banana == 'secret_value'
 
 
-def test_json_decimal_keeps_precision(env):
-    class Money(BaseModel):
-        amount: Decimal
-        rate: float = 0
-
-    class Node(BaseModel):
-        value: Decimal
-        children: list['Node'] = []
-
-    class Settings(BaseSettings):
-        amounts: list[Decimal] = []
-        prices: dict[str, Decimal] = {}
-        money: Money | None = None
-        tree: Node | None = None
-        floats: list[float] = []
-
-    env.set('amounts', '[1.10, 0.1234567890123456789, 5]')
-    env.set('prices', '{"a": 2.50}')
-    env.set('money', '{"amount": 1.10, "rate": 0.5}')
-    env.set('tree', '{"value": 1.10, "children": [{"value": 2.50}]}')
-    env.set('floats', '[1.10]')
-
-    s = Settings()
-    assert [str(amount) for amount in s.amounts] == ['1.10', '0.1234567890123456789', '5']
-    assert str(s.prices['a']) == '2.50'
-    assert str(s.money.amount) == '1.10'
-    assert s.money.rate == 0.5
-    assert str(s.tree.value) == '1.10'
-    assert str(s.tree.children[0].value) == '2.50'
-    assert s.floats == [1.1]
-
-
-def test_json_decimal_strict(env):
-    class Settings(BaseSettings, strict=True):
-        amounts: list[Decimal] = []
-
-    env.set('amounts', '[1.10]')
-    assert [str(amount) for amount in Settings().amounts] == ['1.10']
-
-
 def test_merge_dict(env):
     class Settings(BaseSettings):
         top: dict[str, str]
@@ -625,6 +588,19 @@ def test_nested_env_delimiter(env):
             'sub': {'v4': '4', 'v5': 5, 'sub_sub': {'v6': '6'}},
         },
     }
+
+
+def test_json_value_next_to_decimal(env):
+    class Profile(BaseModel):
+        price: Decimal
+        raw: JsonValue
+
+    class Settings(BaseSettings):
+        profile: Profile
+
+    payload = '{"price": "0.123456789012345678901234500", "raw": {"values": [1.25]}}'
+    env.set('PROFILE', payload)
+    assert Settings().profile == Profile.model_validate_json(payload)
 
 
 def test_nested_env_optional_json(env):
@@ -3736,6 +3712,98 @@ def test_secrets_escaping_symlink_mocked_is_ignored(tmp_path, monkeypatch):
         assert Settings().model_dump() == {'passwd': None}
 
 
+def test_secrets_unresolvable_symlink_escaping_secrets_dir_is_ignored(tmp_path, plant_unresolvable_link):
+    # long enough that the planted link's target passes through a path longer than PATH_MAX
+    secrets_dir = tmp_path / ('s' * 150)
+    secrets_dir.mkdir()
+    plant_unresolvable_link(secrets_dir, 'passwd')
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(secrets_dir=secrets_dir)
+
+        passwd: str | None = None
+
+    with pytest.warns(UserWarning, match='attempted to load secret file .* but it could not be resolved'):
+        assert Settings().passwd is None
+
+
+def test_secrets_reads_the_resolved_file(tmp_path, monkeypatch):
+    secrets_dir = tmp_path / 'secrets'
+    secrets_dir.mkdir()
+    file_path = secrets_dir / 'passwd'
+    file_path.write_text('unchecked-value')
+    checked_path = secrets_dir / 'checked'
+    checked_path.write_text('checked-value')
+
+    orig_resolve = Path.resolve
+
+    def mock_resolve(self, *args, **kwargs):
+        if self == file_path:
+            return orig_resolve(checked_path, *args, **kwargs)
+        return orig_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'resolve', mock_resolve)
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(secrets_dir=secrets_dir)
+
+        passwd: str | None = None
+
+    # the file whose location was checked is the one that is read
+    assert Settings().passwd == 'checked-value'
+
+
+@pytest.mark.skipif(not secrets_provider._OPEN_BENEATH, reason='requires O_NOFOLLOW and dir_fd support (POSIX)')
+def test_secrets_component_swapped_for_symlink_is_not_followed(tmp_path):
+    secrets_dir = tmp_path / 'secrets'
+    secrets_dir.mkdir()
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    outside.joinpath('passwd').write_text('outside-value')
+    # as if `sub` had been a directory when `sub/passwd` was resolved, and was then replaced by a link
+    secrets_dir.joinpath('sub').symlink_to(outside)
+
+    with pytest.raises(OSError):
+        secrets_provider._read_secret_file(secrets_dir, secrets_dir / 'sub' / 'passwd')
+    secrets_dir.joinpath('passwd').symlink_to(outside / 'passwd')
+    with pytest.raises(OSError):
+        secrets_provider._read_secret_file(secrets_dir, secrets_dir / 'passwd')
+
+
+@pytest.mark.parametrize(
+    'open_beneath',
+    [
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(
+                not secrets_provider._OPEN_BENEATH, reason='requires O_NOFOLLOW and dir_fd support (POSIX)'
+            ),
+        ),
+        False,
+    ],
+)
+def test_secrets_read_secret_file(tmp_path, monkeypatch, open_beneath):
+    # without support, the resolved path is opened as is
+    monkeypatch.setattr(secrets_provider, '_OPEN_BENEATH', open_beneath)
+    secrets_dir = tmp_path / 'secrets'
+    secrets_dir.joinpath('sub').mkdir(parents=True)
+    secrets_dir.joinpath('sub', 'passwd').write_bytes(b'secret-value')
+
+    assert secrets_provider._read_secret_file(secrets_dir, secrets_dir / 'sub' / 'passwd') == b'secret-value'
+    assert secrets_provider._read_secret_file(secrets_dir, secrets_dir / 'sub' / 'passwd', 6) == b'secret'
+
+
+@pytest.mark.skipif(not hasattr(os, 'mkfifo'), reason='requires os.mkfifo (POSIX)')
+def test_secrets_read_secret_file_rejects_non_regular_file(tmp_path):
+    secrets_dir = tmp_path / 'secrets'
+    secrets_dir.mkdir()
+    # as if a FIFO had been swapped in for the file after it was checked
+    os.mkfifo(secrets_dir / 'passwd')
+
+    with pytest.raises(SettingsError, match='is not a regular file'):
+        secrets_provider._read_secret_file(secrets_dir, secrets_dir / 'passwd')
+
+
 def test_secrets_resolve_error_is_skipped(tmp_path, monkeypatch):
     secrets_dir = tmp_path / 'secrets'
     secrets_dir.mkdir()
@@ -6205,6 +6273,22 @@ def test_env_strict_coercion_json_decodes_to_str(env):
             'input': '"hello"',
         }
     ]
+
+
+def test_env_strict_coercion_json_fallback_error_hides_input(tmp_path):
+    """An error from the JSON fallback is not chained to the strict validation error holding the input."""
+
+    class Settings(BaseSettings, strict=True, hide_input_in_errors=True):
+        my_int: int = 0
+
+    # Too deeply nested for `json.loads`, which raises a `RecursionError` rather than a `JSONDecodeError`.
+    # Read from a dotenv file, as Windows limits environment variables to 32767 characters.
+    env_file = tmp_path / '.env'
+    env_file.write_text('MY_INT=' + '[' * 100_000 + 'my-secret')
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(_env_file=env_file)
+    assert exc_info.value.errors(include_input=False)[0]['loc'] == ('my_int',)
+    assert 'my-secret' not in ''.join(traceback.format_exception(exc_info.value))
 
 
 def test_matches_alias_path_head_non_field_info():

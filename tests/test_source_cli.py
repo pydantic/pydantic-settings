@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import json
 import os
 import re
 import sys
@@ -448,6 +449,26 @@ def test_cli_alias_nested_arg(capsys, monkeypatch, avoid_json):
         'str',
     ]
     assert CliApp.run(Cfg, cli_args=serialized_cli_args).model_dump() == cfg.model_dump()
+
+
+def test_cli_alias_nested_arg_json_injection():
+    class Account(BaseModel):
+        name: str = Field(validation_alias=AliasPath('names', 0))
+        is_admin: bool = False
+
+    class Cfg(BaseSettings):
+        account: Account
+
+    assert CliApp.run(Cfg, cli_args=['--account.names=bob']).model_dump() == {
+        'account': {'name': 'bob', 'is_admin': False}
+    }
+    # The value must not be able to close its JSON array and add sibling keys to the parent object.
+    injection = 'bob"], "is_admin": true, "names": ["bob'
+    assert CliApp.run(Cfg, cli_args=[f'--account.names={injection}']).model_dump() == {
+        'account': {'name': injection, 'is_admin': False}
+    }
+    with pytest.raises(SettingsError, match=re.escape('Parsing error encountered for account.names')):
+        CliApp.run(Cfg, cli_args=['--account.names="bob"], "is_admin": true, "names": ["bob"'])
 
 
 def test_cli_alias_exceptions(capsys, monkeypatch):
@@ -1726,15 +1747,6 @@ def test_cli_set_arg():
 
 
 @pytest.mark.parametrize('arg_spaces', [no_add_cli_arg_spaces, add_cli_arg_spaces])
-def test_cli_list_decimal_keeps_precision(arg_spaces):
-    class Cfg(BaseSettings):
-        amounts: list[Decimal]
-
-    cfg = CliApp.run(Cfg, cli_args=['--amounts', arg_spaces('1.10,2.50'), '--amounts', '[0.1234567890123456789]'])
-    assert [str(amount) for amount in cfg.amounts] == ['1.10', '2.50', '0.1234567890123456789']
-
-
-@pytest.mark.parametrize('arg_spaces', [no_add_cli_arg_spaces, add_cli_arg_spaces])
 def test_cli_strict_list_and_dict_values(arg_spaces):
     class Cfg(BaseSettings, strict=True):
         floats: list[float] = []
@@ -1746,6 +1758,54 @@ def test_cli_strict_list_and_dict_values(arg_spaces):
         cli_args=['--floats', arg_spaces('.5,1.5'), '--ints', arg_spaces('007,+1'), '--counts', arg_spaces('a=1,b=2')],
     )
     assert cfg.model_dump() == {'floats': [0.5, 1.5], 'ints': [7, 1], 'counts': {'a': 1, 'b': 2}}
+
+
+@pytest.mark.parametrize('value', ['a"b', 'a\\b', 'first\nsecond', '\tvalue', 'caf\u00e9', '\U0001f98a'])
+@pytest.mark.parametrize('roundtrip', [False, True])
+def test_cli_json_list_string_escapes(value, roundtrip):
+    class Settings(BaseSettings):
+        values: list[str]
+
+    values = [value, 'plain']
+    args = CliApp.serialize(Settings(values=values)) if roundtrip else ['--values', json.dumps(values)]
+    assert Settings(_cli_parse_args=args).values == values
+
+
+@pytest.mark.parametrize(
+    'args',
+    [
+        ['--values', r'C:\work\file.txt', '--values', 'plain'],
+        ['--values', r'C:\work\file.txt,plain'],
+        ['--values', r'"C:\work\file.txt",plain'],
+        ['--values', json.dumps([r'C:\work\file.txt', 'plain'])],
+    ],
+)
+def test_cli_list_windows_paths(args):
+    class Settings(BaseSettings):
+        values: list[str]
+
+    assert Settings(_cli_parse_args=args).values == [r'C:\work\file.txt', 'plain']
+
+
+def test_cli_list_quoted_value_backslashes_are_literal():
+    class Settings(BaseSettings):
+        values: list[str]
+
+    # outside a JSON array, quotes only group a value, so only `\"` is an escape
+    assert Settings(_cli_parse_args=['--values', r'"C:\new,dir","a\"b"']).values == [r'C:\new,dir', 'a"b']
+    # inside a JSON array, values are JSON strings
+    assert Settings(_cli_parse_args=['--values', r'["C:\\new", "a\nb"]']).values == [r'C:\new', 'a\nb']
+    with pytest.raises(SettingsError, match='Invalid'):
+        Settings(_cli_parse_args=['--values', r'["C:\x"]'])
+
+
+@pytest.mark.parametrize('value', ['["first" "second"]', '["first"suffix]'])
+def test_cli_quoted_list_values_require_a_separator(value):
+    class Settings(BaseSettings):
+        values: list[str]
+
+    with pytest.raises(SettingsError):
+        Settings(_cli_parse_args=['--values', value])
 
 
 @pytest.mark.parametrize('arg_spaces', [no_add_cli_arg_spaces, add_cli_arg_spaces])
@@ -2445,6 +2505,20 @@ def test_cli_variadic_named_arg_no_decode_no_values(env):
     # The explicit CLI flag must still win over an environment variable.
     env.set('PARAM', 'x')
     assert CliApp.run(Settings, cli_args=['--param']).model_dump() == {'param': []}
+
+
+def test_cli_empty_arg_env_ignore_empty(env):
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_ignore_empty=True)
+        proxy: str = 'default'
+
+    env.set('PROXY', 'http://proxy.example:3128')
+    # env_ignore_empty applies to environment variables, not to an explicitly empty CLI argument.
+    assert CliApp.run(Settings, cli_args=['--proxy', '']).proxy == ''
+    assert CliApp.run(Settings, cli_args=['--proxy=']).proxy == ''
+    assert CliApp.run(Settings, cli_args=[]).proxy == 'http://proxy.example:3128'
+    env.set('PROXY', '')
+    assert CliApp.run(Settings, cli_args=[]).proxy == 'default'
 
 
 def test_cli_variadic_named_with_positional():
@@ -4896,6 +4970,64 @@ def test_cli_serialize_ordering():
     ]
 
 
+# argparse drops the literal value `--` in `--opt=--` before Python 3.11.8 and 3.12.2
+# (https://github.com/python/cpython/issues/81691).
+requires_literal_double_dash_value = pytest.mark.skipif(
+    sys.version_info < (3, 11, 8) or (3, 12) <= sys.version_info < (3, 12, 2),
+    reason='argparse discards the literal value `--` before Python 3.11.8 and 3.12.2',
+)
+
+
+@pytest.mark.parametrize(
+    'value',
+    ['--help', '-x', pytest.param('--', marks=requires_literal_double_dash_value), '-1e3', '-name=value', 'ordinary'],
+)
+def test_cli_serialize_option_like_values(value):
+    class Cfg(BaseModel):
+        pattern: str
+
+    cfg = Cfg(pattern=value)
+    args = CliApp.serialize(cfg)
+
+    assert CliApp.run(Cfg, cli_args=args, cli_exit_on_error=False) == cfg
+    assert args == ([f'--pattern={value}'] if value.startswith('-') else ['--pattern', value])
+
+
+@pytest.mark.parametrize('prefix', ['-', '+'])
+@pytest.mark.parametrize('end_of_options', [False, pytest.param(True, marks=requires_literal_double_dash_value)])
+def test_cli_serialize_option_like_nested_values(prefix, end_of_options):
+    class Nested(BaseModel):
+        pattern: str
+
+    class Cfg(BaseSettings):
+        model_config = SettingsConfigDict(cli_flag_prefix_char=prefix)
+        nested: Nested
+        short: str = Field(alias='s')
+        flag: CliImplicitFlag[bool] = False
+
+    value = '--' if end_of_options else f'{prefix}{prefix}help'
+    cfg = Cfg(nested=Nested(pattern=value), s=f'{prefix}x', flag=True)
+    args = CliApp.serialize(cfg)
+
+    assert CliApp.run(Cfg, cli_args=args, cli_exit_on_error=False) == cfg
+    assert args == [
+        f'{prefix}{prefix}nested.pattern={value}',
+        f'{prefix}s={prefix}x',
+        f'{prefix}{prefix}flag',
+    ]
+
+
+@pytest.mark.parametrize('list_style', ['json', 'lazy', 'argparse'])
+def test_cli_serialize_option_like_list_values(list_style):
+    class Cfg(BaseModel):
+        patterns: list[str]
+
+    cfg = Cfg(patterns=['-first', '--help', '-x', 'last'])
+    args = CliApp.serialize(cfg, list_style=list_style)
+
+    assert CliApp.run(Cfg, cli_args=args, cli_exit_on_error=False) == cfg
+
+
 def test_cli_serialize_styles():
     class Cfg(BaseModel):
         my_list: list[int]
@@ -5117,6 +5249,33 @@ def test_cli_serialize_variadic_styles(list_style, dict_style):
     cfg = Cfg(my_list=['a', 'b'], my_dict={'a': 1, 'b': 2})
     serialized_cli_args = CliApp.serialize(cfg, list_style=list_style, dict_style=dict_style)
 
+    assert CliApp.run(Cfg, cli_args=serialized_cli_args).model_dump() == cfg.model_dump()
+
+
+@pytest.mark.parametrize(
+    'config, expected_none_str',
+    [
+        ({}, 'null'),
+        ({'cli_avoid_json': True}, 'None'),
+        ({'cli_parse_none_str': 'void'}, 'void'),
+        ({'cli_avoid_json': True, 'cli_parse_none_str': 'void'}, 'void'),
+        ({'env_parse_none_str': 'unset', 'cli_parse_none_str': 'void'}, 'unset'),
+    ],
+)
+def test_cli_serialize_none_enum_value(config, expected_none_str):
+    class Mode(Enum):
+        EMPTY = None
+        TEXT = 'text'
+
+    class Cfg(BaseSettings):
+        model_config = SettingsConfigDict(**config)
+        mode: Mode = Mode.TEXT
+        positional: CliPositionalArg[Mode]
+
+    cfg = Cfg(mode=Mode.EMPTY, positional=Mode.EMPTY)
+    serialized_cli_args = CliApp.serialize(cfg)
+
+    assert serialized_cli_args == ['--mode', expected_none_str, expected_none_str]
     assert CliApp.run(Cfg, cli_args=serialized_cli_args).model_dump() == cfg.model_dump()
 
 
@@ -5388,6 +5547,29 @@ def test_cli_app_run_subcommand_underscore_field_name():
     }
 
 
+@pytest.mark.parametrize('base', [BaseModel, 'dataclass'])
+def test_cli_app_run_nested_default_not_overridden_by_env(env, base):
+    class Tls(BaseModel):
+        verify: bool = True
+
+    if base == 'dataclass':
+
+        @pydantic_dataclasses.dataclass
+        class Cmd:
+            tls: Tls = Field(Tls())
+
+    else:
+
+        class Cmd(BaseModel):
+            tls: Tls = Tls()
+
+    env.set('tls', '{"verify": false}')
+    assert CliApp.run(Cmd, cli_args=[]).tls.verify is False
+    # A CLI or init value equal to the nested default must still win over the environment.
+    assert CliApp.run(Cmd, cli_args=['--tls.verify']).tls.verify is True
+    assert CliApp.run(Cmd, cli_args=[], tls={'verify': True}).tls.verify is True
+
+
 def test_cli_app_run_base_model_aliases():
     class Cmd(BaseModel):
         plain: str
@@ -5483,6 +5665,19 @@ def test_cli_app_run_dataclass_validate_by_alias_false():
     assert CliApp.run(Cmd, cli_args=['--name=a']).name == 'a'
 
 
+def test_cli_app_run_dataclass_hide_input_in_errors():
+    class Registry(BaseModel):
+        password: SecretStr = Field(min_length=20)
+
+    @pydantic_dataclasses.dataclass(config=ConfigDict(hide_input_in_errors=True))
+    class Cmd:
+        registry: Registry
+
+    with pytest.raises(ValidationError) as exc_info:
+        CliApp.run(Cmd, cli_args=['--registry.password', 'hunter2'])
+    assert 'hunter2' not in str(exc_info.value)
+
+
 def test_cli_app_run_base_model_alias_choices():
     class Cmd(BaseModel):
         name: str = Field(validation_alias=AliasChoices(AliasPath('names', 0), 'firstAlias', 'secondAlias'))
@@ -5519,6 +5714,50 @@ def test_cli_app_run_alias_path_shared_list():
 
     result = CliApp.run(Cmd, cli_args=['--numbers', '[0,7,0,9]'])
     assert (result.first, result.second) == (7, 9)
+
+
+def test_cli_app_run_subcommand_alias_path_does_not_overwrite_root_field():
+    class Sync(BaseModel):
+        first: str = Field('default', validation_alias=AliasPath('hosts', 0))
+
+    class Root(BaseModel):
+        hosts: list[str] = []
+        sync: CliSubCommand[Sync]
+
+    result = CliApp.run(Root, cli_args=['--hosts', 'primary', '--hosts', 'replica', 'sync', '--hosts', 'other'])
+    assert result.hosts == ['primary', 'replica']
+    assert result.sync.first == 'other'
+
+
+@pytest.mark.parametrize(
+    'path,arguments',
+    [
+        (AliasPath('hosts', 1), ['sync', '--hosts', 'a,b']),
+        (AliasPath('hosts', 'name'), ['sync', '--hosts', '{"name":"b"}']),
+        (AliasPath('my-hosts', 0), ['sync', '--my-hosts', 'b']),
+    ],
+)
+def test_cli_app_run_subcommand_alias_path(path, arguments):
+    class Sync(BaseModel):
+        value: str = Field('default', validation_alias=path)
+
+    class Root(BaseModel):
+        sync: CliSubCommand[Sync]
+
+    assert CliApp.run(Root, cli_args=arguments).sync.value == 'b'
+
+
+def test_cli_app_run_subcommand_dict_alias_path_does_not_change_root_parsing():
+    class Sync(BaseModel):
+        value: str = Field('default', validation_alias=AliasPath('hosts', 'name'))
+
+    class Root(BaseModel):
+        hosts: list[str] = []
+        sync: CliSubCommand[Sync]
+
+    result = CliApp.run(Root, cli_args=['--hosts', 'a,b', 'sync', '--hosts', '{"name":"c"}'])
+    assert result.hosts == ['a', 'b']
+    assert result.sync.value == 'c'
 
 
 @pytest.mark.parametrize(

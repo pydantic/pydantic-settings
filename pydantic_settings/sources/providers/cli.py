@@ -510,6 +510,8 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             env_parse_enums=True,
             env_prefix=self.cli_prefix,
             case_sensitive=case_sensitive,
+            # An explicitly empty CLI argument is a value, not an unset one.
+            env_ignore_empty=False,
             env_nested_max_split=0,
             _init_state=_init_state,
         )
@@ -655,7 +657,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         if selected_subcommands:
             last_selected_subcommand = max(selected_subcommands, key=len)
             if not any(field_name for field_name in parsed_args if f'{last_selected_subcommand}.' in field_name):
-                parsed_args[last_selected_subcommand] = '{}'
+                parsed_args.setdefault(last_selected_subcommand, '{}')
         else:
             last_selected_subcommand = ''
 
@@ -742,7 +744,14 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         if arg.is_alias_path_only and arg.arg_prefix.endswith('.'):
             del parsed_args[field_name]
             nested_dest = arg.arg_prefix[:-1]
-            nested_val = f'"{arg.preferred_alias}": {self._merge_parsed_list(val, field_name)}'
+            merged_val = self._merge_parsed_list(val, field_name)
+            try:
+                # Only splice in one complete JSON value, so it cannot close itself early and inject sibling keys
+                # into the parent object. The original text is kept to preserve number precision.
+                json.loads(merged_val)
+            except ValueError as e:
+                raise SettingsError(f'Parsing error encountered for {field_name}: {e}') from e
+            nested_val = f'{json.dumps(arg.preferred_alias)}: {merged_val}'
             parsed_args[nested_dest] = (
                 f'{{{nested_val}}}'
                 if nested_dest not in parsed_args
@@ -785,7 +794,6 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             elif is_use_decode != is_decode:
                 raise SettingsError('Mixing Decode and NoDecode across different AliasPath fields is not allowed')
             if is_use_decode:
-                item = item.replace('\\', '\\\\')
                 unquoted_item = item[1:-1] if item.startswith('"') and item.endswith('"') else item
                 if _JSON_NUMBER.fullmatch(unquoted_item):
                     item = f'"{unquoted_item}"' if is_num_type_str else unquoted_item
@@ -807,7 +815,8 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     break
                 val = val.strip()
                 is_empty_array = False
-                if val.startswith('[') and val.endswith(']'):
+                is_json_array = val.startswith('[') and val.endswith(']')
+                if is_json_array:
                     val = val[1:-1].strip()
                     is_empty_array = not val
                 while val:
@@ -819,13 +828,19 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                         if val.startswith(('{', '[')):
                             val = self._consume_object_or_array(val, merged_list)
                         else:
+                            cli_arg = self._parser_map.get(field_name, {}).get(len(merged_list))
+                            decode = cli_arg is None or not cli_arg.is_no_decode
                             try:
-                                val = self._consume_string_or_number(val, merged_list, merge_type)
+                                val = self._consume_string_or_number(
+                                    val, merged_list, merge_type, decode, is_json_array
+                                )
                             except ValueError:
                                 if merge_type is inferred_type:
                                     raise
                                 merge_type = inferred_type
-                                val = self._consume_string_or_number(val, merged_list, merge_type)
+                                val = self._consume_string_or_number(
+                                    val, merged_list, merge_type, decode, is_json_array
+                                )
                         is_last_consumed_a_value = True
                 if not is_last_consumed_a_value and not is_empty_array:
                     # An explicitly empty array contributes no items, unlike a missing value.
@@ -865,7 +880,16 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     return item[consumed + 1 :]
         raise SettingsError(f'Missing end delimiter "{close_delim}"')
 
-    def _consume_string_or_number(self, item: str, merged_list: list[str], merge_type: type[Any] | None) -> str:
+    def _consume_string_or_number(
+        self, item: str, merged_list: list[str], merge_type: type[Any] | None, decode: bool, is_json_array: bool
+    ) -> str:
+        if decode and is_json_array and merge_type is list and item.startswith('"'):
+            # Inside a JSON array, a quoted value is a JSON string, so its escapes (`\"`, `\n`, `\u00e9`) are decoded.
+            _, consumed = json.JSONDecoder().raw_decode(item)
+            if item[consumed:].strip() and not item[consumed:].lstrip().startswith(','):
+                raise SettingsError('Expected a comma after a quoted list value')
+            merged_list.append(item[:consumed])
+            return item[consumed:]
         consumed = 0 if merge_type is not str else len(item)
         is_find_end_quote = False
         while consumed < len(item):
@@ -881,8 +905,12 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             if not _JSON_NUMBER.fullmatch(val_string):
                 if val_string == self.cli_parse_none_str:
                     val_string = 'null'
-                if val_string not in ('true', 'false', 'null') and not val_string.startswith('"'):
-                    val_string = f'"{val_string}"'
+                if decode and merge_type is list and len(val_string) > 1 and val_string[0] == val_string[-1] == '"':
+                    # Outside a JSON array, quotes only group a value (e.g. one with a comma), so its backslashes are
+                    # literal, as in a Windows path like `"C:\temp"`, apart from `\"` for a quote.
+                    val_string = json.dumps(val_string[1:-1].replace('\\"', '"'))
+                elif val_string not in ('true', 'false', 'null') and not val_string.startswith('"'):
+                    val_string = json.dumps(val_string) if decode else f'"{val_string}"'
             merged_list.append(val_string)
         else:
             key, val = (kv for kv in val_string.split('=', 1))
@@ -1578,21 +1606,23 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             if group is not None:
                 context = self._add_group(parser, **group) if isinstance(group, dict) else group
             for name, index in alias_path_args.items():
+                dest = f'{arg_prefix}{name}'
                 arg_name = (
-                    f'{arg_prefix}{name}'
+                    dest
                     if subcommand_prefix == self.env_prefix
                     else f'{arg_prefix.replace(subcommand_prefix, "", 1)}{name}'
                 )
                 kwargs: dict[str, Any] = {}
+                kwargs['dest'] = dest
                 kwargs['default'] = CLI_SUPPRESS
                 kwargs['help'] = 'pydantic alias path'
                 kwargs['action'] = 'append'
                 kwargs['metavar'] = 'list'
                 if index is None:
                     kwargs['metavar'] = 'dict'
-                    self._cli_dict_args[arg_name] = dict
+                    self._cli_dict_args[dest] = dict
                 args = [f'{self._cli_flag_prefix}{arg_name}']
-                for arg in self._parser_map[arg_name].values():
+                for arg in self._parser_map[dest].values():
                     arg.args, arg.kwargs = args, kwargs
                 self._add_argument(context, *args, **kwargs)
                 added_args.append(arg_name)
@@ -1785,12 +1815,12 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         return alias_path_only_defaults[arg_name]
 
     def _serialize_value(self, value: Any) -> str:
-        if value is None:
-            return self.cli_parse_none_str
         # Write enum members by value, and convert container items such as enum members,
         # dates or decimals to JSON-compatible values, so the CLI parser can read them back.
         if isinstance(value, Enum):
             value = value.value
+        if value is None:
+            return self.cli_parse_none_str
         if isinstance(value, (Mapping, Sequence, AbstractSet)) and not isinstance(value, (str, bytes, bytearray)):
             return json.dumps(to_jsonable_python(value))
         return str(value)
@@ -1831,6 +1861,19 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         # also keeps them after the known args of this level, so an unknown positional cannot be consumed as a known
         # one, and an end-of-options marker cannot swallow a known arg that follows it.
         return known + serialized_args['unknown'] + serialized_args['subcommand']
+
+    def _serialize_optional_arg(
+        self, arg: _CliArg, arg_name: str, value: str | list[Any] | dict[str, Any]
+    ) -> list[str | list[Any] | dict[str, Any]]:
+        if arg.kwargs.get('action') in (BooleanOptionalAction, 'store_true', 'store_false'):
+            return [arg_name]
+        if (
+            arg.kwargs.get('nargs') not in ('*', '+')
+            and isinstance(value, str)
+            and (value == '--' or value.startswith(self.cli_flag_prefix_char))
+        ):
+            return [f'{arg_name}={value}']
+        return [arg_name, value]
 
     def _serialized_args(
         self,
@@ -1913,10 +1956,8 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                 )
             ):
                 if index == 0 or arg.kwargs.get('nargs') not in ('*', '+'):
-                    optional_args.append(f'{flag_chars}{arg_name}')
-
-                # If implicit bool flag, do not add a value
-                if arg.kwargs.get('action') not in (BooleanOptionalAction, 'store_true', 'store_false'):
+                    optional_args += self._serialize_optional_arg(arg, f'{flag_chars}{arg_name}', coerced_value)
+                else:
                     optional_args.append(coerced_value)
 
         return {
