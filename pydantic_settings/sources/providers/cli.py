@@ -1786,16 +1786,60 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         _help = field_info.description or ''
         return _help == CLI_SUPPRESS or CLI_SUPPRESS in field_info.metadata
 
-    def _update_alias_path_only_default(
-        self, arg_name: str, value: Any, field_info: FieldInfo, alias_path_only_defaults: dict[str, Any]
-    ) -> list[Any] | dict[str, Any]:
-        alias_path: AliasPath = next(
-            alias if isinstance(alias, AliasPath) else cast(AliasPath, alias.choices[0])
-            for alias in (field_info.alias, field_info.validation_alias)
-            if isinstance(alias, (AliasPath, AliasChoices))
+    @staticmethod
+    def _mapping_alias_descendant_matches(existing: Any, tail: tuple[str | int, ...], proposed: Any) -> bool:
+        for key in tail:
+            if not isinstance(existing, dict) or key not in existing:
+                return False
+            existing = existing[key]
+        return json.dumps(existing, sort_keys=True) == json.dumps(proposed, sort_keys=True)
+
+    def _mapping_alias_subtree_matches(
+        self,
+        existing: Any,
+        proposed: Any,
+        path: tuple[str | int, ...],
+        mapping_paths: dict[tuple[str | int, ...], bool],
+    ) -> bool:
+        # List-index alias paths can also have populated a key outside the mapping tracker.
+        if mapping_paths.get(path, True):
+            return json.dumps(existing, sort_keys=True) == json.dumps(proposed, sort_keys=True)
+        # This mapping was built for prior descendants; a proposed owning field must contain them all.
+        return isinstance(proposed, dict) and all(
+            key in proposed and self._mapping_alias_subtree_matches(value, proposed[key], (*path, key), mapping_paths)
+            for key, value in existing.items()
         )
 
-        alias_nested_paths: list[str] = alias_path.path[1:-1]  # type: ignore
+    def _update_alias_path_only_default(
+        self,
+        arg_name: str,
+        value: Any,
+        alias_path: AliasPath,
+        mapping_alias: bool,
+        alias_path_only_defaults: dict[str, Any],
+        mapping_paths: dict[tuple[str | int, ...], bool],
+    ) -> list[Any] | dict[str, Any]:
+        if mapping_alias:
+            root = alias_path_only_defaults.setdefault(arg_name, {})
+            parent = root
+            path = (arg_name, *alias_path.path[1:])
+            # The mapping is already the JSON argument, so the leaf keeps its JSON type.
+            leaf = to_jsonable_python(value)
+            for index, key in enumerate(path[1:-1], start=1):
+                if mapping_paths.setdefault(path[: index + 1], False):
+                    # A field already owns the ancestor. A compatible descendant needs no further writes.
+                    if self._mapping_alias_descendant_matches(parent[key], path[index + 1 :], leaf):
+                        return root
+                    raise SettingsError(f'Conflicting CLI alias paths for {arg_name!r}')
+                parent = parent.setdefault(key, {})
+            key = path[-1]
+            if key in parent and not self._mapping_alias_subtree_matches(parent[key], leaf, path, mapping_paths):
+                raise SettingsError(f'Conflicting CLI alias paths for {arg_name!r}')
+            mapping_paths[path] = True
+            parent[key] = leaf
+            return root
+
+        alias_nested_paths = cast(list[str], alias_path.path[1:-1])
         if not alias_nested_paths:
             alias_path_only_defaults.setdefault(arg_name, [])
             alias_default = alias_path_only_defaults[arg_name]
@@ -1811,7 +1855,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
 
         alias_path_index = cast(int, alias_path.path[-1])
         alias_default.extend([''] * max(alias_path_index + 1 - len(alias_default), 0))
-        alias_default[alias_path_index] = value
+        alias_default[alias_path_index] = self._serialize_value(value)
         return alias_path_only_defaults[arg_name]
 
     def _serialize_value(self, value: Any) -> str:
@@ -1824,6 +1868,35 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         if isinstance(value, (Mapping, Sequence, AbstractSet)) and not isinstance(value, (str, bytes, bytearray)):
             return json.dumps(to_jsonable_python(value))
         return str(value)
+
+    def _serialize_option(
+        self,
+        arg: _CliArg,
+        model_value: Any,
+        alias_path_only_defaults: dict[str, Any],
+        mapping_paths: dict[tuple[str | int, ...], bool],
+    ) -> tuple[str, str, str | list[Any] | dict[str, Any]]:
+        alias_path: AliasPath | None = None
+        mapping_alias = False
+        name_arg = arg
+        if arg.is_alias_path_only:
+            alias = arg.field_info.validation_alias
+            alias_path = cast(AliasPath, alias.choices[0] if isinstance(alias, AliasChoices) else alias)
+            tail = alias_path.path[1:]
+            mapping_alias = bool(tail) and all(isinstance(key, str) for key in tail)
+            if mapping_alias:
+                # Shared mappings have one registered option. Earlier fields may still hold an unregistered copy.
+                name_arg = self._parser_map[f'{arg.arg_prefix}{arg.preferred_alias}'][None]
+
+        matched = re.match(r'(-*)(.+)', name_arg.preferred_arg_name)
+        flag_chars, arg_name = matched.groups() if matched else ('', '')
+        if alias_path is None:
+            return flag_chars, arg_name, self._serialize_value(model_value)
+        # Keep the carrier until all fields have populated the shared alias path.
+        container = self._update_alias_path_only_default(
+            arg_name, model_value, alias_path, mapping_alias, alias_path_only_defaults, mapping_paths
+        )
+        return flag_chars, arg_name, container
 
     def _coerce_value_styles(
         self,
@@ -1884,6 +1957,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         _is_submodel: bool = False,
     ) -> dict[str, list[str]]:
         alias_path_only_defaults: dict[str, Any] = {}
+        mapping_paths: dict[tuple[str | int, ...], bool] = {}
         optional_args: list[str | list[Any] | dict[str, Any]] = []
         positional_args: list[str | list[Any] | dict[str, Any]] = []
         subcommand_args: list[str] = []
@@ -1928,15 +2002,9 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                 unknown_args += sub_args['unknown']
                 continue
 
-            matched = re.match(r'(-*)(.+)', arg.preferred_arg_name)
-            flag_chars, arg_name = matched.groups() if matched else ('', '')
-            value: str | list[Any] | dict[str, Any] = self._serialize_value(model_default)
-
-            if arg.is_alias_path_only:
-                # For alias path only, we won't know the complete value until we've finished parsing the entire class. In
-                # this case, insert value as a non-string reference pointing to the relevant alias_path_only_defaults
-                # entry and convert into completed string value later.
-                value = self._update_alias_path_only_default(arg_name, value, field_info, alias_path_only_defaults)
+            flag_chars, arg_name, value = self._serialize_option(
+                arg, model_default, alias_path_only_defaults, mapping_paths
+            )
 
             if _CliPositionalArg in field_info.metadata:
                 if isinstance(model_default, list) and (model_default or arg.is_no_decode):
