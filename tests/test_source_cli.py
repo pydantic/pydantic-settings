@@ -4885,6 +4885,108 @@ def test_cli_app_with_separate_parser(monkeypatch):
     assert parsed_args.str_list == ['abc']
 
 
+@pytest.mark.parametrize('default_kind', ['optional', 'instance', 'factory'])
+def test_cli_serialize_nested_parent_defaults(default_kind):
+    class Connection(BaseModel):
+        host: str = 'localhost'
+        port: int = 5432
+
+    if default_kind == 'optional':
+
+        class Cfg(BaseModel):
+            db: Connection | None = None
+    elif default_kind == 'instance':
+
+        class Cfg(BaseModel):
+            db: Connection = Connection(host='prod', port=1234)
+    else:
+
+        class Cfg(BaseModel):
+            db: Connection = Field(default_factory=lambda: Connection(host='prod', port=1234))
+
+    for connection in (Connection(), Connection(port=5433), Connection(host='other', port=1234)):
+        cfg = Cfg(db=connection)
+        assert CliApp.run(Cfg, cli_args=CliApp.serialize(cfg)) == cfg
+
+
+def test_cli_serialize_required_nested_model_with_only_defaults():
+    class Connection(BaseModel):
+        host: str = 'localhost'
+
+    class Cfg(BaseSettings, cli_flag_prefix_char='+', cli_kebab_case=True):
+        db: Connection = Field(alias='database_config')
+
+    cfg = Cfg(database_config=Connection())
+    args = CliApp.serialize(cfg)
+    assert args == ['++database-config', '{}']
+    assert CliApp.run(Cfg, cli_args=args) == cfg
+
+
+@pytest.mark.parametrize('implicit', [False, True])
+def test_cli_serialize_default_valued_nested_toggle_flags(implicit):
+    flag = bool if implicit else CliToggleFlag[bool]
+
+    class Connection(BaseModel):
+        tls: flag = Field(False, validation_alias='TLS', serialization_alias='tls_enabled')
+        verify: flag = True
+        metrics: flag = True
+        host: str = 'localhost'
+
+    class Cfg(
+        BaseSettings, cli_implicit_flags='toggle' if implicit else False, nested_model_default_partial_update=True
+    ):
+        db: Connection = Connection(TLS=True, verify=False)
+
+    cfg = Cfg(db=Connection(host='example.net', metrics=False))
+    assert CliApp.run(Cfg, cli_args=CliApp.serialize(cfg)) == cfg
+
+
+@pytest.mark.parametrize(
+    'path,payload',
+    [
+        ((0,), ['example']),
+        (('token',), {'token': 'example'}),
+        (('tokens', 1, 'value'), {'tokens': ['', {'value': 'example'}]}),
+        ((-1, 'value'), [{'value': 'example'}]),
+    ],
+)
+def test_cli_serialize_nested_mutually_exclusive_options(path, payload):
+    class Credentials(CliMutuallyExclusiveGroup):
+        api_token: str | None = Field(None, validation_alias=AliasPath('auth', *path))
+        api_key: str | None = None
+
+    class Cfg(BaseModel):
+        choice: Credentials = Field(default_factory=lambda: Credentials(api_key='previous'))
+
+    cfg = Cfg(choice=Credentials(auth=payload))
+    assert CliApp.run(Cfg, cli_args=CliApp.serialize(cfg), cli_exit_on_error=False) == cfg
+
+
+def test_cli_serialize_nested_mutually_exclusive_options_with_shared_alias_path():
+    class Credentials(CliMutuallyExclusiveGroup):
+        api_token: str | None = Field(None, validation_alias=AliasPath('auth', 'keys', 0, 'token'))
+        api_key: str | None = Field(None, validation_alias=AliasPath('auth', 'keys', 0, 'key'))
+
+    class Cfg(BaseModel):
+        choice: Credentials = Field(default_factory=lambda: Credentials(auth={'keys': [{'key': 'previous'}]}))
+
+    cfg = Cfg(choice=Credentials(auth={'keys': [{'token': 'example'}]}))
+    assert CliApp.run(Cfg, cli_args=CliApp.serialize(cfg), cli_exit_on_error=False) == cfg
+
+
+@pytest.mark.parametrize('negative_index', [-1, -2])
+def test_cli_serialize_alias_paths_with_mixed_list_indexes(negative_index):
+    class Credentials(CliMutuallyExclusiveGroup):
+        api_token: str | None = Field(None, validation_alias=AliasPath('auth', 'keys', 0))
+        api_key: str | None = Field(None, validation_alias=AliasPath('auth', 'keys', negative_index))
+
+    class Cfg(BaseModel):
+        choice: Credentials = Field(default_factory=lambda: Credentials(auth={'keys': ['previous']}))
+
+    cfg = Cfg(choice=Credentials(auth={'keys': ['token', 'key', 'unused'][: 1 - negative_index]}))
+    assert CliApp.run(Cfg, cli_args=CliApp.serialize(cfg), cli_exit_on_error=False) == cfg
+
+
 def test_cli_serialize_non_default_values():
     class Cfg(BaseSettings):
         default_val: int = 123
