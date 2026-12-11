@@ -11,7 +11,7 @@ from collections.abc import MutableMapping, MutableSequence
 from copy import deepcopy
 from datetime import date
 from decimal import Decimal
-from enum import Enum, IntEnum
+from enum import Enum, IntEnum, StrEnum
 from pathlib import Path, PureWindowsPath
 from string import ascii_letters
 from typing import (  # noqa: UP035
@@ -4667,6 +4667,91 @@ def test_cli_kebab_case_enums():
 
     with pytest.raises(ValueError, match='Input should be kebab-case "example-a", not "example_a"'):
         CliApp.run(SettingsAll, cli_args=['--example', 'example_a', '--mybool=true'])
+
+
+@pytest.mark.parametrize(
+    'args',
+    [
+        ['--stages', '["stage-one","stage-two"]'],
+        ['--stages', 'stage-one', '--stages', 'stage-two'],
+        ['--stages', 'stage-one,stage-two'],
+    ],
+)
+def test_cli_kebab_case_enum_list(args):
+    class Stage(IntEnum):
+        stage_one = 10
+        stage_two = 20
+
+    class Settings(BaseSettings, cli_kebab_case='all'):
+        stages: list[Stage]
+
+    assert CliApp.run(Settings, args).stages == [Stage.stage_one, Stage.stage_two]
+
+
+def test_cli_kebab_case_enum_mapping():
+    class Stage(IntEnum):
+        stage_one = 10
+
+    class Settings(BaseSettings, cli_kebab_case='all'):
+        stages: dict[str, list[Stage]] | None
+
+    assert CliApp.run(Settings, ['--stages', '{"key-with-hyphens":["stage-one"]}']).stages == {
+        'key-with-hyphens': [Stage.stage_one]
+    }
+
+
+def test_cli_kebab_case_enum_tuple():
+    class Stage(IntEnum):
+        stage_one = 10
+
+    class Settings(BaseSettings, cli_kebab_case='all'):
+        stage_and_label: tuple[Stage, str]
+
+    assert CliApp.run(Settings, ['--stage-and-label', '["stage-one","free-text"]']).stage_and_label == (
+        Stage.stage_one,
+        'free-text',
+    )
+
+
+def test_cli_kebab_case_enum_collection_preserves_existing_values():
+    class Stage(StrEnum):
+        stage_one = 'first'
+        stage_two = 'stage-one'
+
+    class Settings(BaseSettings, cli_kebab_case='all'):
+        stages: list[Stage]
+
+    original = Settings(stages=[Stage.stage_two])
+    assert CliApp.run(Settings, CliApp.serialize(original)).stages == original.stages
+    assert CliApp.run(Settings, ['--stages', 'stage_one']).stages == [Stage.stage_one]
+
+
+def test_cli_kebab_case_enum_collection_preserves_union_value():
+    class NamedStage(StrEnum):
+        stage_one = 'first'
+
+    class ValuedStage(StrEnum):
+        explicit = 'stage-one'
+
+    class Settings(BaseSettings, cli_kebab_case='all'):
+        stages: list[NamedStage | ValuedStage]
+
+    first = Settings(stages=[ValuedStage.explicit])
+    assert CliApp.run(Settings, CliApp.serialize(first)).stages == first.stages
+
+
+def test_cli_kebab_case_enum_collection_preserves_literal_values():
+    class Stage(StrEnum):
+        stage_one = 'first'
+
+    class Settings(BaseSettings, cli_kebab_case='all'):
+        mixed_items: list[Stage | Literal['stage-one']]
+        alternative_lists: list[Stage] | list[Literal['stage-one']]
+
+    original = Settings(mixed_items=['stage-one'], alternative_lists=['stage-one'])
+    parsed = CliApp.run(Settings, CliApp.serialize(original))
+    assert parsed.mixed_items == original.mixed_items
+    assert parsed.alternative_lists == original.alternative_lists
 
 
 def test_cli_kebab_case_all_with_implicit_flag():

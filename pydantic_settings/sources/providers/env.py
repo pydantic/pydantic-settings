@@ -176,8 +176,10 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
         # No value resolved for this field; `None` tells the caller to skip it.
         return None
 
-    @staticmethod
-    def _parse_enum_names(annotation: Any, value: Any) -> Any:
+    def _collection_enum_lookup(self, annotation: Any) -> Callable[[Any, str], Enum | None]:
+        return _annotation_enum_name_to_val
+
+    def _parse_enum_names(self, annotation: Any, value: Any) -> Any:
         """
         Replace enum member names in a decoded value with the members, following `annotation` into containers.
 
@@ -186,8 +188,14 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
         unchanged.
         """
 
+        lookup = (
+            self._collection_enum_lookup(annotation)
+            if isinstance(value, (list, dict))
+            else _annotation_enum_name_to_val
+        )
+
         def enum_name_to_val(annotation: Any, value: str) -> Any:
-            enum_val = _annotation_enum_name_to_val(annotation, value)
+            enum_val = lookup(annotation, value)
             return value if enum_val is None else enum_val
 
         return EnvSettingsSource._convert_json_strings(annotation, value, enum_name_to_val)
