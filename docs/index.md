@@ -104,6 +104,24 @@ print(Settings().model_dump())
 
     Check the [Environment variable names documentation](#environment-variable-names) for more information.
 
+!!! note
+    Every field can be loaded from settings sources. To keep a value that sources must not override,
+    annotate it as `ClassVar`:
+
+    ```py
+    from typing import ClassVar
+
+    from pydantic_settings import BaseSettings
+
+
+    class Settings(BaseSettings):
+        api_version: ClassVar[str] = 'v1'
+    ```
+
+    A `ClassVar` is not a field, so it is ignored by all settings sources, but it is also left out of
+    `model_dump()` and the JSON Schema, and can't be passed to `Settings()`. `Field(exclude=True)` doesn't help
+    here: it only affects serialization, not loading.
+
 ## Validation of default values
 
 Unlike pydantic `BaseModel`, default values of `BaseSettings` fields are validated by default.
