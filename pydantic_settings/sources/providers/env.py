@@ -456,6 +456,7 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
         prefixes = [
             f'{env_name}{self.env_nested_delimiter}' for _, env_name, _ in self._extract_field_info(field, field_name)
         ]
+        matches: list[tuple[tuple[str, ...], str | None]] = []
         result: dict[str, Any] = {}
         for env_name, env_val in env_vars.items():
             try:
@@ -464,7 +465,19 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
                 continue
             # we remove the prefix before splitting in case the prefix has characters in common with the delimiter
             env_name_without_prefix = env_name[len(prefix) :]
-            *keys, last_key = env_name_without_prefix.split(self.env_nested_delimiter, self.maxsplit)
+            path = tuple(env_name_without_prefix.split(self.env_nested_delimiter, self.maxsplit))
+            matches.append((path, env_val))
+
+            # Reserve key positions in input order, independently of value precedence.
+            container = result
+            for key in path:
+                container = container.setdefault(key, {})
+
+        # Resolve more specific paths first. A parent JSON object supplies defaults
+        # for its descendants, regardless of the input mapping's iteration order.
+        descendants: dict[tuple[str, ...], dict[str, Any]] = {}
+        for path, env_val in sorted(matches, key=lambda match: len(match[0]), reverse=True):
+            *keys, last_key = path
             env_var = result
             target_field: FieldInfo | None = field
             # the closest field containing the target, its decoding settings apply to raw types
@@ -473,8 +486,7 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
                 target_field = self.next_field(target_field, key, self.case_sensitive)
                 if isinstance(target_field, FieldInfo):
                     parent_field = target_field
-                if isinstance(env_var, dict):
-                    env_var = env_var.setdefault(key, {})
+                env_var = env_var[key]
 
             # get proper field with last_key
             target_field = self.next_field(target_field, last_key, self.case_sensitive)
@@ -509,10 +521,14 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
                 if self.env_parse_enums:
                     target_annotation = target_field.annotation if isinstance(target_field, FieldInfo) else target_field
                     env_val = self._parse_enum_names(target_annotation, env_val)
-            if isinstance(env_var, dict) and (
-                last_key not in env_var or not isinstance(env_val, EnvNoneType) or env_var[last_key] == {}
-            ):
-                env_var[last_key] = self._coerce_env_val_strict(target_field, env_val)
+            if not isinstance(env_val, EnvNoneType) or env_var[last_key] == {}:
+                # Remember the descendants before any of the aliases for this path
+                # assign a value, so equal paths keep their existing resolution order.
+                nested_values = descendants.setdefault(path, env_var[last_key])
+                value = self._coerce_env_val_strict(target_field, env_val)
+                if isinstance(value, dict) and nested_values:
+                    value = deep_update(value, nested_values)
+                env_var[last_key] = value
         return result
 
     def _coerce_env_val_strict(self, field: FieldInfo | None, value: Any) -> Any:

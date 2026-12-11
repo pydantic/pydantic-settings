@@ -590,6 +590,94 @@ def test_nested_env_delimiter(env):
     }
 
 
+@pytest.mark.parametrize('source', ['env', 'dotenv'])
+@pytest.mark.parametrize('reverse', [False, True])
+def test_nested_env_paths_override_parent_json(env, tmp_path, source, reverse):
+    class Options(BaseModel):
+        group: dict[str, dict[str, int]]
+
+    class Settings(BaseSettings, env_nested_delimiter='__'):
+        options: Options
+
+    entries = [
+        ('OPTIONS__GROUP', '{"row":{"value":1,"outer":2}}'),
+        ('OPTIONS__GROUP__ROW', '{"value":3,"inner":4}'),
+        ('OPTIONS__GROUP__ROW__VALUE', '5'),
+    ]
+    if reverse:
+        entries.reverse()
+
+    if source == 'env':
+        for key, value in entries:
+            env.set(key, value)
+        settings = Settings()
+    else:
+        env_file = tmp_path / '.env'
+        env_file.write_text(''.join(f'{key}={value}\n' for key, value in entries))
+        settings = Settings(_env_file=env_file)
+
+    assert settings.options.group == {'row': {'value': 5, 'outer': 2, 'inner': 4}}
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+def test_nested_env_alias_paths_keep_equal_path_order(env, reverse):
+    class Options(BaseModel):
+        group: dict[str, int]
+
+    class Settings(BaseSettings, env_nested_delimiter='--'):
+        options: Options = Field(validation_alias=AliasChoices('primary', 'back--up'))
+
+    env.set('primary--group--value', '3')
+    entries = [('primary--group', '{"value":1,"first":1}'), ('back--up--group', '{"value":2,"second":2}')]
+    if reverse:
+        entries.reverse()
+    for key, value in entries:
+        env.set(key, value)
+
+    other_key = 'first' if reverse else 'second'
+    assert Settings().options.group == {'value': 3, other_key: 1 if reverse else 2}
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+@pytest.mark.parametrize(('none_text', 'expected_group'), [('null', None), ('None', {'child': 'nested'})])
+def test_nested_env_paths_keep_explicit_scalar_and_null_rules(env, reverse, none_text, expected_group):
+    class Options(BaseModel):
+        label: str
+        group: dict[str, str] | None
+
+    class Settings(BaseSettings, env_nested_delimiter='__', env_parse_none_str=none_text):
+        options: Options
+
+    entries = [
+        ('OPTIONS__LABEL', 'top'),
+        ('OPTIONS__LABEL__CHILD', 'ignored'),
+        ('OPTIONS__GROUP', none_text),
+        ('OPTIONS__GROUP__CHILD', 'nested'),
+    ]
+    if reverse:
+        entries.reverse()
+    for key, value in entries:
+        env.set(key, value)
+
+    assert Settings().options.model_dump() == {'label': 'top', 'group': expected_group}
+
+
+def test_nested_dotenv_paths_keep_unrelated_key_order(tmp_path):
+    class Task(BaseModel):
+        enabled: bool
+
+    class Pipeline(BaseModel):
+        tasks: dict[str, Task]
+
+    class Settings(BaseSettings, env_nested_delimiter='__'):
+        pipeline: Pipeline
+
+    env_file = tmp_path / '.env'
+    env_file.write_text('PIPELINE__TASKS__prepare={"enabled":true}\nPIPELINE__TASKS__apply__ENABLED=true\n')
+
+    assert list(Settings(_env_file=env_file).pipeline.tasks) == ['prepare', 'apply']
+
+
 def test_json_value_next_to_decimal(env):
     class Profile(BaseModel):
         price: Decimal
