@@ -2203,7 +2203,9 @@ pass that customized source explicitly.
 
 #### Change the CLI Flag Prefix Character
 
-Change The CLI flag prefix character used in CLI optional arguments by settings `cli_flag_prefix_char`.
+Set `cli_flag_prefix_char` to change the prefix character used by CLI optional arguments.
+Long boolean dual flags use the same prefix for both forms, for example `++color` and `++no-color`
+with a `+` prefix.
 
 ```py
 import sys
