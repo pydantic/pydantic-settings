@@ -815,7 +815,8 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     break
                 val = val.strip()
                 is_empty_array = False
-                if val.startswith('[') and val.endswith(']'):
+                is_json_array = val.startswith('[') and val.endswith(']')
+                if is_json_array:
                     val = val[1:-1].strip()
                     is_empty_array = not val
                 while val:
@@ -830,12 +831,16 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                             cli_arg = self._parser_map.get(field_name, {}).get(len(merged_list))
                             decode = cli_arg is None or not cli_arg.is_no_decode
                             try:
-                                val = self._consume_string_or_number(val, merged_list, merge_type, decode)
+                                val = self._consume_string_or_number(
+                                    val, merged_list, merge_type, decode, is_json_array
+                                )
                             except ValueError:
                                 if merge_type is inferred_type:
                                     raise
                                 merge_type = inferred_type
-                                val = self._consume_string_or_number(val, merged_list, merge_type, decode)
+                                val = self._consume_string_or_number(
+                                    val, merged_list, merge_type, decode, is_json_array
+                                )
                         is_last_consumed_a_value = True
                 if not is_last_consumed_a_value and not is_empty_array:
                     # An explicitly empty array contributes no items, unlike a missing value.
@@ -876,9 +881,10 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         raise SettingsError(f'Missing end delimiter "{close_delim}"')
 
     def _consume_string_or_number(
-        self, item: str, merged_list: list[str], merge_type: type[Any] | None, decode: bool
+        self, item: str, merged_list: list[str], merge_type: type[Any] | None, decode: bool, is_json_array: bool
     ) -> str:
-        if decode and merge_type is list and item.startswith('"'):
+        if decode and is_json_array and merge_type is list and item.startswith('"'):
+            # Inside a JSON array, a quoted value is a JSON string, so its escapes (`\"`, `\n`, `\u00e9`) are decoded.
             _, consumed = json.JSONDecoder().raw_decode(item)
             if item[consumed:].strip() and not item[consumed:].lstrip().startswith(','):
                 raise SettingsError('Expected a comma after a quoted list value')
@@ -899,7 +905,11 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             if not _JSON_NUMBER.fullmatch(val_string):
                 if val_string == self.cli_parse_none_str:
                     val_string = 'null'
-                if val_string not in ('true', 'false', 'null') and not val_string.startswith('"'):
+                if decode and merge_type is list and len(val_string) > 1 and val_string[0] == val_string[-1] == '"':
+                    # Outside a JSON array, quotes only group a value (e.g. one with a comma), so its backslashes are
+                    # literal, as in a Windows path like `"C:\temp"`, apart from `\"` for a quote.
+                    val_string = json.dumps(val_string[1:-1].replace('\\"', '"'))
+                elif val_string not in ('true', 'false', 'null') and not val_string.startswith('"'):
                     val_string = json.dumps(val_string) if decode else f'"{val_string}"'
             merged_list.append(val_string)
         else:
