@@ -2,6 +2,8 @@
 
 from __future__ import annotations as _annotations
 
+import os
+import stat
 import warnings
 from pathlib import Path
 from typing import (
@@ -38,6 +40,8 @@ class SecretsSettingsSource(PydanticBaseEnvSettingsSource):
         env_parse_none_str: str | None = None,
         env_parse_enums: bool | None = None,
         _init_state: InitState | None = None,
+        env_nested_delimiter: str | None = None,
+        env_nested_max_split: int | None = None,
     ) -> None:
         super().__init__(
             settings_cls,
@@ -50,6 +54,9 @@ class SecretsSettingsSource(PydanticBaseEnvSettingsSource):
             _init_state,
         )
         self.secrets_dir = _resolve_setting(secrets_dir, self.config, 'secrets_dir')
+        # not used by this source, but kept for sources that wrap it, like NestedSecretsSettingsSource
+        self.env_nested_delimiter = _resolve_setting(env_nested_delimiter, self.config, 'env_nested_delimiter')
+        self.env_nested_max_split = _resolve_setting(env_nested_max_split, self.config, 'env_nested_max_split')
 
     def __call__(self) -> dict[str, Any]:
         """
@@ -129,7 +136,9 @@ class SecretsSettingsSource(PydanticBaseEnvSettingsSource):
                     continue
 
                 try:
-                    resolved_path = path.resolve()
+                    # strict: a link that cannot be examined (e.g. through a path longer than
+                    # PATH_MAX) must not be taken as a plain name, which would hide its target
+                    resolved_path = path.resolve(strict=True)
                 except (OSError, RuntimeError) as e:
                     # e.g. a symlink loop, which raises `RuntimeError` on Python < 3.13
                     warnings.warn(
@@ -138,21 +147,21 @@ class SecretsSettingsSource(PydanticBaseEnvSettingsSource):
                     )
                     continue
 
-                if path.is_file():
-                    if self._resolved_secrets_paths[secrets_path] not in resolved_path.parents:
-                        warnings.warn(
-                            f'attempted to load secret file "{path}" but it resolves outside of "{secrets_path}".',
-                            stacklevel=4,
-                        )
-                        continue
+                resolved_secrets_path = self._resolved_secrets_paths[secrets_path]
+                if resolved_secrets_path not in resolved_path.parents:
+                    warnings.warn(
+                        f'attempted to load secret file "{path}" but it resolves outside of "{secrets_path}".',
+                        stacklevel=4,
+                    )
+                    continue
+                if resolved_path.is_file():
                     if debug:
                         logger.debug('Loading secret file: %s', resolved_path)
-                    # Explicit encoding: `read_text()` would otherwise decode with the
-                    # locale encoding, so a UTF-8 secret is corrupted on a non-UTF-8
-                    # Windows code page (silently, when every byte happens to map).
-                    return path.read_text(encoding='utf-8').strip(), field_key, value_is_complex
+                    # The resolved path is read, so the file read is the file checked above.
+                    value = _decode_secret(_read_secret_file(resolved_secrets_path, resolved_path))
+                    return value.strip(), field_key, value_is_complex
                 warnings.warn(
-                    f'attempted to load secret file "{path}" but found a {path_type_label(path)} instead.',
+                    f'attempted to load secret file "{path}" but found a {path_type_label(resolved_path)} instead.',
                     stacklevel=4,
                 )
 
@@ -160,3 +169,43 @@ class SecretsSettingsSource(PydanticBaseEnvSettingsSource):
 
     def __repr__(self) -> str:
         return f'{self.__class__.__name__}(secrets_dir={self.secrets_dir!r})'
+
+
+# Opening each component below the secrets directory relative to its parent, without following
+# links, needs dir_fd support and these flags (POSIX). Elsewhere the resolved path is opened as is.
+_OPEN_BENEATH = all(hasattr(os, f) for f in ('O_DIRECTORY', 'O_NOFOLLOW', 'O_NONBLOCK')) and (
+    os.open in os.supports_dir_fd
+)
+
+
+def _read_secret_file(root: Path, path: Path, size: int = -1) -> bytes:
+    """Read at most `size` bytes (all with -1) of `path`, a resolved file inside the resolved `root`.
+
+    Where supported, `path` is opened one component at a time from `root` without following
+    symbolic links, so a component swapped for a link after `path` was resolved makes the open
+    fail instead of leading outside `root`.
+    """
+    if _OPEN_BENEATH:
+        *dirs, name = path.relative_to(root).parts
+        dir_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            for part in dirs:
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+                os.close(dir_fd)
+                dir_fd = next_fd
+            # O_NONBLOCK: a FIFO swapped in for the file must not block the open
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+        finally:
+            os.close(dir_fd)
+    else:
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_BINARY', 0))
+    with open(fd, 'rb') as f:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise SettingsError(f'secret file "{path}" is not a regular file')
+        return f.read(size)
+
+
+def _decode_secret(data: bytes) -> str:
+    # Same as `read_text(encoding='utf-8')`: an explicit encoding, as the locale default would
+    # corrupt UTF-8 secrets on a non-UTF-8 Windows code page, and universal newlines.
+    return data.decode('utf-8').replace('\r\n', '\n').replace('\r', '\n')
