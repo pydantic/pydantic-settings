@@ -430,6 +430,7 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
 
         ann = field.annotation
         is_dict = ann is dict or _lenient_issubclass(get_origin(ann), dict)
+        is_untyped_dict_alias = not is_dict and _strip_annotated(_resolve_type_alias(ann)) is dict
 
         prefixes = [
             f'{env_name}{self.env_nested_delimiter}' for _, env_name, _ in self._extract_field_info(field, field_name)
@@ -458,7 +459,7 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
             target_field = self.next_field(target_field, last_key, self.case_sensitive)
 
             # check if env_val maps to a complex field and if so, parse the env_val
-            if (target_field or is_dict) and env_val:
+            if (target_field or is_dict or is_untyped_dict_alias) and env_val:
                 if isinstance(target_field, FieldInfo):
                     is_complex, allow_json_failure = self._field_is_complex(target_field)
                     if not is_complex and self._matches_alias_path_head(target_field, last_key):
@@ -480,6 +481,9 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
                 if is_complex:
                     try:
                         field_info = target_field if isinstance(target_field, FieldInfo) else None
+                        if is_untyped_dict_alias and target_field is None:
+                            # These newly recognized leaves inherit the containing alias field's decoding policy.
+                            field_info = field
                         env_val = self.decode_complex_value(last_key, field_info, env_val)  # type: ignore
                     except ValueError:
                         if not allow_json_failure:
