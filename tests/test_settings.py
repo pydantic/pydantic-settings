@@ -5073,6 +5073,59 @@ def test_env_nested_dict_value(env):
     assert s.model_dump() == {'nested': {'foo': {'a': {'b': 'bar'}}}}
 
 
+UntypedDictAlias = TypeAliasType('UntypedDictAlias', dict)
+ChainedDictAlias = TypeAliasType('ChainedDictAlias', UntypedDictAlias)
+AnnotatedDictAlias = TypeAliasType('AnnotatedDictAlias', Annotated[dict, Field(min_length=1)])
+NoDecodeDictAlias = TypeAliasType('NoDecodeDictAlias', Annotated[dict, NoDecode])
+TypedDictAlias = TypeAliasType('TypedDictAlias', dict[str, str])
+
+
+@pytest.mark.parametrize(
+    ('annotation', 'expected'),
+    [
+        (dict, ['item']),
+        (UntypedDictAlias, ['item']),
+        (ChainedDictAlias, ['item']),
+        (AnnotatedDictAlias, ['item']),
+        (TypedDictAlias, '["item"]'),
+    ],
+)
+@pytest.mark.parametrize('source', ['environment', 'dotenv'])
+def test_env_nested_dict_type_alias_uses_same_decoding(env, tmp_path, annotation, expected, source):
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_prefix='SETTINGS_TEST_', env_nested_delimiter='__')
+        options: annotation
+
+    if source == 'environment':
+        env.set('SETTINGS_TEST_OPTIONS__KEY', '["item"]')
+        env.set('SETTINGS_TEST_OPTIONS__OTHER', 'raw')
+        result = Settings()
+    else:
+        env_file = tmp_path / '.env'
+        env_file.write_text('SETTINGS_TEST_OPTIONS__KEY=["item"]\nSETTINGS_TEST_OPTIONS__OTHER=raw\n')
+        result = Settings(_env_file=env_file)
+
+    assert result.options == {'key': expected, 'other': 'raw'}
+
+
+@pytest.mark.parametrize(
+    ('annotation', 'enable_decoding', 'expected'),
+    [
+        (UntypedDictAlias, False, '["item"]'),
+        (Annotated[UntypedDictAlias, NoDecode], True, '["item"]'),
+        (NoDecodeDictAlias, True, '["item"]'),
+        (Annotated[UntypedDictAlias, ForceDecode], False, ['item']),
+    ],
+)
+def test_env_nested_untyped_dict_alias_respects_decoding_settings(env, annotation, enable_decoding, expected):
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__', enable_decoding=enable_decoding)
+        options: annotation
+
+    env.set('OPTIONS__KEY', '["item"]')
+    assert Settings().options == {'key': expected}
+
+
 def test_env_nested_dict_simple_value_types(env):
     """Test that nested env vars work for dict fields with simple value types (e.g. dict[str, str]).
 
