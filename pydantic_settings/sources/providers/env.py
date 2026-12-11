@@ -190,7 +190,7 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
             enum_val = _annotation_enum_name_to_val(annotation, value)
             return value if enum_val is None else enum_val
 
-        return EnvSettingsSource._convert_json_strings(annotation, value, enum_name_to_val)
+        return EnvSettingsSource._convert_json_strings(annotation, value, enum_name_to_val, track_enum_changes=True)
 
     @staticmethod
     def _coerce_json_strings(annotation: Any, value: Any) -> Any:
@@ -211,10 +211,16 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
         return EnvSettingsSource._convert_json_strings(annotation, value, lax_validate)
 
     @staticmethod
-    def _convert_json_strings(annotation: Any, value: Any, convert: Callable[[Any, str], Any]) -> Any:
+    def _convert_json_strings(
+        annotation: Any, value: Any, convert: Callable[[Any, str], Any], *, track_enum_changes: bool = False
+    ) -> Any:
         """
         Apply `convert(item_annotation, item)` to each string in a decoded value, following `annotation` into
         list items and dict keys and values, including nested ones. Anything else is returned unchanged.
+
+        Containers whose items are all unchanged are returned as the same object. With `track_enum_changes`, a
+        union branch counts as converted when its value is a different object rather than an unequal one, because
+        a `str`-based enum member compares equal to its name when the name and value are the same.
         """
         if isinstance(value, Enum):
             # Already converted; a `str`-based member must not be converted again.
@@ -225,13 +231,18 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
         origin = get_origin(annotation)
         args = get_args(annotation)
         if typing_objects.is_annotated(origin):
-            return EnvSettingsSource._convert_json_strings(args[0], value, convert)
+            return EnvSettingsSource._convert_json_strings(
+                args[0], value, convert, track_enum_changes=track_enum_changes
+            )
         if is_union_origin(origin):
             for arg in args:
-                converted = EnvSettingsSource._convert_json_strings(arg, value, convert)
+                converted = EnvSettingsSource._convert_json_strings(
+                    arg, value, convert, track_enum_changes=track_enum_changes
+                )
                 # Only pick a branch that the converted value fully matches, so e.g. `["kiwi", "free"]` for
                 # `list[Fruit] | list[str]` is left alone instead of being half converted to enum members.
-                if converted != value and EnvSettingsSource._matches_annotation(arg, converted):
+                changed = converted is not value if track_enum_changes else converted != value
+                if changed and EnvSettingsSource._matches_annotation(arg, converted):
                     return converted
             return value
         if isinstance(value, list):
@@ -246,17 +257,27 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
                 item_annotations = [args[0]] * len(value)
             else:
                 return value
-            return [
-                EnvSettingsSource._convert_json_strings(item_annotation, item, convert)
+            converted_items = [
+                EnvSettingsSource._convert_json_strings(
+                    item_annotation, item, convert, track_enum_changes=track_enum_changes
+                )
                 for item_annotation, item in zip(item_annotations, value, strict=True)
             ]
+            unchanged = all(new is old for new, old in zip(converted_items, value, strict=True))
+            return value if unchanged else converted_items
         if isinstance(value, dict) and _lenient_issubclass(origin, Mapping) and len(args) == 2:
-            return {
-                EnvSettingsSource._convert_json_strings(args[0], key, convert): (
-                    EnvSettingsSource._convert_json_strings(args[1], item, convert)
+            converted_mapping = {}
+            changed = False
+            for key, item in value.items():
+                new_key = EnvSettingsSource._convert_json_strings(
+                    args[0], key, convert, track_enum_changes=track_enum_changes
                 )
-                for key, item in value.items()
-            }
+                new_item = EnvSettingsSource._convert_json_strings(
+                    args[1], item, convert, track_enum_changes=track_enum_changes
+                )
+                converted_mapping[new_key] = new_item
+                changed = changed or new_key is not key or new_item is not item
+            return converted_mapping if changed else value
         return value
 
     @staticmethod
