@@ -4670,6 +4670,17 @@ def test_env_parse_enums_selects_matching_union_with_equal_str_enum_value(env):
     assert type(settings.unmatched[0]) is str
 
 
+def test_env_parse_enums_selects_enum_union_branch_in_lax_mode(env):
+    class Mode(StrEnum):
+        MATCH = 'MATCH'
+
+    class Settings(BaseSettings, env_parse_enums=True):
+        modes: list[Mode] | list[str]
+
+    env.set('MODES', '["MATCH"]')
+    assert Settings().modes[0] is Mode.MATCH
+
+
 def test_strict_json_coercion_does_not_select_union_branch_for_equal_string_subclass(env):
     class CoercedText(str):
         pass

@@ -218,8 +218,9 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
         Apply `convert(item_annotation, item)` to each string in a decoded value, following `annotation` into
         list items and dict keys and values, including nested ones. Anything else is returned unchanged.
 
-        Enum name conversion returns either the original string or an enum member. Track identity in that
-        mode because a string-valued enum member can compare equal to the original string.
+        Containers whose items are all unchanged are returned as the same object. With `track_enum_changes`, a
+        union branch counts as converted when its value is a different object rather than an unequal one, because
+        a `str`-based enum member compares equal to its name when the name and value are the same.
         """
         if isinstance(value, Enum):
             # Already converted; a `str`-based member must not be converted again.
@@ -261,7 +262,7 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
                 )
                 for item_annotation, item in zip(item_annotations, value, strict=True)
             ]
-            unchanged = track_enum_changes and all(new is old for new, old in zip(converted_items, value, strict=True))
+            unchanged = all(new is old for new, old in zip(converted_items, value, strict=True))
             return value if unchanged else converted_items
         if isinstance(value, dict) and _lenient_issubclass(origin, Mapping) and len(args) == 2:
             converted_mapping = {}
@@ -275,7 +276,7 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
                 )
                 converted_mapping[new_key] = new_item
                 changed = changed or new_key is not key or new_item is not item
-            return value if track_enum_changes and not changed else converted_mapping
+            return converted_mapping if changed else value
         return value
 
     @staticmethod
