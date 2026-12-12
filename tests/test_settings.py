@@ -5001,6 +5001,29 @@ def test_dotenv_with_alias_and_env_prefix(tmp_path):
     ]
 
 
+@pytest.mark.parametrize('extra', ['ignore', 'allow'])
+@pytest.mark.parametrize(
+    ('env_prefix_target', 'field_kwargs'),
+    [('variable', {'alias': 'bar'}), ('alias', {})],
+    ids=['alias', 'field_name'],
+)
+def test_dotenv_prefixed_extra_does_not_reach_unprefixed_key(tmp_path, extra, env_prefix_target, field_kwargs):
+    p = tmp_path / '.env'
+    p.write_text('xxx__bar=2')
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(
+            env_file=p, env_prefix='xxx__', env_prefix_target=env_prefix_target, extra=extra
+        )
+
+        bar: str = Field('default', **field_kwargs)
+
+    s = Settings()
+    assert s.bar == 'default'
+    if extra == 'allow':
+        assert s.model_extra == {'xxx__bar': '2'}
+
+
 def test_dotenv_with_alias_and_env_prefix_nested(tmp_path):
     p = tmp_path / '.env'
     p.write_text('xxx__bar=0\nxxx__nested__a=1\nxxx__nested__b=2')

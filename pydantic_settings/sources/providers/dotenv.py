@@ -145,6 +145,14 @@ class DotEnvSettingsSource(EnvSettingsSource):
         # `env_vars` keys are case-normalised, so the prefix must be too before it
         # is matched against them.
         env_prefix = self._apply_case_sensitive(self.env_prefix)
+        # The keys pydantic populates fields from. `env_prefix` does not apply to some of
+        # them (aliases by default, field names with `env_prefix_target='alias'`), so a
+        # prefixed entry must not reach a field once its prefix is stripped.
+        field_keys = {
+            field_key
+            for field_name, field in self.settings_cls.model_fields.items()
+            for field_key, _, _ in self._extract_field_info(field, field_name)
+        }
 
         # As `extra` config is allowed in dotenv settings source, We have to
         # update data with extra env variables from dotenv file.
@@ -180,9 +188,9 @@ class DotEnvSettingsSource(EnvSettingsSource):
                 if env_used:
                     break
             if not env_used:
-                if is_extra_allowed and env_name.startswith(env_prefix):
+                normalized_env_name = env_name[len(env_prefix) :]
+                if is_extra_allowed and env_name.startswith(env_prefix) and normalized_env_name not in field_keys:
                     # env_prefix should be respected and removed from the env_name
-                    normalized_env_name = env_name[len(env_prefix) :]
                     data[normalized_env_name] = env_value
                 else:
                     data[env_name] = env_value
