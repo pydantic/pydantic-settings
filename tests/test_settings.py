@@ -13,7 +13,7 @@ import typing
 import uuid
 import warnings
 import weakref
-from collections.abc import Callable, Hashable
+from collections.abc import Callable, Hashable, MutableSet
 from collections.abc import Set as AbstractSet
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime
@@ -4626,6 +4626,31 @@ def test_env_parse_enums_in_list(env):
         ('fruits', 1),
         ('optional_fruits', 0),
         ('fruit_tuple', 0),
+    ]
+
+
+def test_env_parse_enums_in_abstract_and_mutable_set(env):
+    class Settings(BaseSettings):
+        abstract_fruits: AbstractSet[FruitsEnum] = frozenset()
+        mutable_fruits: MutableSet[FruitsEnum] = set()
+        nested_sets: dict[str, AbstractSet[FruitsEnum]] = {}
+
+    env.set('ABSTRACT_FRUITS', '["kiwi", "lime"]')
+    env.set('MUTABLE_FRUITS', '["pear", 2]')
+    env.set('NESTED_SETS', '{"a": ["kiwi"]}')
+
+    s = Settings(_env_parse_enums=True)
+    assert s.abstract_fruits == frozenset({FruitsEnum.kiwi, FruitsEnum.lime})
+    assert s.mutable_fruits == {FruitsEnum.pear, FruitsEnum.lime}
+    assert s.nested_sets == {'a': frozenset({FruitsEnum.kiwi})}
+
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(_env_parse_enums=False)
+    assert [err['loc'] for err in exc_info.value.errors(include_url=False)] == [
+        ('abstract_fruits', 0),
+        ('abstract_fruits', 1),
+        ('mutable_fruits', 0),
+        ('nested_sets', 'a', 0),
     ]
 
 
