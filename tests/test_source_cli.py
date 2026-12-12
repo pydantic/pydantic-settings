@@ -5319,6 +5319,62 @@ def test_cli_serialize_container_values(list_style, dict_style):
     assert CliApp.run(Cfg, cli_args=serialized_cli_args).model_dump() == cfg.model_dump()
 
 
+@pytest.mark.parametrize('variadic', [False, True])
+@pytest.mark.parametrize(
+    'item',
+    [
+        'a,b',
+        '  padded  ',
+        '"quoted"',
+        '[brackets]',
+        '{braces}',
+        'true',
+        'false',
+        'null',
+        'void',
+        'line\nbreak',
+        'C:\\temp\\',
+    ],
+)
+def test_cli_serialize_argparse_string_items(item, variadic):
+    class Cfg(BaseSettings):
+        model_config = SettingsConfigDict(cli_parse_none_str='void')
+        values: CliVariadicArg[list[str]] if variadic else list[str]
+
+    cfg = Cfg(values=['first', item, 'last'])
+    args = CliApp.serialize(cfg, list_style='argparse')
+
+    assert CliApp.run(Cfg, cli_args=args) == cfg
+
+
+@pytest.mark.parametrize('enable_decoding', [False, True])
+def test_cli_serialize_argparse_string_items_no_decode(enable_decoding):
+    class Cfg(BaseSettings):
+        model_config = SettingsConfigDict(enable_decoding=enable_decoding)
+        values: Annotated[list[str], NoDecode] if enable_decoding else list[str]
+
+        @field_validator('values', mode='before')
+        @classmethod
+        def parse_values(cls, value):
+            return [value] if isinstance(value, str) else value
+
+    cfg = Cfg(values=['  a,b  '])
+    args = CliApp.serialize(cfg, list_style='argparse')
+
+    assert args == ['--values', '  a,b  ']
+    assert CliApp.run(Cfg, cli_args=args) == cfg
+
+
+def test_cli_serialize_argparse_string_items_force_decode():
+    class Cfg(BaseSettings):
+        model_config = SettingsConfigDict(enable_decoding=False)
+        values: Annotated[list[str], ForceDecode]
+
+    cfg = Cfg(values=['a,b'])
+
+    assert CliApp.run(Cfg, cli_args=CliApp.serialize(cfg, list_style='argparse')) == cfg
+
+
 def test_cli_decoding():
     PATH_A_STR = str(PureWindowsPath(Path.cwd()))
     PATH_B_STR = str(PureWindowsPath(Path.cwd() / 'subdir'))

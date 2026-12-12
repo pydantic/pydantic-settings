@@ -1068,6 +1068,8 @@ class CliApp:
                   Each list element becomes its own repeated flag, following
                   typical `argparse` conventions.
                   Example: `--tags a --tags b --tags c`
+                  Strings containing CLI list syntax are encoded as single-item JSON arrays
+                  to preserve their contents, unless decoding is disabled.
                 - 'lazy':
                   Lists are emitted as a single comma-separated string without JSON
                   quoting or escaping.
