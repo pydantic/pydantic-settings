@@ -122,6 +122,7 @@ class YamlConfigSettingsSource(InitSettingsSource, ConfigFileSourceMixin):
 
         # Try progressively shorter prefixes (greedy left-to-right approach)
         parts = section_path.split('.')
+        first_error: KeyError | TypeError | None = None
         for i in range(len(parts) - 1, 0, -1):
             prefix = '.'.join(parts[:i])
             suffix = '.'.join(parts[i:])
@@ -130,7 +131,17 @@ class YamlConfigSettingsSource(InitSettingsSource, ConfigFileSourceMixin):
                 # Found the prefix as a literal key, now recursively traverse the suffix
                 # The recursive call already raises a `TypeError` carrying `original_path`,
                 # so let it propagate rather than re-wrapping it in an identical message.
-                return self._traverse_nested_section(data[prefix], suffix, original_path)
+                try:
+                    return self._traverse_nested_section(data[prefix], suffix, original_path)
+                except (KeyError, TypeError) as e:
+                    # The rest of the path isn't under this key, so fall back to a shorter prefix
+                    # (e.g. `a` -> `b.c` after `a.b` -> `c` failed). Keep the first error to report
+                    # if no prefix leads to the section.
+                    if first_error is None:
+                        first_error = e
+
+        if first_error is not None:
+            raise first_error
 
         # If we get here, no match was found
         raise KeyError(f'yaml_config_section key "{original_path}" not found in {self.yaml_file_path}')
