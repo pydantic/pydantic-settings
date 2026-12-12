@@ -1082,20 +1082,23 @@ class CliApp:
                   environment-variable-style assignment.
                   Example: `--config host=localhost --config port=5432`
             positionals_first: Controls whether positional arguments should be serialized
-                first compared to optional arguments. Defaults to `False`.
+                first compared to optional arguments. Defaults to `False`. If a positional
+                value looks like an option, the optional arguments must come first so the
+                end-of-options marker can protect the positional value.
 
         Returns:
             The serialized CLI arguments for the data model.
         """
 
         base_settings_cls = CliApp._get_base_settings_cls(type(model))
-        serialized_args = CliSettingsSource[Any](base_settings_cls)._serialized_args(
+        cli_settings = CliSettingsSource[Any](base_settings_cls)
+        serialized_args = cli_settings._serialized_args(
             model,
             list_style=list_style,
             dict_style=dict_style,
             positionals_first=positionals_first,
         )
-        return CliSettingsSource._flatten_serialized_args(serialized_args, positionals_first)
+        return cli_settings._flatten_serialized_args(serialized_args, positionals_first)
 
     @staticmethod
     def format_help(

@@ -4993,6 +4993,73 @@ def test_cli_serialize_option_like_values(value):
     assert args == ([f'--pattern={value}'] if value.startswith('-') else ['--pattern', value])
 
 
+@pytest.mark.parametrize('positionals_first', [False, True])
+@pytest.mark.parametrize('value', ['--report.csv', '-draft.csv', '--'])
+def test_cli_serialize_option_like_positional_values(value, positionals_first):
+    class Cfg(BaseSettings):
+        filename: CliPositionalArg[str]
+        mode: str = 'plain'
+
+    cfg = Cfg(filename=value, mode='detail')
+    args = CliApp.serialize(cfg, positionals_first=positionals_first)
+
+    assert CliApp.run(Cfg, cli_args=args, cli_exit_on_error=False) == cfg
+    assert args == ['--mode', 'detail', '--', value]
+
+
+def test_cli_serialize_option_like_custom_prefix_positional():
+    class Cfg(BaseSettings, cli_flag_prefix_char='+'):
+        filename: CliPositionalArg[str]
+        mode: str = 'plain'
+
+    cfg = Cfg(filename='++report.csv', mode='detail')
+    args = CliApp.serialize(cfg)
+
+    assert CliApp.run(Cfg, cli_args=args, cli_exit_on_error=False) == cfg
+    assert args == ['++mode', 'detail', '--', '++report.csv']
+
+
+def test_cli_serialize_option_like_positional_list():
+    class Cfg(BaseSettings):
+        filenames: CliPositionalArg[list[str]]
+        mode: str = 'plain'
+
+    cfg = Cfg(filenames=['a.csv', '--mode', 'b.csv'], mode='detail')
+    args = CliApp.serialize(cfg)
+
+    assert CliApp.run(Cfg, cli_args=args, cli_exit_on_error=False) == cfg
+    assert args == ['--mode', 'detail', '--', 'a.csv', '--mode', 'b.csv']
+
+
+def test_cli_serialize_option_like_positionals_with_subcommand():
+    class Export(BaseModel):
+        target: CliPositionalArg[str]
+        mode: str = 'plain'
+
+    class Cfg(BaseSettings):
+        filename: CliPositionalArg[str]
+        command: CliSubCommand[Export]
+
+    cfg = Cfg(filename='--input.csv', command=Export(target='--target.csv', mode='detail'))
+    args = CliApp.serialize(cfg)
+
+    assert CliApp.run(Cfg, cli_args=args, cli_exit_on_error=False) == cfg
+    assert args == ['--', '--input.csv', 'command', '--mode', 'detail', '--', '--target.csv']
+
+
+def test_cli_serialize_option_like_positional_with_unknown_args():
+    class Cfg(BaseSettings, cli_ignore_unknown_args=True):
+        filename: CliPositionalArg[str]
+        mode: str = 'plain'
+        unknown_args: CliUnknownArgs
+
+    cfg = CliApp.run(Cfg, cli_args=['--mode', 'detail', '--', '--report.csv', '--pass', 'value'])
+    args = CliApp.serialize(cfg)
+
+    assert CliApp.run(Cfg, cli_args=args, cli_exit_on_error=False) == cfg
+    assert args == ['--mode', 'detail', '--', '--report.csv', '--pass', 'value']
+
+
 @pytest.mark.parametrize('prefix', ['-', '+'])
 @pytest.mark.parametrize('end_of_options', [False, pytest.param(True, marks=requires_literal_double_dash_value)])
 def test_cli_serialize_option_like_nested_values(prefix, end_of_options):
