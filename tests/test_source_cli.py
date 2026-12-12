@@ -5279,6 +5279,20 @@ def test_cli_serialize_none_enum_value(config, expected_none_str):
     assert CliApp.run(Cfg, cli_args=serialized_cli_args).model_dump() == cfg.model_dump()
 
 
+@pytest.mark.parametrize('default, value', [(0, False), (1, True), (False, 0), (True, 1)])
+def test_cli_serialize_equal_union_values_of_different_types(default, value):
+    class Cfg(BaseSettings):
+        limit: int | bool = default
+        threshold: float | None = 1  # The default coerces to 1.0 on validation.
+
+    assert CliApp.serialize(Cfg()) == []
+    args = CliApp.serialize(Cfg(limit=value))
+    assert args == ['--limit', str(value)]
+    restored = CliApp.run(Cfg, cli_args=args)
+    assert type(restored.limit) is type(value)
+    assert restored.limit == value
+
+
 def test_cli_serialize_enum_values():
     class Color(Enum):
         RED = 'red'

@@ -175,6 +175,18 @@ def _collect_sub_models(type_: Any, sub_models: list[type[BaseModel]]) -> None:
             _collect_sub_models(arg, sub_models)
 
 
+def _matches_cli_default(field_info: FieldInfo, value: Any) -> bool:
+    """Keep equal values distinct when they select different union members, e.g. False and 0."""
+    default = field_info.default
+    if default != value:
+        return False
+    if type(default) is type(value):
+        return True
+    # Still omit defaults coerced by validation, e.g. an int default on a float field.
+    members = _get_union_members(field_info.annotation)
+    return type(default) not in members or type(value) not in members
+
+
 def _is_mapping_annotation(annotation: Any) -> bool:
     """Check if any union member of an annotation is itself a Mapping, ignoring Mappings nested in collections."""
     return any(_lenient_issubclass(get_origin(member) or member, Mapping) for member in _get_union_members(annotation))
@@ -1890,7 +1902,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         unknown_args: list[str] = []
         for field_name, field_info in _get_model_fields(type(model) if _is_submodel else self.settings_cls).items():
             model_default = getattr(model, field_name)
-            if field_info.default == model_default:
+            if _matches_cli_default(field_info, model_default):
                 continue
             if _CliSubCommand in field_info.metadata and model_default is None:
                 continue
