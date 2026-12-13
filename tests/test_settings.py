@@ -4915,6 +4915,27 @@ def test_root_model_as_field(env):
     assert s.model_dump() == {'z': [{'x': 1, 'y': {'foo': 1}}, {'x': 2, 'y': {'foo': 2}}]}
 
 
+def test_env_parse_enums_in_root_model(env):
+    class Settings(BaseSettings, env_parse_enums=True):
+        fruits: RootModel[list[FruitsEnum]]
+
+    env.set('fruits', '["kiwi", "lime"]')
+    assert Settings().fruits.root == [FruitsEnum.kiwi, FruitsEnum.lime]
+    with pytest.raises(ValidationError):
+        Settings(_env_parse_enums=False)
+
+
+def test_strict_json_items_in_root_model(env):
+    class Counts(RootModel[dict[str, int]]):
+        model_config = ConfigDict(strict=True)
+
+    class Settings(BaseSettings, strict=True):
+        counts: Counts
+
+    env.set('counts', '{"a": "4", "b": 5}')
+    assert Settings().counts.root == {'a': 4, 'b': 5}
+
+
 def test_str_based_root_model(env):
     """Testing to pass string directly to root model."""
 

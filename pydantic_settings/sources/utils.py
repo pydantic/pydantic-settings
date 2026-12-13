@@ -157,9 +157,8 @@ def _resolve_type_alias(annotation: Any) -> Any:
             annotation = _substitute_typevars(annotation, dict(zip(type_params, type_args, strict=False)))
 
 
-def _annotation_is_complex(annotation: Any, metadata: list[Any], init_state: InitState | None = None) -> bool:
-    # If the model is a root model, the root annotation should be used to
-    # evaluate the complexity.
+def _resolve_root_annotation(annotation: Any, init_state: InitState | None = None) -> Any:
+    """A RootModel wraps its input directly, without a 'root' key in the decoded JSON."""
     annotation = _resolve_type_alias(annotation)
     if annotation is not None and _lenient_issubclass(annotation, RootModel) and annotation is not RootModel:
         annotation = cast('type[RootModel[Any]]', annotation)
@@ -168,7 +167,12 @@ def _annotation_is_complex(annotation: Any, metadata: list[Any], init_state: Ini
             _warn_if_field_info_incomplete(root_field, f'{annotation.__name__}.root', init_state)
         root_annotation = root_field.annotation
         if root_annotation is not None:  # pragma: no branch
-            annotation = root_annotation
+            annotation = _resolve_type_alias(root_annotation)
+    return annotation
+
+
+def _annotation_is_complex(annotation: Any, metadata: list[Any], init_state: InitState | None = None) -> bool:
+    annotation = _resolve_root_annotation(annotation, init_state)
 
     if any(isinstance(md, Json) for md in metadata):  # type: ignore[misc]
         return False
