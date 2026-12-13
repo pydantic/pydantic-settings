@@ -1826,6 +1826,13 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         """Use validation keys for the JSON argument, keeping the round-trip encoding of its leaves."""
         if isinstance(value, RootModel):
             return self._root_model_input(value.root, dumped)
+        # round_trip=True preserves Json[T] as a string. Restore validation keys inside it too.
+        if (
+            isinstance(dumped, str)
+            and dumped.startswith(('{', '['))
+            and (isinstance(value, (Mapping, list, tuple)) or _is_model_or_dataclass(type(value)))
+        ):
+            return json.dumps(self._root_model_input(value, json.loads(dumped)), separators=(',', ':'))
         if _is_model_or_dataclass(type(value)) and isinstance(dumped, dict):
             return self._root_model_keys(value, dumped)
         if isinstance(value, (list, tuple)) and isinstance(dumped, list):

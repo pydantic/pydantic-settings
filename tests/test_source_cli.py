@@ -5069,6 +5069,21 @@ def test_cli_serialize_root_model_validation_keys():
     assert CliApp.run(Cfg, cli_args=args) == cfg
 
 
+def test_cli_serialize_root_model_json_validation_keys():
+    class Pair(BaseModel):
+        left: int = Field(validation_alias='a', serialization_alias='b')
+        right: int = Field(validation_alias='b', serialization_alias='a')
+
+    class Cfg(BaseSettings):
+        value: RootModel[Json[Pair]]
+        nested: RootModel[list[Json[Pair]]]
+
+    pair = '{"a":7,"b":8}'
+    cfg = Cfg.model_validate({'value': pair, 'nested': [pair]})
+    args = CliApp.serialize(cfg)
+    assert CliApp.run(Cfg, cli_args=args) == cfg
+
+
 def test_cli_serialize_root_model_aliases_in_typed_mapping():
     class Item(BaseModel, extra='allow', populate_by_name=True):
         count: int = Field(0, alias='n')
