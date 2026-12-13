@@ -5069,6 +5069,21 @@ def test_cli_serialize_root_model_validation_keys():
     assert CliApp.run(Cfg, cli_args=args) == cfg
 
 
+def test_cli_serialize_root_model_aliases_in_typed_mapping():
+    class Item(BaseModel, extra='allow', populate_by_name=True):
+        count: int = Field(0, alias='n')
+        other: int = Field(0, validation_alias=AliasPath('payload', 0))
+
+    class Cfg(BaseSettings):
+        value: RootModel[dict[int, RootModel[Item]]]
+
+    data = {'4': {'n': 7, 'count': 8, 'other': 9}}
+    cfg = CliApp.run(Cfg, cli_args=['--value', json.dumps(data)])
+    args = CliApp.serialize(cfg)
+    assert json.loads(args[1]) == data
+    assert CliApp.run(Cfg, cli_args=args) == cfg
+
+
 def test_cli_serialize_root_model_json_decoding():
     class Cfg(BaseSettings):
         values: RootModel[Json[list[int]]]
@@ -5099,6 +5114,14 @@ def test_cli_serialize_root_model_unrepresentable_keys():
     class WithDuplicate(BaseSettings):
         value: RootModel[Duplicate]
 
+    class Colliding(BaseModel, extra='allow'):
+        count: int = Field(serialization_alias='out')
+
+    class WithCollision(BaseSettings):
+        value: RootModel[Colliding]
+
+    with pytest.raises(SettingsError, match='Duplicate output key'):
+        CliApp.serialize(CliApp.run(WithCollision, cli_args=['--value', '{"count":7,"out":8}']))
     with pytest.raises(SettingsError, match='alias path'):
         CliApp.serialize(CliApp.run(WithPath, cli_args=['--value', '{"numbers":[7]}']))
     with pytest.raises(SettingsError, match='Duplicate input key'):

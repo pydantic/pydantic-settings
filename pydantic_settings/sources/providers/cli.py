@@ -1815,7 +1815,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         return alias_path_only_defaults[arg_name]
 
     def _serialize_root_model(self, model: RootModel[Any], field: FieldInfo, arg: _CliArg) -> Any:
-        dumped = model.model_dump(mode='json', by_alias=False, round_trip=True)
+        dumped = model.model_dump(mode='json', by_alias=True, round_trip=True)
         value = self._root_model_input(model.root, dumped)
         # Complex arguments pass through JSON decoding before root validation.
         if isinstance(value, str) and not arg.is_no_decode and self.field_is_complex(field):
@@ -1827,26 +1827,34 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         if isinstance(value, RootModel):
             return self._root_model_input(value.root, dumped)
         if _is_model_or_dataclass(type(value)) and isinstance(dumped, dict):
-            fields = _get_model_fields(type(value))
-            by_alias = _validate_by_alias_enabled(_get_model_config(type(value)))
-            result: dict[str, Any] = {}
-            for name, item in dumped.items():
-                key = name
-                if name in fields:
-                    names, path_only = _get_alias_names(name, fields[name], validate_by_alias=by_alias)
-                    if path_only:
-                        raise SettingsError(f'Cannot serialize an alias path inside a RootModel: {name}')
-                    key = names[0]
-                    item = self._root_model_input(getattr(value, name), item)
-                if key in result:
-                    raise SettingsError(f'Duplicate input key inside a RootModel: {key}')
-                result[key] = item
-            return result
+            return self._root_model_keys(value, dumped)
         if isinstance(value, (list, tuple)) and isinstance(dumped, list):
             return [self._root_model_input(v, d) for v, d in zip(value, dumped, strict=True)]
         if isinstance(value, Mapping) and isinstance(dumped, dict):
-            return {k: self._root_model_input(value.get(k), v) for k, v in dumped.items()}
+            # JSON may stringify keys (e.g. dict[int, Model]), preserving iteration order.
+            return {k: self._root_model_input(v, d) for v, (k, d) in zip(value.values(), dumped.items(), strict=True)}
         return dumped
+
+    def _root_model_keys(self, value: Any, dumped: dict[str, Any]) -> dict[str, Any]:
+        fields = _get_model_fields(type(value))
+        config = _get_model_config(type(value))
+        by_alias = _validate_by_alias_enabled(config)
+        outputs = {f.serialization_alias if f.serialization_alias is not None else n: n for n, f in fields.items()}
+        if len(outputs) != len(fields) or outputs.keys() & (getattr(value, 'model_extra', None) or {}).keys():
+            raise SettingsError('Duplicate output key inside a RootModel')
+        result: dict[str, Any] = {}
+        for key, item in dumped.items():
+            if key in outputs:
+                name = outputs[key]
+                names, path_only = _get_alias_names(name, fields[name], validate_by_alias=by_alias)
+                if path_only and not _validate_by_name_enabled(config):
+                    raise SettingsError(f'Cannot serialize an alias path inside a RootModel: {name}')
+                key = name if path_only else names[0]
+                item = self._root_model_input(getattr(value, name), item)
+            if key in result:
+                raise SettingsError(f'Duplicate input key inside a RootModel: {key}')
+            result[key] = item
+        return result
 
     def _serialize_value(self, value: Any) -> str:
         # Write enum members by value, and convert container items such as enum members,
