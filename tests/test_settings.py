@@ -5004,8 +5004,12 @@ def test_dotenv_with_alias_and_env_prefix(tmp_path):
 @pytest.mark.parametrize('extra', ['ignore', 'allow'])
 @pytest.mark.parametrize(
     ('env_prefix_target', 'field_kwargs'),
-    [('variable', {'alias': 'bar'}), ('alias', {})],
-    ids=['alias', 'field_name'],
+    [
+        ('variable', {'alias': 'bar'}),
+        ('variable', {'validation_alias': AliasChoices('b1', 'b2')}),
+        ('alias', {}),
+    ],
+    ids=['alias', 'validation_alias', 'field_name'],
 )
 def test_dotenv_prefixed_extra_does_not_reach_unprefixed_key(tmp_path, extra, env_prefix_target, field_kwargs):
     p = tmp_path / '.env'
