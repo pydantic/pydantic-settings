@@ -78,7 +78,7 @@ from pydantic_settings.sources import (
     CliVariadicArg,
     get_subcommand,
 )
-from pydantic_settings.sources.providers.cli import _get_model_description
+from pydantic_settings.sources.providers.cli import _CliArg, _get_model_description
 
 ARGPARSE_OPTIONS_TEXT = 'options'
 
@@ -3973,6 +3973,69 @@ def test_cli_enum_default_through_nested_annotation(capsys, monkeypatch):
             Cfg()
 
         assert '(default: kiwi)' in capsys.readouterr().out
+
+
+def test_cli_enum_through_type_alias(capsys, monkeypatch):
+    class Pet(IntEnum):
+        dog = 0
+        cat = 1
+        big_bird = 2
+
+    PetAlias = typing_extensions.TypeAliasType('PetAlias', Pet)
+
+    class Cfg(BaseSettings, cli_prog_name='example.py'):
+        pet: PetAlias = Pet.dog
+        pets: list[PetAlias] = []
+
+    class KebabCfg(BaseSettings, cli_kebab_case='all'):
+        pet: PetAlias
+
+    cfg = CliApp.run(Cfg, cli_args=['--pet', 'cat', '--pets', 'cat,dog'])
+    assert cfg.model_dump() == {'pet': Pet.cat, 'pets': [Pet.cat, Pet.dog]}
+    assert CliApp.run(KebabCfg, cli_args=['--pet', 'big-bird']).pet is Pet.big_bird
+
+    with monkeypatch.context() as m:
+        m.setattr(sys, 'argv', ['example.py', '--help'])
+
+        with pytest.raises(SystemExit):
+            CliApp.run(Cfg)
+        assert (
+            capsys.readouterr().out
+            == f"""usage: example.py [-h] [--pet {{dog,cat,big_bird}}]
+                  [--pets list[{{dog,cat,big_bird}}]]
+
+{ARGPARSE_OPTIONS_TEXT}:
+  -h, --help            show this help message and exit
+  --pet {{dog,cat,big_bird}}
+                        (default: dog)
+  --pets list[{{dog,cat,big_bird}}]
+                        (default: [])
+"""
+        )
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='requires python 3.12 or higher')
+def test_cli_enum_through_recursive_type_alias(capsys, monkeypatch):
+    class Pet(IntEnum):
+        dog = 0
+        big_bird = 1
+
+    namespace = {'Pet': Pet}
+    exec('type Pets = dict[str, Pets] | Pet', namespace)
+    Pets = namespace['Pets']
+
+    class Cfg(BaseSettings, cli_prog_name='example.py'):
+        pets: Pets = Pet.dog
+
+    assert CliApp.run(Cfg, cli_args=['--pets', 'big_bird']).pets is Pet.big_bird
+    assert _CliArg.get_enum_names(Pets, 'all') == ('dog', 'big-bird')
+
+    with monkeypatch.context() as m:
+        m.setattr(sys, 'argv', ['example.py', '--help'])
+
+        with pytest.raises(SystemExit):
+            CliApp.run(Cfg)
+        assert '(default: dog)' in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
