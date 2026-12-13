@@ -1814,6 +1814,40 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         alias_default[alias_path_index] = value
         return alias_path_only_defaults[arg_name]
 
+    def _serialize_root_model(self, model: RootModel[Any], field: FieldInfo, arg: _CliArg) -> Any:
+        dumped = model.model_dump(mode='json', by_alias=False, round_trip=True)
+        value = self._root_model_input(model.root, dumped)
+        # Complex arguments pass through JSON decoding before root validation.
+        if isinstance(value, str) and not arg.is_no_decode and self.field_is_complex(field):
+            return json.dumps(value)
+        return value
+
+    def _root_model_input(self, value: Any, dumped: Any) -> Any:
+        """Use validation keys for the JSON argument, keeping the round-trip encoding of its leaves."""
+        if isinstance(value, RootModel):
+            return self._root_model_input(value.root, dumped)
+        if _is_model_or_dataclass(type(value)) and isinstance(dumped, dict):
+            fields = _get_model_fields(type(value))
+            by_alias = _validate_by_alias_enabled(_get_model_config(type(value)))
+            result: dict[str, Any] = {}
+            for name, item in dumped.items():
+                key = name
+                if name in fields:
+                    names, path_only = _get_alias_names(name, fields[name], validate_by_alias=by_alias)
+                    if path_only:
+                        raise SettingsError(f'Cannot serialize an alias path inside a RootModel: {name}')
+                    key = names[0]
+                    item = self._root_model_input(getattr(value, name), item)
+                if key in result:
+                    raise SettingsError(f'Duplicate input key inside a RootModel: {key}')
+                result[key] = item
+            return result
+        if isinstance(value, (list, tuple)) and isinstance(dumped, list):
+            return [self._root_model_input(v, d) for v, d in zip(value, dumped, strict=True)]
+        if isinstance(value, Mapping) and isinstance(dumped, dict):
+            return {k: self._root_model_input(value.get(k), v) for k, v in dumped.items()}
+        return dumped
+
     def _serialize_value(self, value: Any) -> str:
         # Write enum members by value, and convert container items such as enum members,
         # dates or decimals to JSON-compatible values, so the CLI parser can read them back.
@@ -1919,7 +1953,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                 field_info.annotation, '__pydantic_root_model__', False
             ):
                 # The parser registers a RootModel field as one argument for its root value.
-                field_value = model_default.model_dump(mode='json', by_alias=True, round_trip=True)
+                field_value = self._serialize_root_model(model_default, field_info, arg)
             elif _is_model_or_dataclass(type(model_default)):
                 sub_args = self._serialized_args(
                     model_default,

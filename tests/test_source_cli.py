@@ -5051,6 +5051,60 @@ def test_cli_serialize_root_model_values(list_style):
     assert CliApp.run(Cfg, cli_args=args) == cfg
 
 
+def test_cli_serialize_root_model_validation_keys():
+    class Pair(BaseModel):
+        left: int = Field(0, validation_alias='a', serialization_alias='b')
+        right: int = Field(0, validation_alias='b', serialization_alias='a')
+
+    class Payload(BaseModel, extra='allow'):
+        pairs: dict[str, list[Pair]] = Field(validation_alias=AliasChoices('pairs_in', 'items'))
+        count: int = Field(0, serialization_alias='out')
+
+    class Cfg(BaseSettings):
+        value: RootModel[Payload]
+
+    cfg = CliApp.run(Cfg, cli_args=['--value', '{"pairs_in":{"x":[{"a":7,"b":8}]},"count":12,"extra":42}'])
+    args = CliApp.serialize(cfg)
+    assert json.loads(args[1]) == {'pairs_in': {'x': [{'a': 7, 'b': 8}]}, 'count': 12, 'extra': 42}
+    assert CliApp.run(Cfg, cli_args=args) == cfg
+
+
+def test_cli_serialize_root_model_json_decoding():
+    class Cfg(BaseSettings):
+        values: RootModel[Json[list[int]]]
+        raw: Annotated[RootModel[Json[list[int]]], NoDecode]
+        scalar: RootModel[Json[int]]
+
+    class Disabled(BaseSettings, enable_decoding=False):
+        values: RootModel[Json[list[int]]]
+        forced: Annotated[RootModel[Json[dict[str, int]]], ForceDecode]
+
+    cfg = Cfg.model_validate({'values': '[1,2]', 'raw': '[3,4]', 'scalar': '7'})
+    disabled = Disabled.model_validate({'values': '[1,2]', 'forced': '{"k":3}'})
+    assert CliApp.run(Cfg, cli_args=CliApp.serialize(cfg)) == cfg
+    assert CliApp.run(Disabled, cli_args=CliApp.serialize(disabled)) == disabled
+
+
+def test_cli_serialize_root_model_unrepresentable_keys():
+    class PathOnly(BaseModel):
+        number: int = Field(validation_alias=AliasPath('numbers', 0))
+
+    class Duplicate(BaseModel):
+        left: int = Field(validation_alias='shared')
+        right: int = Field(validation_alias='shared')
+
+    class WithPath(BaseSettings):
+        value: RootModel[PathOnly]
+
+    class WithDuplicate(BaseSettings):
+        value: RootModel[Duplicate]
+
+    with pytest.raises(SettingsError, match='alias path'):
+        CliApp.serialize(CliApp.run(WithPath, cli_args=['--value', '{"numbers":[7]}']))
+    with pytest.raises(SettingsError, match='Duplicate input key'):
+        CliApp.serialize(CliApp.run(WithDuplicate, cli_args=['--value', '{"shared":7}']))
+
+
 @pytest.mark.parametrize('flag', ['--verbose', '--no-verbose'])
 def test_cli_serialize_root_model_boolean_flag(flag):
     class Cfg(BaseSettings, cli_implicit_flags=True):
