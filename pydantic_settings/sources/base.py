@@ -31,7 +31,6 @@ from .types import (
 )
 from .utils import (
     InitState,
-    _annotation_contains_decimal,
     _annotation_is_complex,
     _get_alias_names,
     _get_env_var_key,
@@ -40,7 +39,6 @@ from .utils import (
     _get_model_config,
     _get_model_fields,
     _is_model_or_dataclass,
-    _parse_json_float,
     _resolve_setting,
     _resolve_type_alias,
     _strip_annotated,
@@ -215,10 +213,7 @@ class PydanticBaseSettingsSource(ABC):
         ):
             return value
 
-        # JSON numbers are read as floats by default, which drops digits and trailing zeros that a `Decimal`
-        # field would keep, e.g. `1.10` or `0.1234567890123456789`.
-        parse_float = _parse_json_float if field and _annotation_contains_decimal(field.annotation) else None
-        return json.loads(value, parse_float=parse_float)
+        return json.loads(value)
 
     @abstractmethod
     def __call__(self) -> dict[str, Any]:
