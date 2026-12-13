@@ -5003,29 +5003,49 @@ def test_dotenv_with_alias_and_env_prefix(tmp_path):
 
 @pytest.mark.parametrize('extra', ['ignore', 'allow'])
 @pytest.mark.parametrize(
-    ('env_prefix_target', 'field_kwargs'),
+    ('env_prefix_target', 'field_name', 'field_kwargs', 'dotenv_key'),
     [
-        ('variable', {'alias': 'bar'}),
-        ('variable', {'validation_alias': AliasChoices('b1', 'b2')}),
-        ('alias', {}),
+        # alias and field name differ; the old guard already blocked via the alias key
+        ('variable', 'bar_alias', {'alias': 'bar'}, 'xxx__bar'),
+        # validation_alias hides the field name from _extract_field_info; without also
+        # guarding field names, xxx__bar strips to extra `bar` and model_dump() disagrees
+        # with the attribute (Ammar's review on #1217)
+        ('variable', 'bar', {'validation_alias': AliasChoices('b1', 'b2')}, 'xxx__bar'),
+        ('variable', 'bar', {'validation_alias': 'b1'}, 'xxx__bar'),
+        ('variable', 'apple', {'validation_alias': AliasPath('fruits', 0)}, 'xxx__apple'),
+        ('alias', 'bar', {}, 'xxx__bar'),
     ],
-    ids=['alias', 'validation_alias', 'field_name'],
+    ids=[
+        'alias_differs_from_field_name',
+        'validation_alias_choices',
+        'validation_alias_str',
+        'validation_alias_path',
+        'field_name',
+    ],
 )
-def test_dotenv_prefixed_extra_does_not_reach_unprefixed_key(tmp_path, extra, env_prefix_target, field_kwargs):
+def test_dotenv_prefixed_extra_does_not_reach_unprefixed_key(
+    tmp_path, extra, env_prefix_target, field_name, field_kwargs, dotenv_key
+):
     p = tmp_path / '.env'
-    p.write_text('xxx__bar=2')
+    p.write_text(f'{dotenv_key}=2')
 
-    class Settings(BaseSettings):
-        model_config = SettingsConfigDict(
-            env_file=p, env_prefix='xxx__', env_prefix_target=env_prefix_target, extra=extra
-        )
-
-        bar: str = Field('default', **field_kwargs)
+    Settings = type(
+        'Settings',
+        (BaseSettings,),
+        {
+            '__annotations__': {field_name: str},
+            field_name: Field('default', **field_kwargs),
+            'model_config': SettingsConfigDict(
+                env_file=p, env_prefix='xxx__', env_prefix_target=env_prefix_target, extra=extra
+            ),
+        },
+    )
 
     s = Settings()
-    assert s.bar == 'default'
+    assert getattr(s, field_name) == 'default'
+    assert s.model_dump()[field_name] == 'default'
     if extra == 'allow':
-        assert s.model_extra == {'xxx__bar': '2'}
+        assert s.model_extra == {dotenv_key: '2'}
 
 
 def test_dotenv_with_alias_and_env_prefix_nested(tmp_path):
