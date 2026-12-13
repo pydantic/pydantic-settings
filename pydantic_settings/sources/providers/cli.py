@@ -21,7 +21,7 @@ from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from enum import Enum
-from functools import cached_property
+from functools import cached_property, partial
 from itertools import chain
 from textwrap import dedent
 from types import SimpleNamespace
@@ -84,17 +84,18 @@ from ..utils import (
 )
 from .env import EnvSettingsSource
 
+_SerializeOption = Callable[[], list[str | list[Any] | dict[str, Any]]]
+
 
 class _SerializedPositional(NamedTuple):
-    tokens: list[str]
+    arg: _CliArg
+    serialize: Callable[[], list[str]]
     is_default: bool
-    minimum_tokens: int
-    options: tuple[str, ...] = ()
-    needs_terminator: bool = False
+    options: tuple[_SerializeOption, ...] = ()
 
 
 class _SerializedArgs(TypedDict):
-    optional: list[str]
+    optional: list[_SerializeOption]
     positional: list[_SerializedPositional]
     subcommand: list[str]
     unknown: list[str]
@@ -1872,28 +1873,42 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         positionals_first: bool,
         allow_terminator: bool = True,
     ) -> list[str]:
-        positional_chunks: list[_SerializedPositional] = []
+        positional_chunks: list[tuple[_SerializedPositional, list[str]]] = []
         preserve_defaults = False
-        for arg in reversed(serialized_args['positional']):
-            if preserve_defaults or not arg.is_default:
-                positional_chunks.append(arg)
-            # Tokens beyond a required positional's minimum can otherwise be assigned to an earlier default.
-            preserve_defaults |= not arg.is_default and len(arg.tokens) > arg.minimum_tokens
+        needs_terminator = False
+        for slot in reversed(serialized_args['positional']):
+            if slot.is_default and not preserve_defaults:
+                continue
+            tokens = slot.serialize()
+            positional_chunks.append((slot, tokens))
+            if slot.is_default:
+                needs_terminator |= any(
+                    token == '--' or slot.arg.parser._parse_optional(token) is not None for token in tokens
+                )
+            else:
+                # Tokens beyond the required minimum can be assigned to an earlier default.
+                minimum = int(slot.arg.kwargs.get('nargs') not in ('?', '*'))
+                preserve_defaults |= len(tokens) > minimum
         positional_chunks.reverse()
-        needs_terminator = any(arg.needs_terminator for arg in positional_chunks)
         if needs_terminator and (
             not allow_terminator
             or serialized_args['unknown']
             or serialized_args['subcommand']
-            or (positionals_first and (serialized_args['optional'] or any(arg.options for arg in positional_chunks)))
+            or (
+                positionals_first
+                and (serialized_args['optional'] or any(slot.options for slot, _ in positional_chunks))
+            )
         ):
             # A terminator can change which parser consumes a token in these layouts. Keep the prior omission of
             # default-valued positionals in this segment so padding cannot introduce an executable option.
-            positional_chunks = [arg for arg in positional_chunks if not arg.is_default]
+            positional_chunks = [(slot, tokens) for slot, tokens in positional_chunks if not slot.is_default]
             needs_terminator = False
         positionals = ['--'] if needs_terminator else []
-        positionals.extend(chain.from_iterable(arg.tokens for arg in positional_chunks))
-        optionals = serialized_args['optional'] + list(chain.from_iterable(arg.options for arg in positional_chunks))
+        positionals.extend(chain.from_iterable(tokens for _, tokens in positional_chunks))
+        options = serialized_args['optional'] + list(chain.from_iterable(slot.options for slot, _ in positional_chunks))
+        # Only convert options of retained models. Complete shared alias containers before encoding them.
+        values = [token for serialize in options for token in serialize()]
+        optionals = [json.dumps(value) if not isinstance(value, str) else value for value in values]
         known = positionals + optionals if positionals_first else optionals + positionals
         # This level's unknown args are emitted before its subcommand tokens. Everything after a subcommand token
         # is parsed by that subcommand, so unknowns placed there would come back on the wrong field. That ordering
@@ -1914,18 +1929,11 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             return [f'{arg_name}={value}']
         return [arg_name, value]
 
-    def _serialize_positional_arg(self, arg: _CliArg, value: Any, is_default: bool) -> _SerializedPositional:
+    def _serialize_positional_arg(self, arg: _CliArg, value: Any) -> list[str]:
         if isinstance(value, list) and (value or arg.is_no_decode):
-            tokens = [self._serialize_value(item) for item in value]
-        else:
-            # Keep an empty list as '[]' so it is not dropped and replaced by the default when parsed.
-            tokens = [self._serialize_value(value)]
-        needs_terminator = is_default and any(
-            token == '--' or arg.parser._parse_optional(token) is not None for token in tokens
-        )
-        return _SerializedPositional(
-            tokens, is_default, int(arg.kwargs.get('nargs') not in ('?', '*')), needs_terminator=needs_terminator
-        )
+            return [self._serialize_value(item) for item in value]
+        # Keep an empty list as '[]' so it is not dropped and replaced by the default when parsed.
+        return [self._serialize_value(value)]
 
     def _serialize_named_arg(
         self,
@@ -1981,7 +1989,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         arg_prefix = self.env_prefix if _arg_prefix is None else _arg_prefix
         parser = cast(ArgumentParser, self.root_parser) if _parser is None else _parser
         alias_path_only_defaults: dict[str, Any] = {}
-        optional_args: list[str | list[Any] | dict[str, Any]] = []
+        optional_args: list[_SerializeOption] = []
         positional_args: list[_SerializedPositional] = []
         variadic_positionals: list[_SerializedPositional] = []
         nested_positionals: list[_SerializedPositional] = []
@@ -2062,15 +2070,21 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
 
             if is_positional:
                 chunks = variadic_positionals if arg.is_append_action else positional_args
-                chunks.append(self._serialize_positional_arg(arg, model_default, _is_default_model or is_default))
+                chunks.append(
+                    _SerializedPositional(
+                        arg,
+                        partial(self._serialize_positional_arg, arg, model_default),
+                        _is_default_model or is_default,
+                    )
+                )
                 continue
 
-            optional_args += self._serialize_named_arg(
-                arg, model_default, alias_path_only_defaults, list_style, dict_style
+            optional_args.append(
+                partial(self._serialize_named_arg, arg, model_default, alias_path_only_defaults, list_style, dict_style)
             )
 
         return {
-            'optional': [json.dumps(value) if not isinstance(value, str) else value for value in optional_args],
+            'optional': optional_args,
             # The parser registers local scalars, local variadics, then nested positional arguments.
             'positional': positional_args + variadic_positionals + nested_positionals,
             'subcommand': subcommand_args,

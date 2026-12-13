@@ -5036,6 +5036,32 @@ def test_cli_serialize_preserves_positional_order_with_default_nested_options():
     assert CliApp.run(Cfg, cli_args=args) == cfg
 
 
+def test_cli_serialize_skips_unused_positional_default():
+    class Cfg(BaseSettings):
+        queue: CliPositionalArg[deque[str]] = deque(['first', 'second'])
+        count: int = 0
+
+    cfg = CliApp.run(Cfg, cli_args=['--count', '4'])
+    args = CliApp.serialize(cfg)
+    assert args == ['--count', '4']
+    assert CliApp.run(Cfg, cli_args=args) == cfg
+
+
+def test_cli_serialize_skips_options_of_unused_default_model():
+    class Child(BaseModel):
+        value: int = Field(validation_alias=AliasPath('payload', 'value'))
+        name: CliPositionalArg[str] = 'default'
+
+    class Cfg(BaseSettings):
+        child: Child = Child(payload={'value': 7})
+        count: int = 0
+
+    cfg = CliApp.run(Cfg, cli_args=['--count', '4'])
+    args = CliApp.serialize(cfg)
+    assert args == ['--count', '4']
+    assert CliApp.run(Cfg, cli_args=args) == cfg
+
+
 def test_cli_serialize_omits_default_positional_with_an_alias_path():
     class AliasChild(BaseModel):
         alias_value: CliPositionalArg[str] = Field('intrinsic', validation_alias=AliasPath('values', 0))
