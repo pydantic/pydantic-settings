@@ -4510,6 +4510,32 @@ def test_settings_converts_json_items_through_named_type_aliases(env, tmp_path, 
     assert settings.fruits[1] is FruitsEnum.lime
 
 
+def test_env_parse_enums_through_enum_type_alias(env):
+    T = TypeVar('T')
+    Values = TypeAliasType('Values', list[T], type_params=(T,))
+    FruitAlias = TypeAliasType('FruitAlias', FruitsEnum)
+
+    class NestedEnum(BaseModel):
+        fruit: FruitAlias
+
+    class Settings(BaseSettings, env_parse_enums=True, env_nested_delimiter='__'):
+        fruit: FruitAlias
+        fruits: list[FruitAlias]
+        aliased_fruits: Values[FruitAlias]
+        nested: NestedEnum
+
+    env.set('fruit', 'kiwi')
+    env.set('fruits', '["kiwi", "lime"]')
+    env.set('aliased_fruits', '["lime"]')
+    env.set('nested__fruit', 'lime')
+
+    settings = Settings()
+    assert settings.fruit is FruitsEnum.kiwi
+    assert settings.fruits == [FruitsEnum.kiwi, FruitsEnum.lime]
+    assert settings.aliased_fruits == [FruitsEnum.lime]
+    assert settings.nested.fruit is FruitsEnum.lime
+
+
 def test_env_parse_enums(env):
     class NestedEnum(BaseModel):
         fruit: FruitsEnum
