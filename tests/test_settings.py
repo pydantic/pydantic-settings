@@ -6227,6 +6227,41 @@ def test_env_strict_coercion_optional_strict_types(env):
     assert s.my_int == 42
 
 
+def test_env_strict_coercion_nested_dict_values(env):
+    """Dict values set with the nested delimiter are coerced from strings like top-level values."""
+
+    class Server(BaseModel):
+        host: str = ''
+
+    class Settings(BaseSettings, env_nested_delimiter='__', strict=True):
+        ports: dict[str, int] = {}
+        limits: dict[str, dict[str, float]] = {}
+        flags: dict[str, StrictBool | None] = {}
+        servers: dict[str, Server] = {}
+
+    env.set('PORTS__http', '80')
+    env.set('LIMITS__cpu__max', '1.5')
+    env.set('FLAGS__debug', 'true')
+    env.set('SERVERS__main__host', 'localhost')
+    expected = {
+        'ports': {'http': 80},
+        'limits': {'cpu': {'max': 1.5}},
+        'flags': {'debug': True},
+        'servers': {'main': {'host': 'localhost'}},
+    }
+    assert Settings().model_dump() == expected
+
+    class Item:
+        pass
+
+    class ArbitrarySettings(BaseSettings, env_nested_delimiter='__', strict=True, arbitrary_types_allowed=True):
+        items: dict[str, Item] = {}
+
+    env.set('ITEMS__a', 'x')
+    with pytest.raises(ValidationError, match='instance of'):
+        ArbitrarySettings()
+
+
 def test_env_strict_coercion_non_json_value(env):
     class Settings(BaseSettings):
         my_bool: StrictBool | None = None
