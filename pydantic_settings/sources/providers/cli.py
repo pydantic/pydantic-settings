@@ -39,7 +39,7 @@ from typing import (
     overload,
 )
 
-from pydantic import AliasChoices, AliasPath, BaseModel, Field, PrivateAttr, TypeAdapter
+from pydantic import AliasChoices, AliasPath, BaseModel, Field, Json, PrivateAttr, TypeAdapter
 from pydantic._internal._repr import Representation
 from pydantic._internal._utils import is_model_class
 from pydantic.dataclasses import is_pydantic_dataclass
@@ -1814,13 +1814,20 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         alias_default[alias_path_index] = value
         return alias_path_only_defaults[arg_name]
 
-    def _serialize_value(self, value: Any) -> str:
+    def _serialize_value(self, value: Any, field_info: FieldInfo | None = None) -> str:
         # Write enum members by value, and convert container items such as enum members,
         # dates or decimals to JSON-compatible values, so the CLI parser can read them back.
         if isinstance(value, Enum):
             value = value.value
         if value is None:
             return self.cli_parse_none_str
+        # Json[T] expects JSON text again, even when validation returned a string or a boolean.
+        if (
+            field_info is not None
+            and isinstance(value, (str, bool))
+            and any(isinstance(md, Json) for md in _get_field_metadata(field_info))  # type: ignore[misc]
+        ):
+            return json.dumps(value)
         if isinstance(value, (Mapping, Sequence, AbstractSet)) and not isinstance(value, (str, bytes, bytearray)):
             return json.dumps(to_jsonable_python(value))
         return str(value)
@@ -1930,7 +1937,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
 
             matched = re.match(r'(-*)(.+)', arg.preferred_arg_name)
             flag_chars, arg_name = matched.groups() if matched else ('', '')
-            value: str | list[Any] | dict[str, Any] = self._serialize_value(model_default)
+            value: str | list[Any] | dict[str, Any] = self._serialize_value(model_default, field_info)
 
             if arg.is_alias_path_only:
                 # For alias path only, we won't know the complete value until we've finished parsing the entire class. In
@@ -1943,7 +1950,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     positional_args += [self._serialize_value(value) for value in model_default]
                 else:
                     # Keep an empty list as '[]' so it is not dropped and replaced by the default when parsed.
-                    positional_args.append(self._serialize_value(model_default))
+                    positional_args.append(self._serialize_value(model_default, field_info))
                 continue
 
             # Note: prepend 'no-' for boolean optional action flag if model_default value is False and flag is not a short option

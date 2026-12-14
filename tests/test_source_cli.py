@@ -41,6 +41,7 @@ from pydantic import (
     Field,
     GetCoreSchemaHandler,
     IPvAnyAddress,
+    Json,
     RootModel,
     SecretStr,
     Tag,
@@ -5277,6 +5278,26 @@ def test_cli_serialize_none_enum_value(config, expected_none_str):
 
     assert serialized_cli_args == ['--mode', expected_none_str, expected_none_str]
     assert CliApp.run(Cfg, cli_args=serialized_cli_args).model_dump() == cfg.model_dump()
+
+
+def test_cli_serialize_json_scalars():
+    class Settings(BaseSettings):
+        title: Json[str]
+        enabled: Json[bool]
+        code: Json[str | int]
+        plain: str
+
+    settings = Settings(title=json.dumps('a "quoted" title'), enabled='false', code='"12"', plain='12')
+    args = CliApp.serialize(settings)
+    assert CliApp.run(Settings, cli_args=args) == settings
+
+
+def test_cli_serialize_json_positional():
+    class Settings(BaseSettings):
+        value: CliPositionalArg[Json[str | bool]]
+
+    settings = Settings(value='"true"')
+    assert CliApp.run(Settings, cli_args=CliApp.serialize(settings)).value == 'true'
 
 
 def test_cli_serialize_enum_values():
