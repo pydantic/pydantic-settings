@@ -866,8 +866,12 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         count = 1
         close_delim = '}' if item.startswith('{') else ']'
         in_str = False
-        for consumed in range(1, len(item)):
-            if item[consumed] == '"' and item[consumed - 1] != '\\':
+        positions = iter(range(1, len(item)))
+        for consumed in positions:
+            if in_str and item[consumed] == '\\':
+                # Skip the escaped character so a pair of backslashes leaves the closing quote visible.
+                next(positions, None)
+            elif item[consumed] == '"':
                 in_str = not in_str
             elif in_str:
                 continue
