@@ -781,8 +781,15 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         decode_list: list[str] = []
         is_use_decode: bool | None = None
         cli_arg_map = self._parser_map.get(field_name, {})
+        tuple_types: tuple[Any, ...] = ()
         try:
-            list_adapter: Any = TypeAdapter(cast('Any', next(iter(cli_arg_map.values())).field_info.annotation))
+            annotation = next(iter(cli_arg_map.values())).field_info.annotation
+            # A one-item probe cannot tell us which positions of a fixed tuple expect strings.
+            members = [t for t in _get_union_members(annotation) if t is not type(None)]
+            # Integer keys describe individual AliasPath fields, not the collection itself.
+            if cli_arg_map.keys() == {None} and len(members) == 1 and _is_fixed_length_tuple(members[0]):
+                tuple_types = get_args(members[0])
+            list_adapter: Any = TypeAdapter(cast('Any', annotation))
             is_num_type_str = type(next(iter(list_adapter.validate_python(['1'])))) is str
         except Exception:
             is_num_type_str = None
@@ -796,7 +803,13 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             if is_use_decode:
                 unquoted_item = item[1:-1] if item.startswith('"') and item.endswith('"') else item
                 if _JSON_NUMBER.fullmatch(unquoted_item):
-                    item = f'"{unquoted_item}"' if is_num_type_str else unquoted_item
+                    quote = is_num_type_str
+                    if len(tuple_types) > 1 and index < len(tuple_types):
+                        types = [t for t in _get_union_members(tuple_types[index]) if t is not type(None)]
+                        # For a union such as str | int, keep the distinction between "1" and 1.
+                        if str in types:
+                            quote = types == [str] or item.startswith('"')
+                    item = f'"{unquoted_item}"' if quote else unquoted_item
             elif item.startswith('"') and item.endswith('"'):
                 item = item[1:-1]
             decode_list.append(item)
