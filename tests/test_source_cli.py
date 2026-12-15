@@ -11,7 +11,7 @@ from collections.abc import MutableMapping, MutableSequence
 from copy import deepcopy
 from datetime import date
 from decimal import Decimal
-from enum import Enum, IntEnum
+from enum import Enum, IntEnum, StrEnum
 from pathlib import Path, PureWindowsPath
 from string import ascii_letters
 from typing import (  # noqa: UP035
@@ -5277,6 +5277,48 @@ def test_cli_serialize_none_enum_value(config, expected_none_str):
 
     assert serialized_cli_args == ['--mode', expected_none_str, expected_none_str]
     assert CliApp.run(Cfg, cli_args=serialized_cli_args).model_dump() == cfg.model_dump()
+
+
+@pytest.mark.parametrize(
+    'kebab_case, value, expected',
+    [
+        (False, 'NEW_FORMAT', 'OLD_FORMAT'),
+        ('all', 'NEW-FORMAT', 'OLD-FORMAT'),
+        ('all', 'OLD_FORMAT', 'OLD-FORMAT'),
+        ('all', 'ALIAS', 'ALIAS'),
+        (False, 'NEW-FORMAT', 'NEW-FORMAT'),
+    ],
+)
+def test_cli_serialize_enum_value_matching_member_name(kebab_case, value, expected):
+    class Mode(Enum):
+        OLD_FORMAT = value
+        ALIAS = OLD_FORMAT
+        NEW_FORMAT = 'stable'
+
+    class Cfg(BaseSettings):
+        model_config = SettingsConfigDict(cli_kebab_case=kebab_case)
+        mode: Mode
+        pos: CliPositionalArg[Mode]
+
+    cfg = Cfg(mode=Mode.OLD_FORMAT, pos=Mode.OLD_FORMAT)
+    args = CliApp.serialize(cfg)
+    assert args == ['--mode', expected, expected]
+    assert CliApp.run(Cfg, cli_args=args) == cfg
+
+
+def test_cli_serialize_enum_value_without_name_parsing():
+    class Mode(StrEnum):
+        OLD = 'CURRENT'
+        CURRENT = 'stable'
+
+    class Cfg(BaseSettings):
+        fixed: Literal[Mode.OLD]
+        nested: Mode = Field(validation_alias=AliasPath('modes', 0))
+
+    cfg = Cfg(fixed=Mode.OLD, modes=[Mode.OLD])
+    args = CliApp.serialize(cfg)
+    assert args == ['--fixed', 'CURRENT', '--modes', '["CURRENT"]']
+    assert CliApp.run(Cfg, cli_args=args) == cfg
 
 
 def test_cli_serialize_enum_values():
