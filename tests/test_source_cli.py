@@ -1808,6 +1808,23 @@ def test_cli_quoted_list_values_require_a_separator(value):
         Settings(_cli_parse_args=['--values', value])
 
 
+@pytest.mark.parametrize(
+    'annotation,values',
+    [
+        (list[str | int], ['5', 5]),
+        (list[int | str], ['5', 5]),
+        (list[str | float], ['1.5', 1.5]),
+    ],
+)
+def test_cli_json_list_preserves_string_and_number_types(annotation, values):
+    class Settings(BaseSettings):
+        items: annotation
+
+    args = CliApp.serialize(Settings(items=values))
+    assert CliApp.run(Settings, cli_args=args).items == values
+    assert CliApp.run(Settings, cli_args=[*args, '--items', '6']).items == [*values, '6']
+
+
 @pytest.mark.parametrize('arg_spaces', [no_add_cli_arg_spaces, add_cli_arg_spaces])
 def test_cli_list_json_value_parsing(arg_spaces):
     class Cfg(BaseSettings):

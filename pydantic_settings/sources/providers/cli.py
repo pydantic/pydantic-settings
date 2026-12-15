@@ -773,7 +773,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
 
         return merge_type, inferred_type
 
-    def _merged_list_to_str(self, merged_list: list[str], field_name: str) -> str:
+    def _merged_list_to_str(self, merged_list: list[str], field_name: str, json_item_indexes: set[int]) -> str:
         if not merged_list:
             # `nargs='*'` accepts the option with no values, which consumes nothing.
             # There is no cli_arg left to infer decoding from, and '' is not decodable.
@@ -781,8 +781,18 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         decode_list: list[str] = []
         is_use_decode: bool | None = None
         cli_arg_map = self._parser_map.get(field_name, {})
+        cli_arg = next(iter(cli_arg_map.values()), None)
+        annotation = cli_arg.field_info.annotation if cli_arg else None
+        json_number_types: set[type] = set()
+        if json_item_indexes:
+            for member in _get_union_members(annotation):
+                args = get_args(member)
+                if get_origin(member) is list and args:
+                    item_types = _get_union_members(args[0])
+                    if str in item_types:
+                        json_number_types.update(type_ for type_ in (int, float) if type_ in item_types)
         try:
-            list_adapter: Any = TypeAdapter(cast('Any', next(iter(cli_arg_map.values())).field_info.annotation))
+            list_adapter: Any = TypeAdapter(cast('Any', annotation))
             is_num_type_str = type(next(iter(list_adapter.validate_python(['1'])))) is str
         except Exception:
             is_num_type_str = None
@@ -796,7 +806,15 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             if is_use_decode:
                 unquoted_item = item[1:-1] if item.startswith('"') and item.endswith('"') else item
                 if _JSON_NUMBER.fullmatch(unquoted_item):
-                    item = f'"{unquoted_item}"' if is_num_type_str else unquoted_item
+                    # Only apply the CLI number inference when the JSON token type cannot be kept.
+                    is_json_float = any(marker in unquoted_item for marker in '.eE')
+                    preserve_json_type = (
+                        index in json_item_indexes
+                        and bool(json_number_types)
+                        and (item != unquoted_item or not is_json_float or float in json_number_types)
+                    )
+                    if not preserve_json_type:
+                        item = f'"{unquoted_item}"' if is_num_type_str else unquoted_item
             elif item.startswith('"') and item.endswith('"'):
                 item = item[1:-1]
             decode_list.append(item)
@@ -806,6 +824,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
     def _merge_parsed_list(self, parsed_list: list[str], field_name: str) -> str:
         try:
             merged_list: list[str] = []
+            json_item_indexes: set[int] = set()
             is_last_consumed_a_value = False
             merge_type, inferred_type = self._get_merge_parsed_list_types(parsed_list, field_name)
             for val in parsed_list:
@@ -814,11 +833,10 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     # list.
                     break
                 val = val.strip()
-                is_empty_array = False
                 is_json_array = val.startswith('[') and val.endswith(']')
-                if is_json_array:
-                    val = val[1:-1].strip()
-                    is_empty_array = not val
+                val = val[1:-1].strip() if is_json_array else val
+                is_empty_array = is_json_array and not val
+                start_index = len(merged_list)
                 while val:
                     val = val.strip()
                     if val.startswith(','):
@@ -842,6 +860,8 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                                     val, merged_list, merge_type, decode, is_json_array
                                 )
                         is_last_consumed_a_value = True
+                if is_json_array:
+                    json_item_indexes.update(range(start_index, len(merged_list)))
                 if not is_last_consumed_a_value and not is_empty_array:
                     # An explicitly empty array contributes no items, unlike a missing value.
                     val = self._consume_comma(val, merged_list, is_last_consumed_a_value)
@@ -849,7 +869,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             if merge_type is str:
                 return merged_list[0]
             if merge_type is list:
-                return self._merged_list_to_str(merged_list, field_name)
+                return self._merged_list_to_str(merged_list, field_name, json_item_indexes)
             merged_dict: dict[str, str] = {}
             for item in merged_list:
                 merged_dict.update(json.loads(item))
