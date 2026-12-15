@@ -1814,6 +1814,7 @@ def test_cli_quoted_list_values_require_a_separator(value):
         (list[str | int], ['5', 5]),
         (list[int | str], ['5', 5]),
         (list[str | float], ['1.5', 1.5]),
+        (list[Any], ['5', 5, '007', '1.5', 1.5, None, False]),
     ],
 )
 def test_cli_json_list_preserves_string_and_number_types(annotation, values):

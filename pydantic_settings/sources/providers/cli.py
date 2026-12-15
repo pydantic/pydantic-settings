@@ -789,8 +789,9 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                 args = get_args(member)
                 if get_origin(member) is list and args:
                     item_types = _get_union_members(args[0])
-                    if str in item_types:
-                        json_number_types.update(type_ for type_ in (int, float) if type_ in item_types)
+                    accepts_any = Any in item_types
+                    if accepts_any or str in item_types:
+                        json_number_types.update(type_ for type_ in (int, float) if accepts_any or type_ in item_types)
         try:
             list_adapter: Any = TypeAdapter(cast('Any', annotation))
             is_num_type_str = type(next(iter(list_adapter.validate_python(['1'])))) is str
