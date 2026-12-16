@@ -46,6 +46,7 @@ from pydantic import (
     StrictInt,
     Tag,
     ValidationError,
+    ValidationInfo,
     computed_field,
     field_serializer,
     field_validator,
@@ -6142,6 +6143,32 @@ def test_env_strict_coercion(env):
             'my_int': 1,
         },
     }
+
+
+def test_model_validate_strict_argument(env):
+    class Settings(BaseSettings):
+        my_bool: bool
+        my_int: int = 0
+
+    env.set('MY_INT', '1')
+    with pytest.raises(ValidationError, match='bool_type'):
+        Settings.model_validate({'my_bool': 0}, strict=True)
+    with pytest.raises(ValidationError, match='bool_type'):
+        Settings.model_validate_json('{"my_bool": 0}', strict=True)
+    assert Settings.model_validate({'my_bool': True}, strict=True).model_dump() == {'my_bool': True, 'my_int': 1}
+
+
+def test_model_validate_context_argument(env):
+    class Settings(BaseSettings):
+        name: str
+
+        @field_validator('name')
+        @classmethod
+        def add_suffix(cls, value: str, info: ValidationInfo) -> str:
+            return value + info.context['suffix']
+
+    assert Settings.model_validate({'name': 'a'}, context={'suffix': '!'}).name == 'a!'
+    assert Settings.model_validate_json('{"name": "a"}', context={'suffix': '?'}).name == 'a?'
 
 
 def test_env_strict_coercion_json_string_items(env):
