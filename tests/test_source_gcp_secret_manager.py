@@ -1359,3 +1359,132 @@ class TestGoogleSecretManagerSettingsSource:
                 )
 
         assert Settings().database.password == 'pinned-value'
+
+    @pytest.mark.parametrize('case_sensitive', [True, False])
+    def test_nested_loading_does_not_access_unrelated_or_sibling_pinned_secrets(
+        self, mock_secret_client_factory, case_sensitive
+    ):
+        client = mock_secret_client_factory(
+            [
+                {'name': 'database__host', 'value': 'localhost'},
+                {'name': 'cache__token', 'value': 'latest-cache-token'},
+                {'name': 'cache__token', 'version': '2', 'value': 'pinned-cache-token'},
+                {'name': 'top_pinned', 'value': 'latest-top'},
+                {'name': 'top_pinned', 'version': '1', 'value': 'pinned-top'},
+                {'name': 'unrelated_secret', 'value': 'do-not-read'},
+            ]
+        )
+
+        class Database(BaseModel):
+            host: str = 'default'
+
+        class Cache(BaseModel):
+            token: Annotated[str, SecretVersion('2')]
+
+        class Unused(BaseModel):
+            value: str = 'unused'
+
+        class Settings(BaseSettings):
+            model_config = SettingsConfigDict(env_nested_delimiter='__')
+            top_pinned: Annotated[str, SecretVersion('1')]
+            database: Database = Database()
+            cache: Cache
+            unused: Unused = Unused()
+
+            @classmethod
+            def settings_customise_sources(
+                cls,
+                settings_cls: type[BaseSettings],
+                init_settings: PydanticBaseSettingsSource,
+                env_settings: PydanticBaseSettingsSource,
+                dotenv_settings: PydanticBaseSettingsSource,
+                file_secret_settings: PydanticBaseSettingsSource,
+            ) -> tuple[PydanticBaseSettingsSource, ...]:
+                return (
+                    GoogleSecretManagerSettingsSource(
+                        settings_cls, secret_client=client, project_id='test-project', case_sensitive=case_sensitive
+                    ),
+                )
+
+        s = Settings()
+        assert s.top_pinned == 'pinned-top'
+        assert s.database.host == 'localhost'
+        assert s.cache.token == 'pinned-cache-token'
+        assert s.unused.value == 'unused'
+
+        accessed = {
+            call.kwargs['name'] if 'name' in call.kwargs else call.args[0]
+            for call in client.access_secret_version.call_args_list
+        }
+        assert 'projects/test-project/secrets/unrelated_secret/versions/latest' not in accessed
+        assert 'projects/test-project/secrets/top_pinned/versions/latest' not in accessed
+        assert 'projects/test-project/secrets/top_pinned/versions/1' in accessed
+        assert 'projects/test-project/secrets/cache__token/versions/latest' not in accessed
+        assert 'projects/test-project/secrets/cache__token/versions/2' in accessed
+        assert 'projects/test-project/secrets/database__host/versions/latest' in accessed
+
+    def test_nested_field_without_matching_secrets_does_not_access_secrets(self, mock_secret_client_factory):
+        client = mock_secret_client_factory([{'name': 'unrelated_secret', 'value': 'do-not-read'}])
+
+        class Database(BaseModel):
+            host: str = 'default'
+
+        class Settings(BaseSettings):
+            model_config = SettingsConfigDict(env_nested_delimiter='__')
+            database: Database = Database()
+
+            @classmethod
+            def settings_customise_sources(
+                cls,
+                settings_cls: type[BaseSettings],
+                init_settings: PydanticBaseSettingsSource,
+                env_settings: PydanticBaseSettingsSource,
+                dotenv_settings: PydanticBaseSettingsSource,
+                file_secret_settings: PydanticBaseSettingsSource,
+            ) -> tuple[PydanticBaseSettingsSource, ...]:
+                return (
+                    GoogleSecretManagerSettingsSource(
+                        settings_cls, secret_client=client, project_id='test-project', case_sensitive=False
+                    ),
+                )
+
+        assert Settings().database.host == 'default'
+        client.access_secret_version.assert_not_called()
+
+    @pytest.mark.parametrize('case_sensitive', [True, False])
+    def test_listed_matching_nested_secret_without_latest_version_is_skipped(
+        self, mock_secret_client_factory, case_sensitive
+    ):
+        client = mock_secret_client_factory(
+            [
+                {'name': 'database__host', 'value': 'db.internal'},
+                {'name': 'database__other', 'version': '1', 'value': 'x'},
+            ]
+        )
+
+        class Database(BaseModel):
+            host: str
+            other: str = 'default'
+
+        class Settings(BaseSettings):
+            model_config = SettingsConfigDict(env_nested_delimiter='__')
+            database: Database
+
+            @classmethod
+            def settings_customise_sources(
+                cls,
+                settings_cls: type[BaseSettings],
+                init_settings: PydanticBaseSettingsSource,
+                env_settings: PydanticBaseSettingsSource,
+                dotenv_settings: PydanticBaseSettingsSource,
+                file_secret_settings: PydanticBaseSettingsSource,
+            ) -> tuple[PydanticBaseSettingsSource, ...]:
+                return (
+                    GoogleSecretManagerSettingsSource(
+                        settings_cls, secret_client=client, project_id='test-project', case_sensitive=case_sensitive
+                    ),
+                )
+
+        s = Settings()
+        assert s.database.host == 'db.internal'
+        assert s.database.other == 'default'
