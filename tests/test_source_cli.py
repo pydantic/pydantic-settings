@@ -5347,6 +5347,21 @@ def test_cli_serialize_argparse_string_items(item, variadic):
     assert CliApp.run(Cfg, cli_args=args) == cfg
 
 
+@pytest.mark.parametrize(
+    'item, encoded',
+    [('line\nbreak', '["line\\nbreak"]'), ('tab\tvalue', '["tab\\tvalue"]')],
+)
+def test_cli_serialize_argparse_nonprintable_string(item, encoded):
+    class Cfg(BaseSettings):
+        values: list[str]
+
+    cfg = Cfg(values=[item])
+    args = CliApp.serialize(cfg, list_style='argparse')
+
+    assert args == ['--values', encoded]
+    assert CliApp.run(Cfg, cli_args=args) == cfg
+
+
 @pytest.mark.parametrize('enable_decoding', [False, True])
 def test_cli_serialize_argparse_string_items_no_decode(enable_decoding):
     class Cfg(BaseSettings):
