@@ -3905,6 +3905,24 @@ def test_cli_enum_default_through_nested_annotation(capsys, monkeypatch):
         assert '(default: kiwi)' in capsys.readouterr().out
 
 
+def test_cli_enum_default_from_nested_model_default():
+    class Color(Enum):
+        red = 'r'
+        blue = 'b'
+
+    class Sub(BaseModel):
+        color: Color = Color.red
+
+    class Cfg(BaseSettings):
+        color: Color = Color.blue
+        sub: Sub = Sub(color=Color.blue)
+
+    top_help, sub_help = CliApp.format_help(Cfg).split('\n  --sub.color {red,blue}')
+    assert '(default: blue)' in top_help
+    assert '(default: blue)' in sub_help
+    assert CliApp.run(Cfg, cli_args=['--sub.color', 'blue']).sub.color is Color.blue
+
+
 @pytest.mark.parametrize(
     'value,expected',
     [

@@ -1760,7 +1760,9 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         else:
             default = f'(default: {self.cli_parse_none_str})'
             if _is_model_or_dataclass(type(model_default)):
-                default = f'(default: {getattr(model_default, field_name)})'
+                default_val = getattr(model_default, field_name)
+                enum_name = _annotation_enum_val_to_name(field_info.annotation, default_val)
+                default = f'(default: {default_val if enum_name is None else enum_name})'
             elif model_default not in (PydanticUndefined, None) and _is_function(model_default):
                 default = f'(default factory: {self._metavar_format(model_default)})'
             elif field_info.default not in (PydanticUndefined, None):
