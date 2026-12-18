@@ -806,7 +806,6 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
     def _merge_parsed_list(self, parsed_list: list[str], field_name: str) -> str:
         try:
             merged_list: list[str] = []
-            is_last_consumed_a_value = False
             merge_type, inferred_type = self._get_merge_parsed_list_types(parsed_list, field_name)
             for val in parsed_list:
                 if not isinstance(val, str):
@@ -814,6 +813,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     # list.
                     break
                 val = val.strip()
+                is_last_consumed_a_value = False
                 is_empty_array = False
                 is_json_array = val.startswith('[') and val.endswith(']')
                 if is_json_array:
