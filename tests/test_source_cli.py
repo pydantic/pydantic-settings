@@ -2070,6 +2070,14 @@ def test_cli_union_dict_arg():
     assert cfg.model_dump() == {'union_list_dict': ['hello=world']}
 
 
+def test_cli_nested_json_string_escapes():
+    class Settings(BaseSettings):
+        paths: list[list[str]]
+
+    settings = Settings(paths=[['dir\\'], ['a\\"],', 'plain']])
+    assert CliApp.run(Settings, cli_args=CliApp.serialize(settings)).paths == settings.paths
+
+
 def test_cli_nested_dict_arg():
     class Cfg(BaseSettings):
         check_dict: dict[str, Any]
@@ -2077,6 +2085,10 @@ def test_cli_nested_dict_arg():
     args = ['--check_dict', '{"k1":{"a": 1}},{"k2":{"b": 2}}']
     cfg = CliApp.run(Cfg, cli_args=args)
     assert cfg.model_dump() == {'check_dict': {'k1': {'a': 1}, 'k2': {'b': 2}}}
+
+    values = {'path': 'dir\\\\', 'label': 'a"},]'}
+    args = ['--check_dict', json.dumps(values), '--check_dict', 'mode=copy']
+    assert CliApp.run(Cfg, cli_args=args).check_dict == {**values, 'mode': 'copy'}
 
     with pytest.raises(
         SettingsError,
