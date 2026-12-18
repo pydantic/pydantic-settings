@@ -8,7 +8,7 @@ from collections.abc import Callable, Hashable, Mapping, Sequence
 from dataclasses import asdict, is_dataclass
 from dataclasses import fields as dataclass_fields
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast, get_args, get_type_hints
+from typing import TYPE_CHECKING, Any, NewType, cast, get_args, get_type_hints
 
 from pydantic import AliasChoices, AliasPath, TypeAdapter
 from pydantic._internal._typing_extra import (  # type: ignore[attr-defined]
@@ -16,6 +16,7 @@ from pydantic._internal._typing_extra import (  # type: ignore[attr-defined]
 )
 from pydantic._internal._utils import is_model_class
 from pydantic.fields import FieldInfo
+from typing_inspection import typing_objects
 from typing_inspection.introspection import is_union_origin
 
 from ..exceptions import SettingsError
@@ -309,42 +310,112 @@ def _get_discriminator_keys(model_cls: type[Any], discriminator: str) -> tuple[s
     return (discriminator, alias) if isinstance(alias, str) else (discriminator,)
 
 
-def _get_nested_discriminators(annotation: Any) -> list[str] | None:
-    """Get the discriminators nested inside a discriminated union's annotation.
-
-    A member can be guarded by more than one discriminator, e.g. in
-    ``Annotated[Annotated[BlackCat | WhiteCat, Discriminator('color')] | Dog, Discriminator('pet_type')]``
-    reaching ``BlackCat`` requires both ``pet_type='cat'`` and ``color='black'``. Each one has to keep the
-    default's value for its default to still apply.
-
-    A nested discriminator can be given as ``Discriminator(...)`` or ``Field(discriminator=...)``.
-
-    Returns ``None`` if a nested discriminator can't be resolved to a field name (i.e. it is callable), as
-    the member it selects can't be looked up in the incoming value.
-    """
+def _get_metadata_discriminators(metadata_items: Sequence[Any]) -> list[str] | None:
+    """Extract string discriminators from ``Annotated`` metadata, or return ``None`` if any is callable."""
     from pydantic import Discriminator
 
     discriminators: list[str] = []
-    for arg in get_args(annotation):
-        if arg is type(None):
+    for metadata in metadata_items:
+        # A discriminator is set either with `Discriminator(...)` or `Field(discriminator=...)`
+        if isinstance(metadata, FieldInfo):
+            discriminator = _get_discriminator(metadata)
+        elif isinstance(metadata, Discriminator):
+            discriminator = metadata.discriminator
+        else:
             continue
-        for metadata in get_args(arg)[1:]:
-            # A nested discriminator is set either with `Discriminator(...)` or `Field(discriminator=...)`
-            if isinstance(metadata, FieldInfo):
-                discriminator = _get_discriminator(metadata)
-            elif isinstance(metadata, Discriminator):
-                discriminator = metadata.discriminator
-            else:
-                continue
-            if discriminator is None:
-                continue
-            if not isinstance(discriminator, str):
-                return None
-            discriminators.append(discriminator)
-        nested = _get_nested_discriminators(arg)
-        if nested is None:
+        if discriminator is None:
+            continue
+        if not isinstance(discriminator, str):
             return None
-        discriminators.extend(nested)
+        discriminators.append(discriminator)
+    return discriminators
+
+
+def _collect_annotation_discriminators(
+    annotation: Any,
+    default_cls: type[Any] | None,
+    *,
+    match_subclasses: bool = False,
+    _seen_aliases: tuple[Any, ...] = (),
+) -> tuple[bool, list[str] | None]:
+    """Walk ``annotation`` and collect discriminators from branches matching ``default_cls`` (or all when ``None``)."""
+    while isinstance(annotation, NewType):
+        annotation = annotation.__supertype__
+    resolved = _resolve_type_alias(annotation)
+    if resolved is not annotation:
+        # An alias already on the current path is recursive, so stop there. Only the current path is
+        # tracked, so sibling specializations of the same alias are still inspected.
+        if annotation in _seen_aliases:
+            return False, []
+        return _collect_annotation_discriminators(
+            resolved,
+            default_cls,
+            match_subclasses=match_subclasses,
+            _seen_aliases=(*_seen_aliases, annotation),
+        )
+
+    origin = get_origin(resolved)
+    if typing_objects.is_annotated(origin):
+        inner, *metadata_items = get_args(resolved)
+        matched, nested = _collect_annotation_discriminators(
+            inner, default_cls, match_subclasses=match_subclasses, _seen_aliases=_seen_aliases
+        )
+        if not matched:
+            return False, []
+        if nested is None:
+            return True, None
+        discriminators = _get_metadata_discriminators(metadata_items)
+        if discriminators is None:
+            return True, None
+        return True, [*discriminators, *nested]
+
+    if is_union_origin(origin):
+        matched = False
+        union_discriminators: list[str] = []
+        for arg in get_args(resolved):
+            arg_matched, nested = _collect_annotation_discriminators(
+                arg, default_cls, match_subclasses=match_subclasses, _seen_aliases=_seen_aliases
+            )
+            if not arg_matched:
+                continue
+            matched = True
+            if nested is None:
+                return True, None
+            union_discriminators.extend(nested)
+        return matched, union_discriminators
+
+    if default_cls is None:
+        return True, []
+    target = origin or resolved
+    if match_subclasses:
+        return target in default_cls.__mro__, []
+    generic_origin = getattr(resolved, '__pydantic_generic_metadata__', {}).get('origin')
+    return target is default_cls or default_cls is generic_origin, []
+
+
+def _get_annotation_discriminators(annotation: Any, default_cls: type[Any]) -> list[str] | None:
+    """Get the discriminators guarding ``default_cls`` within a union, ``Annotated`` or type-alias annotation.
+
+    A member can be guarded by one or more discriminators — either at the top level (for example,
+    through a ``TypeAliasType`` or inside ``Optional[...]``) or nested, as in
+    ``Annotated[Annotated[BlackCat | WhiteCat, Discriminator('color')] | Dog, Discriminator('pet_type')]``
+    where reaching ``BlackCat`` requires both ``pet_type='cat'`` and ``color='black'`` while reaching
+    ``Dog`` only requires ``pet_type='dog'``. Discriminators on sibling branches that do not contain
+    ``default_cls`` are ignored, with exact class matches taking precedence over subclass matches, and
+    falling back to all discriminators if ``default_cls`` matches no resolved member (e.g. a forward ref).
+
+    A discriminator can be given as ``Discriminator(...)`` or ``Field(discriminator=...)``.
+
+    Returns ``None`` if any discriminator guarding a matched branch can't be resolved to a field name
+    (i.e. it is callable), as the member it selects can't be looked up in the incoming value.
+    """
+    matched, discriminators = _collect_annotation_discriminators(annotation, default_cls, match_subclasses=False)
+    if matched:
+        return discriminators
+    matched, discriminators = _collect_annotation_discriminators(annotation, default_cls, match_subclasses=True)
+    if matched:
+        return discriminators
+    _, discriminators = _collect_annotation_discriminators(annotation, None)
     return discriminators
 
 
@@ -379,27 +450,30 @@ class DefaultSettingsSource(PydanticBaseSettingsSource):
             validate_by_alias = _validate_by_alias_enabled(self.config)
             for field_name, field_info in settings_cls.model_fields.items():
                 _warn_if_field_info_incomplete(field_info, field_name, self._init_state)
+                default_cls = type(field_info.default)
+                if not (is_dataclass(default_cls) or is_model_class(default_cls)):
+                    continue
                 discriminator = _get_discriminator(field_info)
                 if callable(discriminator):
                     # The member selected by a callable discriminator can't be looked up in the incoming value
                     continue
-                nested = _get_nested_discriminators(field_info.annotation) if discriminator is not None else []
+                nested = _get_annotation_discriminators(field_info.annotation, default_cls)
                 if nested is None:
-                    # Same for a nested callable discriminator
+                    # Same for a callable discriminator inside a union, Annotated, or type alias
                     continue
+                discriminators = list(dict.fromkeys([discriminator, *nested] if discriminator is not None else nested))
                 alias_names, *_ = _get_alias_names(field_name, field_info, validate_by_alias=validate_by_alias)
                 preferred_alias = alias_names[0]
-                if is_dataclass(type(field_info.default)):
+                if is_dataclass(default_cls):
                     self.defaults[preferred_alias] = asdict(field_info.default)
-                elif is_model_class(type(field_info.default)):
+                else:
                     self.defaults[preferred_alias] = field_info.default.model_dump()
-                    if _unwrap_optional_annotation(field_info.annotation) is type(field_info.default):
+                    if _unwrap_optional_annotation(field_info.annotation) is default_cls:
                         self._default_objects[preferred_alias] = field_info.default
-                if discriminator is not None and preferred_alias in self.defaults:
-                    default_cls = type(field_info.default)
+                if discriminators:
                     self._discriminator_tags[preferred_alias] = [
                         (_get_discriminator_keys(default_cls, name), getattr(field_info.default, name, None))
-                        for name in (discriminator, *nested)
+                        for name in discriminators
                     ]
 
     def get_field_value(self, field: FieldInfo, field_name: str) -> tuple[Any, str, bool]:

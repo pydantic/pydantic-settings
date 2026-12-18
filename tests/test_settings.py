@@ -20,7 +20,7 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 from enum import Enum, IntEnum, StrEnum
 from pathlib import Path
-from typing import Annotated, Any, ClassVar, Generic, Literal, TypeVar
+from typing import Annotated, Any, ClassVar, Generic, Literal, NewType, TypeVar
 from unittest import mock
 
 import pytest
@@ -2070,6 +2070,335 @@ def test_nested_model_default_partial_update_with_nested_field_without_discrimin
     env.pop('PET__BLACK_NAME')
     env.set('PET__PET_TYPE', 'dog')
     assert Settings().pet == _Dog()
+
+
+@pytest.mark.parametrize(
+    'pet_type',
+    [
+        pytest.param(Annotated[_BlackCat | _Dog, Discriminator('pet_type')], id='Discriminator'),
+        pytest.param(Annotated[_BlackCat | _Dog, Field(discriminator='pet_type')], id='Field'),
+        pytest.param(
+            Annotated[_BlackCat | _Dog, Field(title='Pet'), 'extra-metadata', Discriminator('pet_type')],
+            id='extra-metadata',
+        ),
+    ],
+)
+def test_nested_model_default_partial_update_with_optional_discriminated_union(env, pet_type):
+    """Test that an ``Optional`` wrapping a discriminated union does not merge the default into another member."""
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__', nested_model_default_partial_update=True)
+        pet: pet_type | None = _BlackCat(black_name='custom')
+
+    assert Settings().pet == _BlackCat(black_name='custom')
+    assert Settings(pet=None).pet is None
+    assert Settings(pet={'pet_type': 'dog'}).pet == _Dog()
+
+    env.set('PET__BLACK_NAME', 'x')
+    assert Settings().pet == _BlackCat(black_name='x')
+    env.pop('PET__BLACK_NAME')
+
+    env.set('PET__PET_TYPE', 'dog')
+    assert Settings().pet == _Dog()
+
+
+def test_nested_model_default_partial_update_with_type_alias_discriminated_union(env):
+    """Test that discriminators declared behind a ``TypeAliasType`` (direct, optional, or nested) are respected."""
+    T = TypeVar('T')
+    PetAlias = TypeAliasType('PetAlias', Annotated[_BlackCat | _Dog, Discriminator('pet_type')])
+    OptAlias = TypeAliasType('OptAlias', T | None, type_params=(T,))
+    CatAlias = TypeAliasType('CatAlias', Annotated[_BlackCat | _WhiteCat, Discriminator('color')])
+
+    class SettingsDirect(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__', nested_model_default_partial_update=True)
+        pet: PetAlias = _BlackCat(black_name='custom')
+
+    class SettingsOptional(BaseSettings):
+        model_config = SettingsConfigDict(nested_model_default_partial_update=True)
+        pet: OptAlias[PetAlias] = _BlackCat(black_name='custom')
+
+    class SettingsNested(BaseSettings):
+        model_config = SettingsConfigDict(nested_model_default_partial_update=True)
+        pet: Annotated[CatAlias | _Dog, Discriminator('pet_type')] = _BlackCat(black_name='custom')
+
+    class SettingsDedup(BaseSettings):
+        model_config = SettingsConfigDict(nested_model_default_partial_update=True)
+        pet: PetAlias | None = Field(default=_BlackCat(black_name='custom'), discriminator='pet_type')
+
+    assert SettingsDirect(pet={'pet_type': 'dog'}).pet == _Dog()
+    env.set('PET__BLACK_NAME', 'x')
+    assert SettingsDirect().pet == _BlackCat(black_name='x')
+    env.pop('PET__BLACK_NAME')
+    env.set('PET__PET_TYPE', 'dog')
+    assert SettingsDirect().pet == _Dog()
+
+    assert SettingsOptional(pet={'pet_type': 'dog'}).pet == _Dog()
+    assert SettingsOptional(pet={'black_name': 'y'}).pet == _BlackCat(black_name='y')
+    assert SettingsOptional(pet=None).pet is None
+
+    assert SettingsNested(pet={'pet_type': 'cat', 'color': 'white'}).pet == _WhiteCat()
+    assert SettingsNested(pet={'pet_type': 'dog'}).pet == _Dog()
+    assert SettingsNested(pet={'black_name': 'z'}).pet == _BlackCat(black_name='z')
+
+    assert DefaultSettingsSource(SettingsDedup)._discriminator_tags['pet'] == [(('pet_type',), 'cat')]
+    assert SettingsDedup(pet={'pet_type': 'dog'}).pet == _Dog()
+
+
+def test_nested_model_default_partial_update_with_optional_or_aliased_callable_discriminator():
+    """Test that a callable discriminator inside ``Optional`` or a ``TypeAliasType`` skips partial updates."""
+
+    def get_pet_type(v: Any) -> Hashable:
+        return v.get('pet_type') if isinstance(v, dict) else v.pet_type
+
+    def get_color(v: Any) -> Hashable:
+        return v.get('color') if isinstance(v, dict) else v.color
+
+    CallablePet = Annotated[
+        Annotated[_BlackCat, Tag('cat')] | Annotated[_Dog, Tag('dog')],
+        Discriminator(get_pet_type),
+    ]
+    CallablePetAlias = TypeAliasType('CallablePetAlias', CallablePet)
+    NestedCallablePet = Annotated[
+        Annotated[Annotated[_BlackCat, Tag('black')] | Annotated[_WhiteCat, Tag('white')], Discriminator(get_color)]
+        | _Dog,
+        Discriminator('pet_type'),
+    ]
+
+    class SettingsOptional(BaseSettings):
+        model_config = SettingsConfigDict(nested_model_default_partial_update=True)
+        pet: CallablePet | None = _BlackCat(black_name='custom')
+
+    class SettingsAlias(BaseSettings):
+        model_config = SettingsConfigDict(nested_model_default_partial_update=True)
+        pet: CallablePetAlias = _BlackCat(black_name='custom')
+
+    class SettingsNestedOptional(BaseSettings):
+        model_config = SettingsConfigDict(nested_model_default_partial_update=True)
+        pet: NestedCallablePet | None = _BlackCat(black_name='custom')
+
+    assert SettingsOptional(pet={'pet_type': 'dog'}).pet == _Dog()
+    assert SettingsAlias(pet={'pet_type': 'dog'}).pet == _Dog()
+    assert SettingsNestedOptional(pet={'pet_type': 'cat', 'color': 'white'}).pet == _WhiteCat()
+
+
+def test_nested_model_default_partial_update_with_sibling_discriminators(env):
+    """Test that discriminators on sibling union branches do not leak onto non-matching default members."""
+
+    class _ColorDog(BaseModel):
+        model_config = ConfigDict(extra='forbid')
+        pet_type: Literal['dog'] = 'dog'
+        color: str = 'brown'
+        name: str = 'dog'
+
+    Cats = Annotated[_BlackCat | _WhiteCat, Discriminator('color')]
+    Pet = Annotated[Cats | _ColorDog, Discriminator('pet_type')]
+
+    class SettingsDog(BaseSettings):
+        model_config = SettingsConfigDict(nested_model_default_partial_update=True)
+        pet: Pet = _ColorDog(name='custom')
+
+    class SettingsCat(BaseSettings):
+        model_config = SettingsConfigDict(nested_model_default_partial_update=True)
+        pet: Pet = _BlackCat(black_name='custom')
+
+    assert SettingsDog(pet={'pet_type': 'dog', 'color': 'red'}).pet == _ColorDog(color='red', name='custom')
+    assert SettingsDog(pet={'pet_type': 'cat', 'color': 'white'}).pet == _WhiteCat()
+    assert SettingsCat(pet={'pet_type': 'cat', 'color': 'white'}).pet == _WhiteCat()
+    assert SettingsCat(pet={'pet_type': 'dog'}).pet == _ColorDog()
+    assert SettingsCat(pet={'black_name': 'x'}).pet == _BlackCat(black_name='x')
+
+    class _OpenAI(BaseModel):
+        model_config = ConfigDict(extra='forbid')
+        provider: Literal['openai'] = 'openai'
+        api_key: str = 'default'
+
+    class _Anthropic(BaseModel):
+        model_config = ConfigDict(extra='forbid')
+        provider: Literal['anthropic'] = 'anthropic'
+        token: str = 'default'
+
+    class _Custom(BaseModel):
+        model_config = ConfigDict(extra='forbid')
+        provider: str = 'custom'
+        base_url: str = 'http://localhost'
+
+    class _Compat(_OpenAI):
+        provider: str = 'custom'  # type: ignore[assignment]
+        base_url: str = 'http://localhost'
+
+    class _OtherCat(_BlackCat):
+        color: str = 'gray'  # type: ignore[assignment]
+
+    Known = Annotated[_OpenAI | _Anthropic, Discriminator('provider')]
+
+    class SettingsCustom(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__', nested_model_default_partial_update=True)
+        llm: Known | _Custom = _Custom(provider='vllm', base_url='http://gpu:8000')
+
+    class SettingsCompat(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__', nested_model_default_partial_update=True)
+        llm: Known | _Compat = _Compat(provider='vllm', base_url='http://gpu:8000')
+
+    class SettingsOpenAI(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__', nested_model_default_partial_update=True)
+        llm: Known | _Custom = _OpenAI(api_key='secret')
+
+    class SettingsOtherCat(BaseSettings):
+        model_config = SettingsConfigDict(nested_model_default_partial_update=True)
+        pet: Cats | _OtherCat = _OtherCat(black_name='custom')
+
+    env.set('LLM__PROVIDER', 'ollama')
+    assert SettingsCustom().llm == _Custom(provider='ollama', base_url='http://gpu:8000')
+    assert SettingsCompat().llm == _Compat(provider='ollama', base_url='http://gpu:8000')
+    env.pop('LLM__PROVIDER')
+
+    assert SettingsOtherCat(pet={'color': 'orange'}).pet == _OtherCat(color='orange', black_name='custom')
+
+    env.set('LLM__PROVIDER', 'anthropic')
+    assert SettingsOpenAI().llm == _Anthropic()
+    env.pop('LLM__PROVIDER')
+    env.set('LLM__API_KEY', 'updated')
+    assert SettingsOpenAI().llm == _OpenAI(api_key='updated')
+    env.pop('LLM__API_KEY')
+
+    def get_pet_type(v: Any) -> Hashable:
+        return v.get('pet_type') if isinstance(v, dict) else v.pet_type
+
+    CallablePet = Annotated[
+        Annotated[_BlackCat, Tag('cat')] | Annotated[_Dog, Tag('dog')],
+        Discriminator(get_pet_type),
+    ]
+
+    class SettingsCallableSibling(BaseSettings):
+        model_config = SettingsConfigDict(nested_model_default_partial_update=True)
+        pet: CallablePet | _ColorDog = _ColorDog(name='custom')
+
+    assert SettingsCallableSibling(pet={'color': 'red'}).pet == _ColorDog(color='red', name='custom')
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='requires python 3.12 or higher')
+def test_nested_model_default_partial_update_with_recursive_type_alias():
+    """Test that recursive ``TypeAliasType`` union annotations do not cause ``RecursionError``."""
+    namespace: dict[str, Any] = {
+        'Annotated': Annotated,
+        'Discriminator': Discriminator,
+        '_BlackCat': _BlackCat,
+        '_Dog': _Dog,
+    }
+    exec(
+        'type Rec = _BlackCat | Rec\n'
+        "type RecAnn = _BlackCat | Annotated[RecAnn, 'x']\n"
+        'type RecA = _BlackCat | RecB\n'
+        'type RecB = _Dog | RecA\n'
+        'type RecParam[T] = T | RecParam[T]\n'
+        "type RecDisc = Annotated[_BlackCat | _Dog, Discriminator('pet_type')] | RecDisc\n",
+        namespace,
+    )
+
+    for alias in (
+        namespace['Rec'],
+        namespace['RecAnn'],
+        namespace['RecA'],
+        namespace['RecParam'][_BlackCat],
+    ):
+
+        class Settings(BaseSettings):
+            model_config = SettingsConfigDict(nested_model_default_partial_update=True)
+            pet: alias = _BlackCat(black_name='custom')
+
+        assert Settings(pet={'black_name': 'updated'}).pet == _BlackCat(black_name='updated')
+
+    RecDisc = namespace['RecDisc']
+
+    class SettingsRecDisc(BaseSettings):
+        model_config = SettingsConfigDict(nested_model_default_partial_update=True)
+        pet: RecDisc = _BlackCat(black_name='custom')
+
+    assert SettingsRecDisc(pet={'black_name': 'updated'}).pet == _BlackCat(black_name='updated')
+    assert SettingsRecDisc(pet={'pet_type': 'dog'}).pet == _Dog()
+
+
+def test_nested_model_default_partial_update_generic_dataclass_with_discriminated_union_param():
+    """Test that a generic dataclass's type parameter discriminator does not disable partial updates on the box."""
+    T = TypeVar('T')
+
+    def get_pet_type(v: Any) -> Hashable:
+        return v.get('pet_type') if isinstance(v, dict) else v.pet_type
+
+    CallablePet = Annotated[
+        Annotated[_BlackCat, Tag('cat')] | Annotated[_Dog, Tag('dog')],
+        Discriminator(get_pet_type),
+    ]
+
+    @dataclasses.dataclass
+    class Box(Generic[T]):
+        item: T
+        pet_type: Literal['box'] = 'box'
+        label: str = 'default'
+
+    assert typing.get_args(Box[CallablePet]) == (CallablePet,)
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(nested_model_default_partial_update=True)
+        pet: Annotated[Box[CallablePet] | _Dog, Discriminator('pet_type')] | None = Box(
+            item=_BlackCat(black_name='custom'), label='custom'
+        )
+
+    assert Settings(pet={'label': 'updated'}).pet == Box(item=_BlackCat(black_name='custom'), label='updated')
+    assert Settings(pet={'pet_type': 'dog'}).pet == _Dog()
+
+
+def test_nested_model_default_partial_update_with_newtype_and_subclass_discriminated_union():
+    """Test that ``NewType``-wrapped members and subclass defaults respect their branch's discriminators."""
+    BlackId = NewType('BlackId', _BlackCat)
+    NestedBlackId = NewType('NestedBlackId', BlackId)
+
+    class SettingsNestedNewType(BaseSettings):
+        model_config = SettingsConfigDict(nested_model_default_partial_update=True)
+        pet: Annotated[
+            Annotated[BlackId | _WhiteCat, Discriminator('color')] | _Dog,
+            Discriminator('pet_type'),
+        ] = _BlackCat(black_name='custom')
+
+    class SettingsOptionalNewType(BaseSettings):
+        model_config = SettingsConfigDict(nested_model_default_partial_update=True)
+        pet: Annotated[NestedBlackId | _Dog, Discriminator('pet_type')] | None = _BlackCat(black_name='custom')
+
+    assert SettingsNestedNewType(pet={'pet_type': 'cat', 'color': 'white'}).pet == _WhiteCat()
+    assert SettingsNestedNewType(pet={'black_name': 'x'}).pet == _BlackCat(black_name='x')
+    assert SettingsOptionalNewType(pet={'pet_type': 'dog'}).pet == _Dog()
+    assert SettingsOptionalNewType(pet={'black_name': 'y'}).pet == _BlackCat(black_name='y')
+
+    class _Tabby(_BlackCat):
+        pass
+
+    class SettingsSubclassDefault(BaseSettings):
+        model_config = SettingsConfigDict(nested_model_default_partial_update=True)
+        pet: Annotated[_BlackCat | _Dog, Discriminator('pet_type')] | None = _Tabby(black_name='custom')
+
+    assert SettingsSubclassDefault(pet={'pet_type': 'dog'}).pet == _Dog()
+    assert SettingsSubclassDefault(pet={'black_name': 'z'}).pet == _BlackCat(black_name='z')
+
+
+def test_nested_model_default_partial_update_with_forward_ref_type_alias():
+    """Test that a forward-ref ``TypeAliasType`` member falls back to collecting annotation discriminators."""
+    Black = TypeAliasType('Black', '_BlackCat')
+
+    class SettingsNested(BaseSettings):
+        model_config = SettingsConfigDict(nested_model_default_partial_update=True)
+        pet: Annotated[
+            Annotated[Black | _WhiteCat, Discriminator('color')] | _Dog,
+            Discriminator('pet_type'),
+        ] = _BlackCat(black_name='custom')
+
+    class SettingsOptional(BaseSettings):
+        model_config = SettingsConfigDict(nested_model_default_partial_update=True)
+        pet: Annotated[Black | _Dog, Discriminator('pet_type')] | None = _BlackCat(black_name='custom')
+
+    assert SettingsNested(pet={'pet_type': 'cat', 'color': 'white'}).pet == _WhiteCat()
+    assert SettingsNested(pet={'black_name': 'x'}).pet == _BlackCat(black_name='x')
+    assert SettingsOptional(pet={'pet_type': 'dog'}).pet == _Dog()
+    assert SettingsOptional(pet={'black_name': 'y'}).pet == _BlackCat(black_name='y')
 
 
 def test_env_str(env):
