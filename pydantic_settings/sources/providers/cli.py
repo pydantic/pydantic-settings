@@ -1841,7 +1841,23 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                 if list_style == 'lazy':
                     values = [','.join(f'{v}' for v in json.loads(value))]
                 elif list_style == 'argparse':
-                    values = [f'{v}' for v in json.loads(value)]
+                    # A single-item JSON array protects strings from the CLI's comma,
+                    # quote and null-token grammar while retaining one item per argument.
+                    values = [
+                        json.dumps([v])
+                        if not is_no_decode
+                        and isinstance(v, str)
+                        and (
+                            v != v.strip()
+                            or not v.isprintable()
+                            or ',' in v
+                            or '"' in v
+                            or v.startswith(('[', '{'))
+                            or v in ('true', 'false', 'null', self.cli_parse_none_str)
+                        )
+                        else f'{v}'
+                        for v in json.loads(value)
+                    ]
             elif isinstance(model_default, dict) and dict_style == 'env':
                 values = [f'{k}={v}' for k, v in json.loads(value).items()]
         return values

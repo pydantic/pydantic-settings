@@ -1660,6 +1660,11 @@ options:
 
 An instantiated Pydantic model can be serialized into its CLI arguments using the `CliApp.serialize` method. Serialization styles can be controlled using the `list_style`, `dict_style`, and `positionals_first` flags.
 
+With `list_style='argparse'`, strings containing commas, surrounding whitespace, quotes, or other CLI list syntax use
+single-item JSON arrays to preserve their contents. For example, `['a,b']` becomes `['--tags', '["a,b"]']`.
+Fields using `NoDecode` keep their custom representation; `ForceDecode` enables this protection even when
+`enable_decoding=False`.
+
 For optional arguments that take one value per occurrence, `--` and values starting with the CLI flag prefix are attached with
 `=`. For example, `pattern='--help'` is serialized as `['--pattern=--help']` so it is parsed as a value.
 
