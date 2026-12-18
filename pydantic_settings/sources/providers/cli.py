@@ -39,7 +39,7 @@ from typing import (
     overload,
 )
 
-from pydantic import AliasChoices, AliasPath, BaseModel, Field, PrivateAttr, TypeAdapter
+from pydantic import AliasChoices, AliasPath, BaseModel, Field, PrivateAttr, RootModel, TypeAdapter
 from pydantic._internal._repr import Representation
 from pydantic._internal._utils import is_model_class
 from pydantic.dataclasses import is_pydantic_dataclass
@@ -1814,6 +1814,55 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         alias_default[alias_path_index] = value
         return alias_path_only_defaults[arg_name]
 
+    def _serialize_root_model(self, model: RootModel[Any], field: FieldInfo, arg: _CliArg) -> Any:
+        dumped = model.model_dump(mode='json', by_alias=True, round_trip=True)
+        value = self._root_model_input(model.root, dumped)
+        # Complex arguments pass through JSON decoding before root validation.
+        if isinstance(value, str) and not arg.is_no_decode and self.field_is_complex(field):
+            return json.dumps(value)
+        return value
+
+    def _root_model_input(self, value: Any, dumped: Any) -> Any:
+        """Use validation keys for the JSON argument, keeping the round-trip encoding of its leaves."""
+        if isinstance(value, RootModel):
+            return self._root_model_input(value.root, dumped)
+        # round_trip=True preserves Json[T] as a string. Restore validation keys inside it too.
+        if (
+            isinstance(dumped, str)
+            and dumped.startswith(('{', '['))
+            and (isinstance(value, (Mapping, list, tuple)) or _is_model_or_dataclass(type(value)))
+        ):
+            return json.dumps(self._root_model_input(value, json.loads(dumped)), separators=(',', ':'))
+        if _is_model_or_dataclass(type(value)) and isinstance(dumped, dict):
+            return self._root_model_keys(value, dumped)
+        if isinstance(value, (list, tuple)) and isinstance(dumped, list):
+            return [self._root_model_input(v, d) for v, d in zip(value, dumped, strict=True)]
+        if isinstance(value, Mapping) and isinstance(dumped, dict):
+            # JSON may stringify keys (e.g. dict[int, Model]), preserving iteration order.
+            return {k: self._root_model_input(v, d) for v, (k, d) in zip(value.values(), dumped.items(), strict=True)}
+        return dumped
+
+    def _root_model_keys(self, value: Any, dumped: dict[str, Any]) -> dict[str, Any]:
+        fields = _get_model_fields(type(value))
+        config = _get_model_config(type(value))
+        by_alias = _validate_by_alias_enabled(config)
+        outputs = {f.serialization_alias if f.serialization_alias is not None else n: n for n, f in fields.items()}
+        if len(outputs) != len(fields) or outputs.keys() & (getattr(value, 'model_extra', None) or {}).keys():
+            raise SettingsError('Duplicate output key inside a RootModel')
+        result: dict[str, Any] = {}
+        for key, item in dumped.items():
+            if key in outputs:
+                name = outputs[key]
+                names, path_only = _get_alias_names(name, fields[name], validate_by_alias=by_alias)
+                if path_only and not _validate_by_name_enabled(config):
+                    raise SettingsError(f'Cannot serialize an alias path inside a RootModel: {name}')
+                key = name if path_only else names[0]
+                item = self._root_model_input(getattr(value, name), item)
+            if key in result:
+                raise SettingsError(f'Duplicate input key inside a RootModel: {key}')
+            result[key] = item
+        return result
+
     def _serialize_value(self, value: Any) -> str:
         # Write enum members by value, and convert container items such as enum members,
         # dates or decimals to JSON-compatible values, so the CLI parser can read them back.
@@ -1914,7 +1963,13 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                 # level that captured them, which is what makes the round trip hold (#1048).
                 subcommand_args += self._flatten_serialized_args(sub_args, positionals_first)
                 continue
-            if _is_model_or_dataclass(type(model_default)):
+            field_value = model_default
+            if isinstance(model_default, RootModel) and getattr(
+                field_info.annotation, '__pydantic_root_model__', False
+            ):
+                # The parser registers a RootModel field as one argument for its root value.
+                field_value = self._serialize_root_model(model_default, field_info, arg)
+            elif _is_model_or_dataclass(type(model_default)):
                 sub_args = self._serialized_args(
                     model_default,
                     list_style=list_style,
@@ -1930,7 +1985,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
 
             matched = re.match(r'(-*)(.+)', arg.preferred_arg_name)
             flag_chars, arg_name = matched.groups() if matched else ('', '')
-            value: str | list[Any] | dict[str, Any] = self._serialize_value(model_default)
+            value: str | list[Any] | dict[str, Any] = self._serialize_value(field_value)
 
             if arg.is_alias_path_only:
                 # For alias path only, we won't know the complete value until we've finished parsing the entire class. In
@@ -1943,11 +1998,11 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     positional_args += [self._serialize_value(value) for value in model_default]
                 else:
                     # Keep an empty list as '[]' so it is not dropped and replaced by the default when parsed.
-                    positional_args.append(self._serialize_value(model_default))
+                    positional_args.append(self._serialize_value(field_value))
                 continue
 
             # Note: prepend 'no-' for boolean optional action flag if model_default value is False and flag is not a short option
-            if arg.kwargs.get('action') == BooleanOptionalAction and model_default is False and flag_chars == '--':
+            if arg.kwargs.get('action') == BooleanOptionalAction and field_value is False and flag_chars == '--':
                 flag_chars += 'no-'
 
             for index, coerced_value in enumerate(
