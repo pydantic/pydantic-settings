@@ -1831,6 +1831,38 @@ def test_cli_list_json_value_parsing(arg_spaces):
     assert CliApp.run(Cfg, cli_args=['--json_list', ',,,']).model_dump() == {'json_list': ['', '', '', '']}
 
 
+@pytest.mark.parametrize('list_style', ['json', 'lazy', 'argparse'])
+def test_cli_tuple_numeric_strings(list_style):
+    class Settings(BaseSettings):
+        values: tuple[str, int, str | None] | None = None
+
+    cfg = Settings(values=('1e2', 12, '12'))
+    assert CliApp.run(Settings, cli_args=CliApp.serialize(cfg, list_style=list_style)) == cfg
+
+
+def test_cli_tuple_numeric_strings_mixed_args():
+    class Settings(BaseSettings):
+        values: tuple[int | str, int | str, str]
+
+    args = ['--values', '[12, "12"]', '--values', '3']
+    assert CliApp.run(Settings, cli_args=args).values == (12, '12', '3')
+
+
+def test_cli_tuple_numeric_strings_single_item():
+    class Settings(BaseSettings):
+        values: tuple[str | Path]
+
+    assert CliApp.run(Settings, cli_args=['--values', '123']).values == ('123',)
+
+
+def test_cli_tuple_numeric_strings_alias_path():
+    class Settings(BaseSettings):
+        city: tuple[str, str] = Field(validation_alias=AliasPath('parts', 0))
+        district: int = Field(validation_alias=AliasPath('parts', 1), strict=True)
+
+    assert CliApp.run(Settings, cli_args=['--parts', '[["a", "b"], 2]']).district == 2
+
+
 @pytest.mark.parametrize('arg_spaces', [no_add_cli_arg_spaces, add_cli_arg_spaces])
 def test_cli_list_numbers_not_written_as_json(arg_spaces):
     class Cfg(BaseSettings):
