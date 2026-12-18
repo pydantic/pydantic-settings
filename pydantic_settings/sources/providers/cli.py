@@ -66,6 +66,7 @@ from ..types import (
 from ..utils import (
     InitState,
     _annotation_contains_types,
+    _annotation_enum_name_to_val,
     _annotation_enum_val_to_name,
     _get_alias_names,
     _get_field_metadata,
@@ -1814,10 +1815,18 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         alias_default[alias_path_index] = value
         return alias_path_only_defaults[arg_name]
 
-    def _serialize_value(self, value: Any) -> str:
+    def _serialize_value(self, value: Any, arg: _CliArg | None = None) -> str:
         # Write enum members by value, and convert container items such as enum members,
         # dates or decimals to JSON-compatible values, so the CLI parser can read them back.
         if isinstance(value, Enum):
+            # The parser resolves enum names before values and, in kebab-case mode,
+            # rejects underscores even when a value matches the member's own name.
+            if arg is not None and not arg.is_alias_path_only and isinstance(value.value, str):
+                kebab = self.cli_kebab_case == 'all'
+                name = value.value.replace('-', '_') if kebab else value.value
+                member = _annotation_enum_name_to_val(arg.field_info.annotation, name)
+                if member is not None and (member is not value or (kebab and '_' in value.value)):
+                    return _CliArg.get_kebab_case(value.name, kebab)
             value = value.value
         if value is None:
             return self.cli_parse_none_str
@@ -1930,7 +1939,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
 
             matched = re.match(r'(-*)(.+)', arg.preferred_arg_name)
             flag_chars, arg_name = matched.groups() if matched else ('', '')
-            value: str | list[Any] | dict[str, Any] = self._serialize_value(model_default)
+            value: str | list[Any] | dict[str, Any] = self._serialize_value(model_default, arg)
 
             if arg.is_alias_path_only:
                 # For alias path only, we won't know the complete value until we've finished parsing the entire class. In
@@ -1943,7 +1952,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     positional_args += [self._serialize_value(value) for value in model_default]
                 else:
                     # Keep an empty list as '[]' so it is not dropped and replaced by the default when parsed.
-                    positional_args.append(self._serialize_value(model_default))
+                    positional_args.append(self._serialize_value(model_default, arg))
                 continue
 
             # Note: prepend 'no-' for boolean optional action flag if model_default value is False and flag is not a short option
