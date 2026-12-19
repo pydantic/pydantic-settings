@@ -324,3 +324,18 @@ def test_pyproject_toml_no_file_too_shallow(depth: int, mocker: MockerFixture, t
     s = Settings()
     assert not s.foobar
     assert not s.nested.nested_field
+
+
+@pytest.mark.parametrize(
+    'toml_content, match',
+    [
+        ('tool = "scalar"\n', r'cannot be traversed'),
+        ('[tool]\npydantic-settings = "scalar"\n', r'must be a mapping, got str'),
+    ],
+)
+def test_pyproject_toml_table_header_non_mapping(tmp_path: Path, toml_content: str, match: str) -> None:
+    pyproject = tmp_path / 'pyproject.toml'
+    pyproject.write_text(toml_content, encoding='utf-8')
+
+    with pytest.raises(TypeError, match=match):
+        PyprojectTomlConfigSettingsSource(BaseSettings, pyproject)

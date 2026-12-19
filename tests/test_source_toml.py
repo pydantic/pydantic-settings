@@ -528,3 +528,21 @@ def test_toml_table_header_traversable(zip_traversable):
             return (TomlConfigSettingsSource(settings_cls, toml_file=trav, toml_table_header=('app',)),)
 
     assert Settings().model_dump() == {'foobar': 'Hello'}
+
+
+@pytest.mark.parametrize(
+    'toml_content, match',
+    [
+        ('tool = "my-app"\n', r'cannot be traversed'),
+        ('tool = ["app"]\n', r'cannot be traversed'),
+        ('tool = 42\n', r'cannot be traversed'),
+        ('[tool]\napp = "scalar"\n', r'must be a mapping, got str'),
+        ('[tool]\napp = [1, 2]\n', r'must be a mapping, got list'),
+    ],
+)
+def test_toml_table_header_non_mapping(tmp_path: Path, toml_content: str, match: str) -> None:
+    toml_file = tmp_path / 'config.toml'
+    toml_file.write_text(toml_content, encoding='utf-8')
+
+    with pytest.raises(TypeError, match=match):
+        TomlConfigSettingsSource(BaseSettings, toml_file=toml_file, toml_table_header=('tool', 'app'))

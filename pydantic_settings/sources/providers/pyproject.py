@@ -33,7 +33,17 @@ class PyprojectTomlConfigSettingsSource(TomlConfigSettingsSource):
         )
         self.toml_data = self._read_files(self.toml_file_path)
         for key in self.toml_table_header:
+            if not isinstance(self.toml_data, dict):
+                raise TypeError(
+                    f'pyproject_toml_table_header path "{self.toml_table_header}" cannot be traversed in '
+                    f'{self.toml_file_path}. An intermediate value is not a dictionary.'
+                )
             self.toml_data = self.toml_data.get(key, {})
+        if self.toml_table_header and not isinstance(self.toml_data, dict):
+            raise TypeError(
+                f'pyproject_toml_table_header "{self.toml_table_header}" in {self.toml_file_path} '
+                f'must be a mapping, got {type(self.toml_data).__name__}.'
+            )
         super(TomlConfigSettingsSource, self).__init__(settings_cls, self.toml_data, _init_state=_init_state)
 
     @staticmethod
