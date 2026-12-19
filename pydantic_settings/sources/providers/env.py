@@ -528,7 +528,7 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
             The coerced value if successful, otherwise the original value.
         """
         try:
-            should_coerce = _effective_strict(self.config)
+            should_coerce = _effective_strict(self.settings_cls, self.config)
             if isinstance(field, FieldInfo):
                 annotation, metadata = _get_field_annotation_and_metadata(field)
                 if not should_coerce:

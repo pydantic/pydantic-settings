@@ -13,23 +13,30 @@ _DEBUG_ENV_VAR = 'PYDANTIC_SETTINGS_DEBUG'
 
 KeyType = TypeVar('KeyType')
 
-_call_validation_options: ContextVar[dict[str, Any] | None] = ContextVar('_call_validation_options', default=None)
+_call_validation_options: ContextVar[tuple[type[Any], dict[str, Any]] | None] = ContextVar(
+    '_call_validation_options', default=None
+)
 
 
 @contextmanager
-def _forward_validation_options(**options: Any) -> Iterator[None]:
-    token = _call_validation_options.set({key: value for key, value in options.items() if value is not None})
+def _forward_validation_options(settings_cls: type[Any], **options: Any) -> Iterator[None]:
+    forwarded = {key: value for key, value in options.items() if value is not None}
+    token = _call_validation_options.set((settings_cls, forwarded))
     try:
         yield
     finally:
         _call_validation_options.reset(token)
 
 
-def _effective_strict(config: Mapping[str, Any]) -> bool | None:
-    options = _call_validation_options.get()
-    if options is not None and 'strict' in options:
-        return options['strict']
-    return config.get('strict')
+def _get_validation_options(settings_cls: type[Any]) -> dict[str, Any]:
+    current = _call_validation_options.get()
+    if current is None or current[0] is not settings_cls:
+        return {}
+    return current[1]
+
+
+def _effective_strict(settings_cls: type[Any], config: Mapping[str, Any]) -> bool | None:
+    return _get_validation_options(settings_cls).get('strict', config.get('strict'))
 
 
 def _settings_debug_enabled() -> bool:

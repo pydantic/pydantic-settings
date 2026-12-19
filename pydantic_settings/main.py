@@ -51,7 +51,7 @@ from .sources.utils import (
     _validate_by_name_enabled,
     _warn_if_field_info_incomplete,
 )
-from .utils import _call_validation_options, _debug_logging_enabled, _forward_validation_options, deep_update, logger
+from .utils import _debug_logging_enabled, _forward_validation_options, _get_validation_options, deep_update, logger
 
 T = TypeVar('T')
 
@@ -291,15 +291,18 @@ class BaseSettings(BaseModel):
         )
 
         values = __pydantic_self__.__class__._settings_build_values(sources, init_kwargs)
-        options = _call_validation_options.get()
-        if options:
-            __pydantic_self__.__pydantic_validator__.validate_python(values, self_instance=__pydantic_self__, **options)
-        else:
-            super().__init__(**values)
+        options = _get_validation_options(__pydantic_self__.__class__)
+        with _forward_validation_options(__pydantic_self__.__class__):
+            if options:
+                __pydantic_self__.__pydantic_validator__.validate_python(
+                    values, self_instance=__pydantic_self__, **options
+                )
+            else:
+                super().__init__(**values)
 
     @classmethod
     def model_validate(cls, obj: Any, *, strict: bool | None = None, context: Any | None = None, **kwargs: Any) -> Self:
-        with _forward_validation_options(strict=strict, context=context):
+        with _forward_validation_options(cls, strict=strict, context=context):
             return super().model_validate(obj, strict=strict, context=context, **kwargs)
 
     @classmethod
@@ -311,7 +314,7 @@ class BaseSettings(BaseModel):
         context: Any | None = None,
         **kwargs: Any,
     ) -> Self:
-        with _forward_validation_options(strict=strict, context=context):
+        with _forward_validation_options(cls, strict=strict, context=context):
             return super().model_validate_json(json_data, strict=strict, context=context, **kwargs)
 
     @classmethod

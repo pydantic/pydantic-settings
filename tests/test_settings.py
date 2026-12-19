@@ -6171,6 +6171,25 @@ def test_model_validate_context_argument(env):
     assert Settings.model_validate_json('{"name": "a"}', context={'suffix': '?'}).name == 'a?'
 
 
+def test_model_validate_strict_argument_not_leaked_to_nested_settings():
+    class InnerSettings(BaseSettings):
+        count: int
+
+    class OuterSettings(BaseSettings):
+        marker: str
+        flag: bool = True
+
+        @field_validator('marker')
+        @classmethod
+        def check_marker(cls, v: str) -> str:
+            assert InnerSettings(count='1').count == 1
+            return v
+
+    assert OuterSettings.model_validate({'marker': 'ok'}, strict=True).marker == 'ok'
+    with pytest.raises(ValidationError, match='bool_type'):
+        OuterSettings.model_validate({'marker': 'ok', 'flag': 0}, strict=True)
+
+
 def test_env_strict_coercion_json_string_items(env):
     class StrictSettings(BaseSettings, strict=True):
         floats: list[float] = []
