@@ -75,6 +75,7 @@ from ..utils import (
     _is_function,
     _is_model_or_dataclass,
     _resolve_setting,
+    _resolve_type_alias,
     _strip_annotated,
     _validate_by_alias_enabled,
     _validate_by_name_enabled,
@@ -191,6 +192,12 @@ def _is_fixed_length_tuple(annotation: Any) -> bool:
     return _lenient_issubclass(origin, tuple) and not is_bare_tuple and (not args or args[-1] is not Ellipsis)
 
 
+def _resolve_enum_alias(annotation: Any) -> Any:
+    """Return the enum a type alias such as `TypeAliasType('Alias', MyEnum)` refers to, else the annotation."""
+    resolved = _strip_annotated(_resolve_type_alias(annotation))
+    return resolved if _lenient_issubclass(resolved, Enum) else annotation
+
+
 def _is_append_action(field_info: FieldInfo) -> bool:
     """Check if a field collects multiple CLI values.
 
@@ -262,11 +269,23 @@ class _CliArg(BaseModel):
         return name.replace('_', '-') if kebab_case not in (None, False) else name
 
     @classmethod
-    def get_enum_names(cls, annotation: Any, kebab_case: bool | Literal['all', 'no_enums'] | None) -> tuple[str, ...]:
+    def get_enum_names(
+        cls,
+        annotation: Any,
+        kebab_case: bool | Literal['all', 'no_enums'] | None,
+        _seen_aliases: tuple[Any, ...] = (),
+    ) -> tuple[str, ...]:
         enum_names: tuple[str, ...] = ()
         annotation = _strip_annotated(annotation)
+        resolved = _resolve_type_alias(annotation)
+        if resolved is not annotation:
+            # An alias already on the current path is recursive, so stop there.
+            if annotation in _seen_aliases:
+                return enum_names
+            _seen_aliases = (*_seen_aliases, annotation)
+            annotation = _strip_annotated(resolved)
         for type_ in get_args(annotation):
-            enum_names += cls.get_enum_names(type_, kebab_case)
+            enum_names += cls.get_enum_names(type_, kebab_case, _seen_aliases)
         if annotation and _lenient_issubclass(annotation, Enum):
             enum_names += tuple(cls.get_kebab_case(name, kebab_case == 'all') for name in annotation.__members__)
         return enum_names
@@ -1642,7 +1661,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
 
     def _metavar_format_recurse(self, obj: Any) -> str:
         """Pretty metavar representation of a type. Adapts logic from `pydantic._repr.display_as_type`."""
-        obj = _strip_annotated(obj)
+        obj = _resolve_enum_alias(_strip_annotated(obj))
         if _is_function(obj):
             # If function is locally defined use __name__ instead of __qualname__
             return obj.__name__ if '<locals>' in obj.__qualname__ else obj.__qualname__
