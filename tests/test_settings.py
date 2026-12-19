@@ -5837,6 +5837,39 @@ def test_dotenv_match_prefix(tmp_path, prefix, case_sensitive):
         assert s.model_dump() == v
 
 
+def test_dotenv_match_prefix_ignores_unassigned_values(tmp_path):
+    p = tmp_path / '.env'
+    p.write_text('APP_REQUIRED=present\nAPP_UNASSIGNED\nAPP_EMPTY=')
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(
+            env_file=p,
+            env_prefix='APP_',
+            dotenv_filtering='match_prefix',
+            extra='allow',
+        )
+
+        required: str
+
+    assert Settings().model_dump() == {'required': 'present', 'empty': ''}
+
+    class ForbidSettings(BaseSettings):
+        model_config = SettingsConfigDict(
+            env_file=p,
+            env_prefix='APP_',
+            dotenv_filtering='match_prefix',
+            extra='forbid',
+        )
+
+        required: str
+
+    with pytest.raises(ValidationError) as exc_info:
+        ForbidSettings()
+    assert exc_info.value.errors(include_url=False) == [
+        {'type': 'extra_forbidden', 'loc': ('empty',), 'msg': 'Extra inputs are not permitted', 'input': ''}
+    ]
+
+
 def test_dotenv_match_prefix_case_normalization_changes_length(tmp_path):
     # `'İ'.lower()` is two code points, so slicing with the raw `env_prefix` length
     # would under-strip and leave a partial prefix behind.
