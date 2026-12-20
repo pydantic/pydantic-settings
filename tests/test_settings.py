@@ -5328,6 +5328,79 @@ def test_case_insensitive_deeply_nested_optional(env):
     assert s.model_dump() == {'config': {'nested': {'Name': 'value'}}}
 
 
+@pytest.mark.parametrize('kind', ['http', 'tcp'])
+def test_case_insensitive_discriminated_union(env, kind):
+    class Http(BaseModel):
+        kind: Literal['http']
+        MyHost: str
+
+    class Tcp(BaseModel):
+        kind: Literal['tcp']
+        OtherPort: int = 80
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__')
+        server: Annotated[Http | Tcp, Field(discriminator='kind')]
+
+    env.set('SERVER__KIND', kind)
+    if kind == 'http':
+        env.set('SERVER__MYHOST', 'prod.example.com')
+        assert Settings().server == Http(kind='http', MyHost='prod.example.com')
+    else:
+        env.set('SERVER__OTHERPORT', '8080')
+        assert Settings().server == Tcp(kind='tcp', OtherPort=8080)
+
+
+def test_case_insensitive_nested_union(env):
+    class Local(BaseModel):
+        path: str
+
+    class Remote(BaseModel):
+        url: str = Field(validation_alias='ServerUrl')
+
+    class Config(BaseModel):
+        source: Local | Remote
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__')
+        config: Config
+
+    env.set('CONFIG__SOURCE__SERVERURL', 'https://example.com')
+    assert Settings().config.source == Remote(ServerUrl='https://example.com')
+
+
+def test_case_insensitive_union_conflicting_names(env):
+    class File(BaseModel):
+        kind: Literal['file']
+        Path: str
+
+    class Directory(BaseModel):
+        kind: Literal['dir']
+        PATH: str
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__')
+        tagged: File | Directory = Field(discriminator='kind')
+        untagged: File | Directory
+
+    env.set('TAGGED__KIND', 'dir')
+    env.set('TAGGED__PATH', 'tmp')
+    env.set('UNTAGGED', '{"kind": "dir", "PATH": "tmp"}')
+    settings = Settings()
+    assert settings.tagged == settings.untagged == Directory(kind='dir', PATH='tmp')
+
+
+def test_case_insensitive_union_keeps_arbitrary_mapping_keys(env):
+    class Server(BaseModel):
+        MyHost: str
+
+    class Settings(BaseSettings):
+        config: Server | dict[str, str]
+
+    env.set('CONFIG', '{"myhost": "example.com"}')
+    assert Settings().config == {'myhost': 'example.com'}
+
+
 def test_case_insensitive_nested_dataclass(env):
     @pydantic_dataclasses.dataclass
     class NestedDataclass:
