@@ -338,3 +338,78 @@ def test_json_file_encoding_overrides_the_utf8_default(tmp_path: Path) -> None:
             return (JsonConfigSettingsSource(settings_cls),)
 
     assert Settings().city == 'café'
+
+
+@pytest.mark.parametrize('deep_merge', [False, True])
+def test_json_null_root_falls_back_to_defaults(tmp_path: Path, deep_merge: bool) -> None:
+    base = tmp_path / 'base.json'
+    base.write_text('{"foobar": "from_base"}', encoding='utf-8')
+    override = tmp_path / 'override.json'
+    override.write_text('null', encoding='utf-8')
+
+    class Settings(BaseSettings):
+        foobar: str = 'default'
+
+        @classmethod
+        def settings_customise_sources(
+            cls,
+            settings_cls: type[BaseSettings],
+            init_settings: PydanticBaseSettingsSource,
+            env_settings: PydanticBaseSettingsSource,
+            dotenv_settings: PydanticBaseSettingsSource,
+            file_secret_settings: PydanticBaseSettingsSource,
+        ) -> tuple[PydanticBaseSettingsSource, ...]:
+            return (JsonConfigSettingsSource(settings_cls, json_file=override, deep_merge=deep_merge),)
+
+    assert Settings().foobar == 'default'
+
+    class MergedSettings(BaseSettings):
+        foobar: str = 'default'
+
+        @classmethod
+        def settings_customise_sources(
+            cls,
+            settings_cls: type[BaseSettings],
+            init_settings: PydanticBaseSettingsSource,
+            env_settings: PydanticBaseSettingsSource,
+            dotenv_settings: PydanticBaseSettingsSource,
+            file_secret_settings: PydanticBaseSettingsSource,
+        ) -> tuple[PydanticBaseSettingsSource, ...]:
+            return (JsonConfigSettingsSource(settings_cls, json_file=[base, override], deep_merge=deep_merge),)
+
+    assert MergedSettings().foobar == 'from_base'
+
+
+@pytest.mark.parametrize(
+    ('content', 'expected_type'),
+    [
+        ('[1, 2, 3]', 'list'),
+        ('[["foobar", "test"]]', 'list'),
+        ('"hello"', 'str'),
+        ('42', 'int'),
+        ('true', 'bool'),
+    ],
+)
+@pytest.mark.parametrize('deep_merge', [False, True])
+def test_json_non_object_root_raises_type_error(
+    tmp_path: Path, content: str, expected_type: str, deep_merge: bool
+) -> None:
+    p = tmp_path / 'config.json'
+    p.write_text(content, encoding='utf-8')
+
+    class Settings(BaseSettings):
+        foobar: str = 'default'
+
+        @classmethod
+        def settings_customise_sources(
+            cls,
+            settings_cls: type[BaseSettings],
+            init_settings: PydanticBaseSettingsSource,
+            env_settings: PydanticBaseSettingsSource,
+            dotenv_settings: PydanticBaseSettingsSource,
+            file_secret_settings: PydanticBaseSettingsSource,
+        ) -> tuple[PydanticBaseSettingsSource, ...]:
+            return (JsonConfigSettingsSource(settings_cls, json_file=p, deep_merge=deep_merge),)
+
+    with pytest.raises(TypeError, match=f'must contain a JSON object, got {expected_type}'):
+        Settings()
