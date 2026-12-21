@@ -704,6 +704,27 @@ def test_nested_env_delimiter_bare_typing_dict_in_sub_model(env):
     assert Cfg().model_dump() == {'sub_model': {'dvals': {'k1': 'v1', 'k2': 'v2'}}}
 
 
+def test_case_insensitive_nested_delimiter(env):
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='_SEP_')
+        db: dict[str, dict[str, str]]
+
+    env.set('DB_SEP_PRIMARY_SEP_HOST', 'MyHost')
+    assert Settings().db == {'primary': {'host': 'MyHost'}}
+
+
+@pytest.mark.parametrize('case_sensitive', [False, True])
+def test_dotenv_nested_delimiter_case(tmp_path, case_sensitive):
+    dotenv = tmp_path / '.env'
+    dotenv.write_text('db_SEP_host=MyHost')
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_file=dotenv, env_nested_delimiter='_SEP_', case_sensitive=case_sensitive)
+        db: dict[str, str]
+
+    assert Settings().db == {'host': 'MyHost'}
+
+
 @pytest.mark.parametrize('env_prefix', [None, 'prefix_', 'prefix__'])
 def test_nested_env_max_split(env, env_prefix):
     class Person(BaseModel):
