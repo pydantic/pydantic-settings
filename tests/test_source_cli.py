@@ -5448,6 +5448,75 @@ subcommands:
         CliApp.run(RootCommand, cli_args=[], cli_exit_on_error=False)
 
 
+def test_cli_format_help_subcommand_instance(capsys):
+    captured: dict[str, str] = {}
+
+    class Override(BaseSettings, cli_prog_name='override.py'):
+        flag: str = 'value'
+
+    class Nested(BaseModel):
+        name: str = 'default'
+
+        def cli_cmd(self) -> None:
+            captured['nested'] = CliApp.format_help(self, strip_ansi_color=True)
+
+    class Init(BaseModel):
+        repo: Path
+        nested: CliSubCommand[Nested]
+
+        def cli_cmd(self) -> None:
+            captured['init'] = CliApp.format_help(self, strip_ansi_color=True)
+            CliApp.print_help(self, strip_ansi_color=True)
+            captured['init_override'] = CliApp.format_help(
+                self,
+                cli_settings_source=CliSettingsSource(Override),
+                strip_ansi_color=True,
+            )
+            CliApp.run_subcommand(self)
+
+    class RootCommand(BaseSettings, cli_prog_name='example.py'):
+        init: CliSubCommand[Init]
+
+        def cli_cmd(self) -> None:
+            captured['root'] = CliApp.format_help(self, strip_ansi_color=True)
+            CliApp.run_subcommand(self)
+
+    custom_source = CliSettingsSource(RootCommand, cli_prog_name='custom.py')
+    CliApp.run(RootCommand, cli_args=['init', '--repo', 'myrepo', 'nested'], cli_settings_source=custom_source)
+
+    expected_root_help = f"""usage: custom.py [-h] {{init}} ...
+
+{ARGPARSE_OPTIONS_TEXT}:
+  -h, --help  show this help message and exit
+
+subcommands:
+  {{init}}
+    init
+"""
+    expected_init_help = f"""usage: custom.py init [-h] [--repo Path] {{nested}} ...
+
+{ARGPARSE_OPTIONS_TEXT}:
+  -h, --help   show this help message and exit
+  --repo Path  (required)
+
+subcommands:
+  {{nested}}
+    nested
+"""
+    expected_nested_help = f"""usage: custom.py init nested [-h] [--name str]
+
+{ARGPARSE_OPTIONS_TEXT}:
+  -h, --help  show this help message and exit
+  --name str  (default: default)
+"""
+    assert captured['root'] == expected_root_help
+    assert captured['init'] == expected_init_help
+    assert capsys.readouterr().out == f'{expected_init_help}\n'
+    assert captured['nested'] == expected_nested_help
+    assert captured['init_override'].startswith('usage: override.py [-h] [--flag str]')
+    assert '--repo Path' in CliApp.format_help(Init(repo=Path('myrepo'), nested=None), strip_ansi_color=True)
+
+
 def test_cli_disriminator_choices():
     class DivModel(BaseModel):
         el_type: Literal['div'] = 'div'

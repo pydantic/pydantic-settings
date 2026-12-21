@@ -1118,10 +1118,13 @@ class CliApp:
         model_cls = model if isinstance(model, type) else type(model)
         if cli_settings_source is None:
             if not isinstance(model, type) and id(model) in CliApp._subcommand_stack:
-                cli_settings_source, *_ = CliApp._subcommand_stack[id(model)]
+                cli_settings_source, parser, _ = CliApp._subcommand_stack[id(model)]
             else:
                 cli_settings_source = CliSettingsSource(CliApp._get_base_settings_cls(model_cls))
-        help_message = cli_settings_source._format_help(cli_settings_source.root_parser)
+                parser = cli_settings_source.root_parser
+        else:
+            parser = cli_settings_source.root_parser
+        help_message = cli_settings_source._format_help(parser)
         return help_message if not strip_ansi_color else CliApp._ansi_color.sub('', help_message)
 
     @staticmethod
