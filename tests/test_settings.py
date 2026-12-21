@@ -5401,6 +5401,52 @@ def test_case_insensitive_union_keeps_arbitrary_mapping_keys(env):
     assert Settings().config == {'myhost': 'example.com'}
 
 
+def test_case_insensitive_union_with_shared_mapping_field(env):
+    class Server(BaseModel):
+        MyHost: str
+
+    class Structured(BaseModel):
+        kind: Literal['server']
+        payload: Server
+
+    class FreeForm(BaseModel):
+        kind: Literal['free']
+        payload: dict[str, str]
+
+    class Settings(BaseSettings):
+        config: Structured | FreeForm
+
+    env.set('CONFIG', '{"kind": "free", "payload": {"myhost": "value"}}')
+    assert Settings().config == FreeForm(kind='free', payload={'myhost': 'value'})
+
+
+def test_case_insensitive_nested_discriminated_union(env):
+    class BlackCat(BaseModel):
+        pet_type: Literal['cat']
+        color: Literal['black']
+        Port: int
+
+    class WhiteCat(BaseModel):
+        pet_type: Literal['cat']
+        color: Literal['white']
+        PORT: int = 80
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__')
+        pet: Annotated[BlackCat | WhiteCat, Field(discriminator='color')] | _Dog | None = Field(
+            discriminator='pet_type'
+        )
+
+    env.set('PET__PET_TYPE', 'cat')
+    env.set('PET__COLOR', 'white')
+    env.set('PET__PORT', '8080')
+    assert Settings().pet == WhiteCat(pet_type='cat', color='white', PORT=8080)
+
+    env.set('PET__PET_TYPE', 'unknown')
+    with pytest.raises(ValidationError, match='union_tag_invalid'):
+        Settings()
+
+
 def test_case_insensitive_nested_dataclass(env):
     @pydantic_dataclasses.dataclass
     class NestedDataclass:
