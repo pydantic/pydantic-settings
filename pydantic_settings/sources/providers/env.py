@@ -86,6 +86,9 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
         self.env_prefix_len = len(self.env_prefix)
 
         self.env_vars = self._load_env_vars()
+        # Loading os.environ can change the effective case sensitivity on Windows.
+        if self.env_nested_delimiter:
+            self.env_nested_delimiter = self._apply_case_sensitive(self.env_nested_delimiter)
 
     def _load_env_vars(self) -> Mapping[str, str | None]:
         # On Windows, ``os.environ`` is case-insensitive: variable names are normalized to
