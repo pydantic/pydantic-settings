@@ -1,6 +1,5 @@
 from __future__ import annotations as _annotations
 
-import asyncio
 import inspect
 import re
 import threading
@@ -841,6 +840,8 @@ class CliApp:
 
         # If the method is asynchronous, we handle its execution based on the current event loop status.
         if inspect.iscoroutinefunction(command):
+            import asyncio
+
             # For asynchronous methods, we have two execution scenarios:
             # 1. If no event loop is running in the current thread, run the coroutine directly with asyncio.run().
             # 2. If an event loop is already running in the current thread, run the coroutine in a separate thread to avoid conflicts.
