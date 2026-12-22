@@ -569,6 +569,52 @@ except ValidationError as e:
     This only applies to environment variables. Values loaded from dotenv (`.env`) files preserve
     case, so `case_sensitive=True` is still respected for those, including on Windows.
 
+### Listing environment variable names
+
+`EnvSettingsSource.get_env_var_names` lists the environment variable names read for each field of a settings class,
+to document them or to generate a template from them. Each entry carries:
+
+- `path`: the field names leading to the field, from the settings class down
+- `env_var_names`: the environment variable names read for the field, in the order they are tried
+- `field_info`: the field, for its type, default and description
+
+```py
+from pydantic import AliasChoices, BaseModel, Field
+
+from pydantic_settings import BaseSettings, EnvSettingsSource, SettingsConfigDict
+
+
+class Database(BaseModel):
+    host: str = 'localhost'
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix='MYAPP_', env_nested_delimiter='__')
+
+    debug: bool = Field(default=False, description='Enable debug mode')
+    api_key: str = Field(
+        default='', validation_alias=AliasChoices('API_KEY', 'LEGACY_API_KEY')
+    )
+    database: Database = Database()
+
+
+for entry in EnvSettingsSource(Settings).get_env_var_names():
+    print('.'.join(entry.path), entry.env_var_names)
+    #> debug ('MYAPP_DEBUG',)
+    #> api_key ('API_KEY', 'LEGACY_API_KEY')
+    #> database ('MYAPP_DATABASE',)
+    #> database.host ('MYAPP_DATABASE__HOST',)
+```
+
+What is listed:
+
+- the fields of a nested model, after the field holding it, when `env_nested_delimiter` is set
+- down to the depth `env_nested_max_split` allows
+- a model nested in itself once
+- not the fields of the models held by a `dict` or a `list`
+
+The names are upper-cased unless `case_sensitive` is set.
+
 ## Parsing environment variable values
 
 By default environment variables are parsed verbatim, including if the value is empty. You can choose to
