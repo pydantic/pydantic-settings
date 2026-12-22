@@ -5416,6 +5416,36 @@ def test_case_insensitive_nested_alias(env):
     assert s.model_dump() == {'nEstEd': {'BaR': 123, 'FOO': 'string'}}
 
 
+def test_case_insensitive_nested_union_of_models(env):
+    """Ensure case-insensitive environment lookup finds the fields of every model of a union."""
+
+    class Cat(BaseModel):
+        name: str = Field('default', validation_alias='NAME')
+        Lives: int = 9
+
+    class Dog(BaseModel):
+        Breed: str = 'default'
+
+    class Kennel(BaseModel):
+        Pet: Cat | Dog = Cat()
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__', case_sensitive=False)
+
+        cat: Cat | Dog = Cat()
+        dog: Cat | Dog = Dog()
+        kennel: Kennel = Kennel()
+
+    env.set('CAT__NAME', 'felix')
+    env.set('CAT__LIVES', '7')
+    env.set('DOG__BREED', 'beagle')
+    env.set('KENNEL__PET__NAME', 'tom')
+    s = Settings()
+    assert s.cat == Cat(NAME='felix', Lives=7)
+    assert s.dog == Dog(Breed='beagle')
+    assert s.kennel == Kennel(Pet=Cat(NAME='tom'))
+
+
 def test_case_insensitive_nested_list(env):
     class NestedSettings(BaseModel):
         FOO: list[str]
