@@ -1691,16 +1691,9 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         return ((self._env_settings_source.env_prefix, False),)
 
     def _nested_env_prefixes(self, env_var_names: tuple[str, ...]) -> tuple[tuple[str, bool], ...]:
-        if self._env_settings_source is None or not self._env_settings_source.env_nested_delimiter:
+        if self._env_settings_source is None:
             return ()
-        return tuple(
-            (f'{env_name}{self._env_settings_source.env_nested_delimiter}', True) for env_name in env_var_names
-        )
-
-    def _display_env_var_name(self, env_name: str) -> str:
-        if self._env_settings_source is not None and not self._env_settings_source.case_sensitive:
-            return env_name.upper()
-        return env_name
+        return self._env_settings_source._env_prefixes_under(env_var_names)
 
     def _get_field_env_var_names(
         self,
@@ -1717,19 +1710,9 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         ):
             return ()
 
-        env_var_names: list[str] = []
-        env_settings_source = copy.copy(self._env_settings_source)
-        for env_prefix, force_env_prefix in env_prefixes:
-            env_settings_source.env_prefix = env_prefix
-            normalized_env_prefix = env_settings_source._apply_case_sensitive(env_prefix)
-            for _, env_name, _ in env_settings_source._extract_field_info(field_info, field_name, model_config):
-                if force_env_prefix and normalized_env_prefix and not env_name.startswith(normalized_env_prefix):
-                    env_name = f'{normalized_env_prefix}{env_name}'
-                display_env_name = self._display_env_var_name(env_name)
-                if display_env_name and display_env_name not in env_var_names:
-                    env_var_names.append(display_env_name)
-
-        return tuple(env_var_names)
+        return self._env_settings_source._resolve_field_env_var_names(
+            field_name, field_info, env_prefixes, model_config
+        )
 
     def _help_format_env_vars(self, help_text: str, env_var_names: tuple[str, ...]) -> str:
         if not env_var_names:

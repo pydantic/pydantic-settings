@@ -1,8 +1,9 @@
 from __future__ import annotations as _annotations
 
+import copy
 import json
 import os
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from enum import Enum
 from typing import (
     TYPE_CHECKING,
@@ -19,7 +20,7 @@ from typing_inspection.introspection import is_union_origin
 
 from ...utils import _lenient_issubclass, deep_update
 from ..base import PydanticBaseEnvSettingsSource
-from ..types import EnvNoneType, EnvPrefixTarget
+from ..types import EnvNoneType, EnvPrefixTarget, FieldEnvVarNames
 from ..utils import (
     InitState,
     _annotation_contains_types,
@@ -28,6 +29,7 @@ from ..utils import (
     _get_field_annotation_and_metadata,
     _get_model_config,
     _get_model_fields,
+    _get_union_members,
     _is_model_or_dataclass,
     _literal_has_numeric_enum,
     _resolve_setting,
@@ -559,6 +561,109 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
             # for `json.loads` is left as is, like any other value that isn't valid JSON.
             pass
         return value
+
+    def get_env_var_names(self) -> list[FieldEnvVarNames]:
+        """
+        Lists the environment variable names read for each field of the settings class.
+
+        What is listed:
+
+        - the fields of a nested model, after the field holding it, when `env_nested_delimiter` is set
+        - down to the depth `env_nested_max_split` allows
+        - a model nested in itself once
+        - not the fields of the models held by a `dict` or a `list`
+
+        Returns:
+            For each field:
+
+            - its path from the settings class
+            - the environment variable names read for it, in the order they are tried
+            - the field itself
+        """
+        root_env_prefixes = ((self.env_prefix, False),)
+        return list(self._iter_env_var_names((self.settings_cls,), (), root_env_prefixes, frozenset()))
+
+    def _iter_env_var_names(
+        self,
+        models: tuple[type[Any], ...],
+        path: tuple[str, ...],
+        env_prefixes: tuple[tuple[str, bool], ...],
+        model_path: frozenset[type[Any]],
+    ) -> Iterator[FieldEnvVarNames]:
+        # The members of a union share their env var names: as in `next_field`, the first one having a field wins.
+        listed_field_names: set[str] = set()
+        for model in models:
+            model_config = _get_model_config(model)
+            nested_model_path = model_path | {model}
+            for field_name, field in _get_model_fields(model).items():
+                if field_name in listed_field_names:
+                    continue
+                listed_field_names.add(field_name)
+                env_var_names = self._resolve_field_env_var_names(field_name, field, env_prefixes, model_config)
+                field_path = (*path, field_name)
+                yield FieldEnvVarNames(field_path, env_var_names, field)
+
+                # What follows the name of a field of the settings class is split `env_nested_max_split - 1` times.
+                if self.env_nested_max_split and len(field_path) > self.env_nested_max_split:
+                    continue
+                nested_models = tuple(
+                    nested_model
+                    for nested_model in self._get_nested_models(field)
+                    if nested_model not in nested_model_path
+                )
+                nested_env_prefixes = self._env_prefixes_under(env_var_names)
+                if nested_models and nested_env_prefixes:
+                    yield from self._iter_env_var_names(
+                        nested_models, field_path, nested_env_prefixes, nested_model_path
+                    )
+
+    def _get_nested_models(self, field: FieldInfo) -> tuple[type[Any], ...]:
+        """The models whose fields are read under `field` with `env_nested_delimiter`, a union's members included."""
+        return tuple(
+            member
+            for member in _get_union_members(field.annotation)
+            if _is_model_or_dataclass(member) and not getattr(member, '__pydantic_root_model__', False)
+        )
+
+    def _env_prefixes_under(self, env_var_names: tuple[str, ...]) -> tuple[tuple[str, bool], ...]:
+        """The prefixes the env var names of a nested model's fields start with, one per name of the field holding it."""
+        if not self.env_nested_delimiter:
+            return ()
+        return tuple((f'{env_name}{self.env_nested_delimiter}', True) for env_name in env_var_names)
+
+    def _resolve_field_env_var_names(
+        self,
+        field_name: str,
+        field: FieldInfo,
+        env_prefixes: tuple[tuple[str, bool], ...],
+        model_config: Mapping[str, Any],
+    ) -> tuple[str, ...]:
+        """
+        The environment variable names read for a field, in the order they are tried.
+
+        Args:
+            field_name: The field name.
+            field: The field.
+            env_prefixes: The prefixes the names start with, each with whether an alias takes it too: the settings
+                `env_prefix` for a field of the settings class, the names of the field holding the model otherwise.
+            model_config: The config of the model owning the field.
+
+        Returns:
+            The names, upper-cased unless the source is case-sensitive.
+        """
+        env_var_names: list[str] = []
+        env_settings_source = copy.copy(self)
+        for env_prefix, force_env_prefix in env_prefixes:
+            env_settings_source.env_prefix = env_prefix
+            normalized_env_prefix = env_settings_source._apply_case_sensitive(env_prefix)
+            for _, env_name, _ in env_settings_source._extract_field_info(field, field_name, model_config):
+                if force_env_prefix and normalized_env_prefix and not env_name.startswith(normalized_env_prefix):
+                    env_name = f'{normalized_env_prefix}{env_name}'
+                display_env_name = env_name if self.case_sensitive else env_name.upper()
+                if display_env_name and display_env_name not in env_var_names:
+                    env_var_names.append(display_env_name)
+
+        return tuple(env_var_names)
 
     def __repr__(self) -> str:
         return (
