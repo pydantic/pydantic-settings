@@ -6744,6 +6744,26 @@ def test_get_env_var_names_nested_alias():
     ]
 
 
+def test_get_env_var_names_nested_alias_starting_with_the_field_name(env):
+    class SubModel(BaseModel):
+        v1: str = Field(default='default', validation_alias='SUB_MODEL__V1')
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__', env_nested_max_split=1)
+
+        sub_model: SubModel = SubModel()
+
+    names = EnvSettingsSource(Settings).get_env_var_names()
+
+    assert [(entry.path, entry.env_var_names) for entry in names] == [
+        (('sub_model',), ('SUB_MODEL',)),
+        (('sub_model', 'v1'), ('SUB_MODEL__SUB_MODEL__V1',)),
+    ]
+
+    env.set('SUB_MODEL__SUB_MODEL__V1', 'from env')
+    assert Settings().sub_model.v1 == 'from env'
+
+
 def test_get_env_var_names_union_of_models():
     class Cat(BaseModel):
         name: str = 'cat'

@@ -654,10 +654,12 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
         env_var_names: list[str] = []
         env_settings_source = copy.copy(self)
         for env_prefix, force_env_prefix in env_prefixes:
-            env_settings_source.env_prefix = env_prefix
+            # A forced prefix is added here to every name: left to `_extract_field_info`, it would reach the
+            # names `env_prefix_target` selects only, and an alias starting with it would pass for prefixed.
+            env_settings_source.env_prefix = '' if force_env_prefix else env_prefix
             normalized_env_prefix = env_settings_source._apply_case_sensitive(env_prefix)
             for _, env_name, _ in env_settings_source._extract_field_info(field, field_name, model_config):
-                if force_env_prefix and normalized_env_prefix and not env_name.startswith(normalized_env_prefix):
+                if force_env_prefix:
                     env_name = f'{normalized_env_prefix}{env_name}'
                 display_env_name = env_name if self.case_sensitive else env_name.upper()
                 if display_env_name and display_env_name not in env_var_names:
