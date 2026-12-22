@@ -6325,6 +6325,27 @@ Subcommand schema description.
     )
 
 
+@pytest.mark.parametrize('kebab_case', [True, False])
+def test_cli_serialize_false_dual_flag_with_preferred_short_option(kebab_case):
+    class Cfg(BaseSettings):
+        model_config = SettingsConfigDict(cli_implicit_flags=True, cli_kebab_case=kebab_case)
+
+        dry_run: bool = Field(True, validation_alias=AliasChoices('n', 'dry_run'))
+
+    # `-n` has no negative form, so it can only be parsed as `True`
+    expected = '--no-dry-run' if kebab_case else '--no-dry_run'
+    assert CliApp.serialize(Cfg(n=False)) == [expected]
+    assert CliApp.run(Cfg, CliApp.serialize(Cfg(n=False))).dry_run is False
+
+
+def test_cli_serialize_true_dual_flag_with_preferred_short_option():
+    class Cfg(BaseSettings, cli_implicit_flags=True):
+        dry_run: bool = Field(False, validation_alias=AliasChoices('n', 'dry_run'))
+
+    assert CliApp.serialize(Cfg(n=True)) == ['-n']
+    assert CliApp.run(Cfg, CliApp.serialize(Cfg(n=True))).dry_run is True
+
+
 def test_serialize_cli_unknown_args():
     class Cfg(BaseSettings, cli_ignore_unknown_args=True):
         flag: str = 'hello'

@@ -1946,9 +1946,12 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     positional_args.append(self._serialize_value(model_default))
                 continue
 
-            # Note: prepend 'no-' for boolean optional action flag if model_default value is False and flag is not a short option
-            if arg.kwargs.get('action') == BooleanOptionalAction and model_default is False and flag_chars == '--':
-                flag_chars += 'no-'
+            # Note: `BooleanOptionalAction` only adds a 'no-' form to long options, so a False value is serialized with the
+            # first long option, as a preferred short option (e.g. '-v') would be parsed back as True.
+            if arg.kwargs.get('action') == BooleanOptionalAction and model_default is False:
+                long_option = next((option for option in arg.args if option.startswith('--')), None)
+                if long_option is not None:
+                    flag_chars, arg_name = '--no-', long_option[2:]
 
             for index, coerced_value in enumerate(
                 self._coerce_value_styles(
