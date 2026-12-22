@@ -6688,7 +6688,9 @@ def test_get_env_var_names_case_sensitive():
 
         sub_Model: SubModel = SubModel()
 
-    names = EnvSettingsSource(Settings).get_env_var_names()
+    # Windows downgrades `case_sensitive`, see `test_case_sensitive_downgraded_when_environ_is_case_insensitive`.
+    with mock.patch.object(env_provider, '_environ_is_case_insensitive', return_value=False):
+        names = EnvSettingsSource(Settings).get_env_var_names()
 
     assert [(entry.path, entry.env_var_names) for entry in names] == [
         (('sub_Model',), ('App_sub_Model',)),
