@@ -115,6 +115,8 @@ def env():
 
 @pytest.fixture
 def docs_test_env():
+    # docs examples assign to os.environ directly, so restore all of it afterwards
+    saved_environ = dict(os.environ)
     setenv = SetEnv()
 
     # envs for basic usage example
@@ -142,7 +144,8 @@ def docs_test_env():
 
     yield setenv
 
-    setenv.clear()
+    os.environ.clear()
+    os.environ.update(saved_environ)
 
 
 @pytest.fixture
