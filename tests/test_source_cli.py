@@ -6416,3 +6416,14 @@ def test_serialize_cli_unknown_args_subcommand_end_of_options():
         serialized = CliApp.serialize(root, positionals_first=positionals_first)
         assert serialized == ['--flag', 'world', 'sub_cmd', '--v0', '2', '--', '--unk=3']
         assert CliApp.run(Root, cli_args=serialized) == root
+
+
+def test_cli_list_union_preserves_json_strings_and_numbers():
+    class Options(BaseSettings):
+        items: list[str | int]
+
+    original = Options(items=['5', 5])
+    args = CliApp.serialize(original)
+    assert args == ['--items', '["5", 5]']
+    assert CliApp.run(Options, cli_args=args).items == ['5', 5]
+    assert CliApp.run(Options, cli_args=['--items', '["5", 5]']).items == ['5', 5]

@@ -784,8 +784,17 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         try:
             list_adapter: Any = TypeAdapter(cast('Any', next(iter(cli_arg_map.values())).field_info.annotation))
             is_num_type_str = type(next(iter(list_adapter.validate_python(['1'])))) is str
+            is_num_numeric = False
+            if is_num_type_str:
+                # A union that also accepts the number (e.g. list[str | int]) leaves a JSON
+                # number as a number instead of coercing every numeric-looking item to str.
+                try:
+                    is_num_numeric = type(next(iter(list_adapter.validate_python([1])))) is not str
+                except Exception:
+                    pass
         except Exception:
             is_num_type_str = None
+            is_num_numeric = False
         for index, item in enumerate(merged_list):
             cli_arg = cli_arg_map.get(index)
             is_decode = cli_arg is None or not cli_arg.is_no_decode
@@ -794,9 +803,15 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             elif is_use_decode != is_decode:
                 raise SettingsError('Mixing Decode and NoDecode across different AliasPath fields is not allowed')
             if is_use_decode:
-                unquoted_item = item[1:-1] if item.startswith('"') and item.endswith('"') else item
+                is_quoted = item.startswith('"') and item.endswith('"')
+                unquoted_item = item[1:-1] if is_quoted else item
                 if _JSON_NUMBER.fullmatch(unquoted_item):
-                    item = f'"{unquoted_item}"' if is_num_type_str else unquoted_item
+                    if is_quoted and is_num_type_str:
+                        pass
+                    elif is_num_type_str and not is_num_numeric:
+                        item = f'"{unquoted_item}"'
+                    else:
+                        item = unquoted_item
             elif item.startswith('"') and item.endswith('"'):
                 item = item[1:-1]
             decode_list.append(item)
