@@ -3420,6 +3420,26 @@ def test_secrets_case_insensitive(tmp_path):
     assert settings == {'secret_var': 'foo_env_value_str'}
 
 
+def test_secrets_case_insensitive_prefers_exact_name(tmp_path, monkeypatch):
+    (tmp_path / 'MY_SECRET').write_text('upper')
+    (tmp_path / 'my_secret').write_text('lower')
+    original_iterdir = Path.iterdir
+
+    def iterdir(self):
+        if self == tmp_path:
+            return iter([tmp_path / 'MY_SECRET', tmp_path / 'my_secret'])
+        return original_iterdir(self)
+
+    monkeypatch.setattr(Path, 'iterdir', iterdir)
+
+    class Settings(BaseSettings):
+        my_secret: str
+
+        model_config = SettingsConfigDict(secrets_dir=tmp_path, case_sensitive=False)
+
+    assert Settings().my_secret == 'lower'
+
+
 def test_secrets_path_url(tmp_path):
     (tmp_path / 'foo').write_text('http://www.example.com')
     (tmp_path / 'bar').write_text('snap')

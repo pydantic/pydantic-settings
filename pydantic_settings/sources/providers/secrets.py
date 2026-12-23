@@ -105,9 +105,14 @@ class SecretsSettingsSource(PydanticBaseEnvSettingsSource):
         Returns:
             Whether file path or `None` if file does not exist in directory.
         """
-        for f in dir_path.iterdir():
-            if f.name == file_name or (not case_sensitive and f.name.lower() == file_name.lower()):
+        entries = list(dir_path.iterdir())
+        for f in entries:
+            if f.name == file_name:
                 return f
+        if not case_sensitive:
+            for f in entries:
+                if f.name.lower() == file_name.lower():
+                    return f
         return None
 
     def get_field_value(self, field: FieldInfo, field_name: str) -> tuple[Any, str, bool]:
