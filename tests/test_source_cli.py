@@ -6346,6 +6346,14 @@ def test_cli_serialize_true_dual_flag_with_preferred_short_option():
     assert CliApp.run(Cfg, CliApp.serialize(Cfg(n=True))).dry_run is True
 
 
+def test_cli_serialize_false_dual_flag_without_long_option():
+    class Cfg(BaseSettings, cli_implicit_flags=True):
+        dry_run: bool = Field(True, validation_alias=AliasChoices('n'))
+
+    # there is no long option to negate, so the short option is kept as is
+    assert CliApp.serialize(Cfg(n=False)) == ['-n']
+
+
 def test_serialize_cli_unknown_args():
     class Cfg(BaseSettings, cli_ignore_unknown_args=True):
         flag: str = 'hello'
