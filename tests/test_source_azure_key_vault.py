@@ -5,7 +5,7 @@ Test pydantic_settings.AzureKeyVaultSettingsSource.
 from typing import Annotated, Dict, Literal  # noqa: UP035
 
 import pytest
-from pydantic import BaseModel, ConfigDict, Discriminator, Field, Tag, ValidationError
+from pydantic import AliasPath, BaseModel, ConfigDict, Discriminator, Field, Tag, ValidationError
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 from pytest_mock import MockerFixture
 
@@ -333,6 +333,7 @@ class TestAzureKeyVaultSettingsSource:
         settings_cls: type[BaseSettings],
         secrets: dict[str, str],
         env_prefix: str | None = None,
+        dash_to_underscore: bool = True,
     ) -> BaseSettings:
         mocker.patch.object(
             SecretClient,
@@ -358,7 +359,7 @@ class TestAzureKeyVaultSettingsSource:
                         settings_cls,
                         'https://my-resource.vault.azure.net/',
                         DefaultAzureCredential(),
-                        dash_to_underscore=True,
+                        dash_to_underscore=dash_to_underscore,
                         env_prefix=env_prefix,
                     ),
                 )
@@ -516,6 +517,23 @@ class TestAzureKeyVaultSettingsSource:
 
         assert settings.database.sql_password == 'password'
         assert settings.database.credentials.api_key == 'secret'
+
+    @pytest.mark.parametrize('dash_to_underscore, secret_name', [(True, 'nest--my-path'), (False, 'nest--my_path')])
+    def test_dash_to_underscore_translation_nested_alias_path(
+        self, mocker: MockerFixture, dash_to_underscore: bool, secret_name: str
+    ) -> None:
+        class Nested(BaseModel):
+            v: str = Field(validation_alias=AliasPath('my_path', 0))
+
+        class Settings(BaseSettings):
+            nest: Nested
+
+        secrets = {secret_name: '["a"]'}
+        settings = self._load_dash_to_underscore_settings(
+            mocker, Settings, secrets, dash_to_underscore=dash_to_underscore
+        )
+
+        assert settings.nest.v == 'a'
 
     @pytest.mark.parametrize(
         'env_prefix', (None, 'singlewordprefix', 'prefix-kebab-case-', 'PrefixPascalCaseprefixCamelCaseSeparator-')
