@@ -1601,6 +1601,45 @@ def test_init_kwargs_shared_alias_choices(case_sensitive, values, expected):
     settings = Settings.model_validate(InitSettingsSource(Settings, values)())
     assert (settings.read_timeout, settings.write_timeout) == expected
 
+    settings = Settings(**values)
+    assert (settings.read_timeout, settings.write_timeout) == expected
+
+
+def test_init_fallback_alias_is_another_fields_primary_alias(env):
+    class Settings(BaseSettings):
+        read_timeout: int = Field(validation_alias=AliasChoices('READ_TIMEOUT', 'TIMEOUT'))
+        timeout: int = Field(validation_alias='TIMEOUT')
+
+    settings = Settings(READ_TIMEOUT=0, TIMEOUT=30)
+    assert (settings.read_timeout, settings.timeout) == (0, 30)
+
+    env.set('TIMEOUT', '30')
+    settings = Settings(READ_TIMEOUT=0)
+    assert (settings.read_timeout, settings.timeout) == (0, 30)
+
+
+def test_init_shared_alias_does_not_leak_another_fields_normalized_key():
+    class Settings(BaseSettings):
+        read_timeout: int = Field(1, validation_alias=AliasChoices('READ_TIMEOUT', 'TIMEOUT'))
+        timeout: int = Field(validation_alias=AliasChoices('TIMEOUT', 'OLD_TIMEOUT'))
+
+    settings = Settings(OLD_TIMEOUT=30)
+    assert (settings.read_timeout, settings.timeout) == (1, 30)
+
+
+def test_init_shared_alias_preserves_higher_priority_env_override(env):
+    class Settings(BaseSettings):
+        read_timeout: int = Field(validation_alias=AliasChoices('READ_TIMEOUT', 'TIMEOUT'))
+        write_timeout: int = Field(validation_alias=AliasChoices('WRITE_TIMEOUT', 'TIMEOUT'))
+
+        @classmethod
+        def settings_customise_sources(cls, settings_cls, init_settings, env_settings, **kwargs):
+            return env_settings, init_settings
+
+    env.set('READ_TIMEOUT', '0')
+    settings = Settings(TIMEOUT=30)
+    assert (settings.read_timeout, settings.write_timeout) == (0, 30)
+
 
 @pytest.mark.parametrize('read_first', [True, False])
 def test_init_kwargs_shared_alias_choices_defaults_and_case_insensitive_input(read_first):
