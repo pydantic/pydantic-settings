@@ -5322,6 +5322,84 @@ def test_cli_serialize_variadic_styles(list_style, dict_style):
     assert CliApp.run(Cfg, cli_args=serialized_cli_args).model_dump() == cfg.model_dump()
 
 
+@pytest.mark.parametrize('list_style', ['json', 'argparse', 'lazy'])
+@pytest.mark.parametrize(
+    'values',
+    [
+        {'objects': [{'x': 1}, {'x': 2}]},
+        {'arrays': [['a,b', ' spaced '], ['second']]},
+        {'flags': [{'enabled': True, 'missing': None}]},
+        {'records': [{'counts': [1, 2]}, {'counts': []}]},
+    ],
+)
+def test_cli_serialize_nested_list_items(values, list_style):
+    class Settings(BaseModel):
+        objects: list[dict[str, int]] = []
+        arrays: list[list[str]] = []
+        flags: list[dict[str, bool | None]] = []
+        records: list[dict[str, list[int]]] = []
+
+    settings = Settings(**values)
+    serialized_cli_args = CliApp.serialize(settings, list_style=list_style)
+
+    assert serialized_cli_args == CliApp.serialize(settings, list_style='json')
+    assert CliApp.run(Settings, cli_args=serialized_cli_args) == settings
+
+
+@pytest.mark.parametrize('list_style', ['argparse', 'lazy'])
+@pytest.mark.parametrize(
+    'value', ['a,b', ' padded ', 'tab\t', '"q"', 'a"b', '[x]', '{x', 'true', 'false', 'null', 'None']
+)
+def test_cli_serialize_list_style_falls_back_to_json_for_text_it_would_change(value, list_style):
+    class Settings(BaseModel):
+        names: list[str]
+
+    settings = Settings(names=['plain', value])
+    serialized_cli_args = CliApp.serialize(settings, list_style=list_style)
+
+    assert serialized_cli_args == CliApp.serialize(settings, list_style='json')
+    assert CliApp.run(Settings, cli_args=serialized_cli_args) == settings
+
+
+@pytest.mark.parametrize('list_style', ['argparse', 'lazy'])
+@pytest.mark.parametrize('value', ['true', 'null', '[x]', ' padded'])
+def test_cli_serialize_list_style_keeps_no_decode_values(value, list_style):
+    class Settings(BaseModel):
+        names: Annotated[list[str], NoDecode]
+
+        @field_validator('names', mode='before')
+        @classmethod
+        def split_names(cls, v: Any) -> Any:
+            # NoDecode values arrive as raw text, one string per argument or one comma-joined string.
+            return [part for item in ([v] if isinstance(v, str) else v) for part in item.split(',')]
+
+    settings = Settings(names=['plain', value])
+    serialized_cli_args = CliApp.serialize(settings, list_style=list_style)
+
+    assert '["plain"' not in ' '.join(serialized_cli_args)
+    assert CliApp.run(Settings, cli_args=serialized_cli_args) == settings
+
+
+@pytest.mark.parametrize(
+    'list_style,expected',
+    [
+        ('json', ['--numbers', '[1, 2]', '--names', '["hello world", "O\'Reilly"]']),
+        ('argparse', ['--numbers', '1', '--numbers', '2', '--names', 'hello world', '--names', "O'Reilly"]),
+        ('lazy', ['--numbers', '1,2', '--names', "hello world,O'Reilly"]),
+    ],
+)
+def test_cli_serialize_plain_list_styles_keep_their_format(list_style, expected):
+    class Settings(BaseModel):
+        numbers: list[int]
+        names: list[str]
+
+    settings = Settings(numbers=[1, 2], names=['hello world', "O'Reilly"])
+    serialized_cli_args = CliApp.serialize(settings, list_style=list_style)
+
+    assert serialized_cli_args == expected
+    assert CliApp.run(Settings, cli_args=serialized_cli_args) == settings
+
+
 @pytest.mark.parametrize(
     'config, expected_none_str',
     [
