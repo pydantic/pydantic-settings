@@ -115,6 +115,12 @@ class SettingsConfigDict(ConfigDict, total=False):
     This is only used when the env file is not found in the current working directory.
     """
 
+    env_file_missing: Literal['ok', 'warn', 'error']
+    """
+    What to do when an env file does not exist: ignore it (`'ok'`, the default), issue a warning
+    (`'warn'`), or raise a `SettingsError` (`'error'`).
+    """
+
     pyproject_toml_depth: int
     """
     Number of levels **up** from the current working directory to attempt to find a pyproject.toml
@@ -678,6 +684,7 @@ class BaseSettings(BaseModel):
         env_file=None,
         env_file_encoding=None,
         env_file_depth=0,
+        env_file_missing='ok',
         env_ignore_empty=False,
         env_nested_delimiter=None,
         env_nested_max_split=None,
