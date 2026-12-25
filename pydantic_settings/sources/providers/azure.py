@@ -177,11 +177,33 @@ class AzureKeyVaultSettingsSource(EnvSettingsSource):
         self, field: FieldInfo, field_name: str, model_config: Mapping[str, Any] | None = None
     ) -> list[tuple[str, str, bool]]:
         field_info = super()._extract_field_info(field, field_name, model_config)
+        return [(field_key, self._secret_name(env_name), is_complex) for field_key, env_name, is_complex in field_info]
+
+    def _alias_path_head_env_name(self, head: str) -> str:
+        return self._secret_name(super()._alias_path_head_env_name(head))
+
+    def _secret_name(self, env_name: str) -> str:
+        """Name `env_name` the way the vault stores it: kebab-case when `dash_to_underscore` is set."""
         if self._dash_to_underscore and not self._snake_case_conversion:
-            return [
-                (field_key, env_name.replace('_', '-'), is_complex) for field_key, env_name, is_complex in field_info
-            ]
-        return field_info
+            return env_name.replace('_', '-')
+        return env_name
+
+    def next_field(
+        self,
+        field: FieldInfo | Any | None,
+        key: str,
+        case_sensitive: bool | None = None,
+        _seen: tuple[Any, ...] = (),
+    ) -> FieldInfo | None:
+        # Nested segments carry no env prefix, so match them against the dashed field keys.
+        annotation = _strip_annotated(_resolve_type_alias(field.annotation if isinstance(field, FieldInfo) else field))
+        if self._dash_to_underscore and not self._snake_case_conversion and _is_model_or_dataclass(annotation):
+            config = _get_model_config(annotation)
+            for field_name, f in _get_model_fields(annotation).items():
+                for field_key, _, _ in self._extract_field_info(f, field_name, config):
+                    if self._nested_secret_name(field_key) == key:
+                        return f
+        return super().next_field(field, key, case_sensitive, _seen)
 
     def explode_env_vars(self, field_name: str, field: FieldInfo, env_vars: Mapping[str, str | None]) -> dict[str, Any]:
         values = super().explode_env_vars(field_name, field, env_vars)
@@ -234,9 +256,12 @@ class AzureKeyVaultSettingsSource(EnvSettingsSource):
             config = _get_model_config(model)
             for field_name, field in _get_model_fields(model).items():
                 for field_key, _, _ in self._extract_field_info(field, field_name, config):
-                    env_name = self._apply_case_sensitive(field_key).replace('_', '-')
-                    targets.setdefault(env_name, []).append((field_key, field.annotation))
+                    targets.setdefault(self._nested_secret_name(field_key), []).append((field_key, field.annotation))
         return targets
+
+    def _nested_secret_name(self, field_key: str) -> str:
+        """Name the secret segment of a nested field: its dashed key, without the env prefix."""
+        return self._apply_case_sensitive(field_key).replace('_', '-')
 
     def __repr__(self) -> str:
         return f'{self.__class__.__name__}(url={self._url!r}, env_nested_delimiter={self.env_nested_delimiter!r})'
