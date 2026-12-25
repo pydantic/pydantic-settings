@@ -17,7 +17,7 @@ from pydantic.fields import FieldInfo
 from typing_inspection import typing_objects
 from typing_inspection.introspection import is_union_origin
 
-from ...utils import _lenient_issubclass, deep_update
+from ...utils import _effective_strict, _lenient_issubclass, deep_update
 from ..base import PydanticBaseEnvSettingsSource
 from ..types import EnvNoneType, EnvPrefixTarget
 from ..utils import (
@@ -532,7 +532,7 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
             The coerced value if successful, otherwise the original value.
         """
         try:
-            should_coerce = self.config.get('strict')
+            should_coerce = _effective_strict(self.settings_cls, self.config)
             if isinstance(field, FieldInfo):
                 annotation, metadata = _get_field_annotation_and_metadata(field)
                 if not should_coerce:

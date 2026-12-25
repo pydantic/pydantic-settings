@@ -1,6 +1,9 @@
 import logging
 import os
 import types
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, TypeVar, _Final, _GenericAlias  # type: ignore [attr-defined]
 
@@ -9,6 +12,31 @@ logger = logging.getLogger('pydantic_settings')
 _DEBUG_ENV_VAR = 'PYDANTIC_SETTINGS_DEBUG'
 
 KeyType = TypeVar('KeyType')
+
+_call_validation_options: ContextVar[tuple[type[Any], dict[str, Any]] | None] = ContextVar(
+    '_call_validation_options', default=None
+)
+
+
+@contextmanager
+def _forward_validation_options(settings_cls: type[Any], **options: Any) -> Iterator[None]:
+    forwarded = {key: value for key, value in options.items() if value is not None}
+    token = _call_validation_options.set((settings_cls, forwarded))
+    try:
+        yield
+    finally:
+        _call_validation_options.reset(token)
+
+
+def _get_validation_options(settings_cls: type[Any]) -> dict[str, Any]:
+    current = _call_validation_options.get()
+    if current is None or current[0] is not settings_cls:
+        return {}
+    return current[1]
+
+
+def _effective_strict(settings_cls: type[Any], config: Mapping[str, Any]) -> bool | None:
+    return _get_validation_options(settings_cls).get('strict', config.get('strict'))
 
 
 def _settings_debug_enabled() -> bool:
