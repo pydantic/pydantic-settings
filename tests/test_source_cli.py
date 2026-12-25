@@ -5140,6 +5140,45 @@ def test_cli_serialize_root_model_bytes(bytes_mode, wire, expected):
     assert CliApp.run(Cfg, cli_args=args) == cfg
 
 
+@pytest.mark.parametrize(
+    'root_type,wire',
+    [
+        (list[bytes], '["31323334"]'),
+        (dict[bytes, int], '{"31323334":8}'),
+        (set[bytes], '["31323334"]'),
+        (Json[bytes], '"31323334"'),
+    ],
+)
+@pytest.mark.parametrize('encoding', ['utf8', 'hex'])
+def test_cli_serialize_root_model_nested_bytes(root_type, wire, encoding):
+    class Blob(RootModel[root_type]):
+        model_config = ConfigDict(val_json_bytes='hex', ser_json_bytes=encoding)
+
+    class Cfg(BaseSettings):
+        blob: Blob
+
+    cfg = CliApp.run(Cfg, cli_args=['--blob', wire])
+    if encoding == 'hex':
+        assert CliApp.run(Cfg, cli_args=CliApp.serialize(cfg)) == cfg
+    else:
+        with pytest.raises(SettingsError, match='matching val_json_bytes and ser_json_bytes'):
+            CliApp.serialize(cfg)
+
+
+@pytest.mark.parametrize('wire', ['31323334', 'ff'])
+def test_cli_serialize_root_model_inner_byte_config(wire):
+    class Inner(BaseModel):
+        model_config = ConfigDict(val_json_bytes='hex')
+        content: bytes
+
+    class Cfg(BaseSettings):
+        blob: RootModel[Inner]
+
+    cfg = CliApp.run(Cfg, cli_args=['--blob', json.dumps({'content': wire})])
+    with pytest.raises(SettingsError, match='bytes inside a RootModel'):
+        CliApp.serialize(cfg)
+
+
 def test_cli_serialize_root_model_validation_keys():
     class Pair(BaseModel):
         left: int = Field(0, validation_alias='a', serialization_alias='b')

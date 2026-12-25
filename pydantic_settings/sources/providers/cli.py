@@ -1844,33 +1844,45 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         # JSON mode uses ser_json_bytes, but the CLI reads bytes with the root model's val_json_bytes.
         bytes_mode: Literal['utf8', 'base64', 'hex'] = model.model_config.get('val_json_bytes', 'utf8')
         as_bytes = isinstance(model.root, bytes) and bytes_mode != model.model_config.get('ser_json_bytes', 'utf8')
-        dumped = model.model_dump(mode='python' if as_bytes else 'json', by_alias=True, round_trip=True)
+        try:
+            dumped = model.model_dump(mode='python' if as_bytes else 'json', by_alias=True, round_trip=True)
+        except UnicodeDecodeError as e:
+            raise SettingsError('Cannot serialize non-UTF-8 bytes inside a RootModel') from e
         if isinstance(dumped, bytes):
             return self._to_jsonable(dumped, bytes_mode=bytes_mode)
-        value = self._root_model_input(model.root, dumped)
+        value = self._root_model_input(model.root, dumped, model.model_config)
         # Complex arguments pass through JSON decoding before root validation.
         if isinstance(value, str) and not arg.is_no_decode and self.field_is_complex(field):
             return json.dumps(value)
         return value
 
-    def _root_model_input(self, value: Any, dumped: Any) -> Any:
+    def _root_model_input(self, value: Any, dumped: Any, config: Mapping[str, Any]) -> Any:
         """Use validation keys for the JSON argument, keeping the round-trip encoding of its leaves."""
         if isinstance(value, RootModel):
-            return self._root_model_input(value.root, dumped)
+            return self._root_model_input(value.root, dumped, value.model_config)
+        # A nested JSON dump has already encoded bytes, including dictionary keys. Replaying it with a
+        # different decoder can silently change the value (e.g. the UTF-8 bytes for '1234' read as hex).
+        if config.get('val_json_bytes', 'utf8') != config.get('ser_json_bytes', 'utf8') and (
+            isinstance(value, bytes) or (isinstance(value, Mapping) and any(isinstance(k, bytes) for k in value))
+        ):
+            raise SettingsError('Nested bytes inside a RootModel require matching val_json_bytes and ser_json_bytes')
         # round_trip=True preserves Json[T] as a string. Restore validation keys inside it too.
         if (
             isinstance(dumped, str)
             and dumped.startswith(('{', '['))
-            and (isinstance(value, (Mapping, list, tuple)) or _is_model_or_dataclass(type(value)))
+            and (isinstance(value, (Mapping, list, tuple, AbstractSet)) or _is_model_or_dataclass(type(value)))
         ):
-            return json.dumps(self._root_model_input(value, json.loads(dumped)), separators=(',', ':'))
+            return json.dumps(self._root_model_input(value, json.loads(dumped), config), separators=(',', ':'))
         if _is_model_or_dataclass(type(value)) and isinstance(dumped, dict):
             return self._root_model_keys(value, dumped)
-        if isinstance(value, (list, tuple)) and isinstance(dumped, list):
-            return [self._root_model_input(v, d) for v, d in zip(value, dumped, strict=True)]
+        if isinstance(value, (Sequence, AbstractSet)) and isinstance(dumped, list):
+            return [self._root_model_input(v, d, config) for v, d in zip(value, dumped, strict=True)]
         if isinstance(value, Mapping) and isinstance(dumped, dict):
             # JSON may stringify keys (e.g. dict[int, Model]), preserving iteration order.
-            return {k: self._root_model_input(v, d) for v, (k, d) in zip(value.values(), dumped.items(), strict=True)}
+            return {
+                k: self._root_model_input(v, d, config)
+                for v, (k, d) in zip(value.values(), dumped.items(), strict=True)
+            }
         return dumped
 
     def _root_model_keys(self, value: Any, dumped: dict[str, Any]) -> dict[str, Any]:
@@ -1878,7 +1890,8 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         config = _get_model_config(type(value))
         by_alias = _validate_by_alias_enabled(config)
         outputs = {f.serialization_alias if f.serialization_alias is not None else n: n for n, f in fields.items()}
-        if len(outputs) != len(fields) or outputs.keys() & (getattr(value, 'model_extra', None) or {}).keys():
+        extra = getattr(value, 'model_extra', None) or {}
+        if len(outputs) != len(fields) or outputs.keys() & extra.keys():
             raise SettingsError('Duplicate output key inside a RootModel')
         result: dict[str, Any] = {}
         for key, item in dumped.items():
@@ -1888,7 +1901,9 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                 if path_only and not _validate_by_name_enabled(config):
                     raise SettingsError(f'Cannot serialize an alias path inside a RootModel: {name}')
                 key = name if path_only else names[0]
-                item = self._root_model_input(getattr(value, name), item)
+                item = self._root_model_input(getattr(value, name), item, config)
+            else:
+                item = self._root_model_input(extra.get(key), item, config)
             if key in result:
                 raise SettingsError(f'Duplicate input key inside a RootModel: {key}')
             result[key] = item
