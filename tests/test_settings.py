@@ -1581,6 +1581,59 @@ def test_init_kwargs_alias_resolution_deterministic():
     assert result == {'name': 'john', 'last_name': 'doe'}
 
 
+@pytest.mark.parametrize('case_sensitive', [False, True])
+@pytest.mark.parametrize(
+    'values,expected',
+    [
+        ({'TIMEOUT': 30}, (30, 30)),
+        ({'READ_TIMEOUT': 10, 'TIMEOUT': 30}, (10, 30)),
+        ({'WRITE_TIMEOUT': 20, 'TIMEOUT': 30}, (30, 20)),
+        ({'READ_TIMEOUT': 10, 'WRITE_TIMEOUT': 20, 'TIMEOUT': 30}, (10, 20)),
+    ],
+)
+def test_init_kwargs_shared_alias_choices(case_sensitive, values, expected):
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(case_sensitive=case_sensitive)
+
+        read_timeout: int = Field(validation_alias=AliasChoices('READ_TIMEOUT', 'TIMEOUT'))
+        write_timeout: int = Field(validation_alias=AliasChoices('WRITE_TIMEOUT', 'TIMEOUT'))
+
+    settings = Settings.model_validate(InitSettingsSource(Settings, values)())
+    assert (settings.read_timeout, settings.write_timeout) == expected
+
+
+@pytest.mark.parametrize('read_first', [True, False])
+def test_init_kwargs_shared_alias_choices_defaults_and_case_insensitive_input(read_first):
+    class ReadFirst(BaseSettings):
+        read_timeout: int = Field(1, validation_alias=AliasChoices('READ_TIMEOUT', 'TIMEOUT'))
+        write_timeout: int = Field(2, validation_alias=AliasChoices('WRITE_TIMEOUT', 'TIMEOUT'))
+
+    class WriteFirst(BaseSettings):
+        write_timeout: int = Field(2, validation_alias=AliasChoices('WRITE_TIMEOUT', 'TIMEOUT'))
+        read_timeout: int = Field(1, validation_alias=AliasChoices('READ_TIMEOUT', 'TIMEOUT'))
+
+    settings_cls = ReadFirst if read_first else WriteFirst
+    values = {'timeout': 30}
+    source = InitSettingsSource(settings_cls, values)
+    assert source() == {'READ_TIMEOUT': 30, 'WRITE_TIMEOUT': 30}
+    assert values == {'timeout': 30}
+    settings = settings_cls.model_validate(source())
+    assert (settings.read_timeout, settings.write_timeout) == (30, 30)
+
+
+def test_init_kwargs_shared_alias_choices_preserves_extras():
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(extra='allow')
+
+        read_timeout: int = Field(validation_alias=AliasChoices('READ_TIMEOUT', 'TIMEOUT'))
+        write_timeout: int = Field(validation_alias=AliasChoices('WRITE_TIMEOUT', 'TIMEOUT'))
+
+    values = {'READ_TIMEOUT': 10, 'TIMEOUT': 30, 'other': 40}
+    source = InitSettingsSource(Settings, values)
+    assert source() == {'READ_TIMEOUT': 10, 'WRITE_TIMEOUT': 30, 'other': 40}
+    assert values == {'READ_TIMEOUT': 10, 'TIMEOUT': 30, 'other': 40}
+
+
 def test_alias_nested_model_default_partial_update():
     class SubModel(BaseModel):
         v1: str = 'default'
