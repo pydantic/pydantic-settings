@@ -1627,18 +1627,43 @@ def test_init_shared_alias_does_not_leak_another_fields_normalized_key():
     assert (settings.read_timeout, settings.timeout) == (1, 30)
 
 
-def test_init_shared_alias_preserves_higher_priority_env_override(env):
+@pytest.mark.parametrize('override', ['0', '30'])
+def test_init_shared_alias_preserves_higher_priority_env_override(env, override):
     class Settings(BaseSettings):
         read_timeout: int = Field(validation_alias=AliasChoices('READ_TIMEOUT', 'TIMEOUT'))
+        connect_timeout: int = Field(5, validation_alias=AliasChoices('CONNECT_TIMEOUT', 'READ_TIMEOUT'))
         write_timeout: int = Field(validation_alias=AliasChoices('WRITE_TIMEOUT', 'TIMEOUT'))
 
         @classmethod
         def settings_customise_sources(cls, settings_cls, init_settings, env_settings, **kwargs):
             return env_settings, init_settings
 
-    env.set('READ_TIMEOUT', '0')
+    env.set('WRITE_TIMEOUT', override)
     settings = Settings(TIMEOUT=30)
-    assert (settings.read_timeout, settings.write_timeout) == (0, 30)
+    assert (settings.read_timeout, settings.connect_timeout, settings.write_timeout) == (30, 5, int(override))
+
+    # The shared name itself may be another field's preferred key.
+    class Extended(Settings):
+        timeout: int = Field(validation_alias=AliasChoices('TIMEOUT', 'OLD_TIMEOUT'))
+
+    env.set('OLD_TIMEOUT', '30')
+    extended = Extended(TIMEOUT=30)
+    assert (extended.read_timeout, extended.connect_timeout, extended.write_timeout, extended.timeout) == (
+        30,
+        5,
+        int(override),
+        30,
+    )
+
+
+def test_init_shared_alias_with_serialized_input():
+    class Settings(BaseSettings, nested_model_default_partial_update=True):
+        read: list[int] = Field(validation_alias=AliasChoices('READ', 'BOTH'))
+        write: list[int] = Field(validation_alias=AliasChoices('WRITE', 'BOTH'))
+        other: list[int] = Field([5], validation_alias=AliasChoices('OTHER', 'READ', 'WRITE'))
+
+    settings = Settings(BOTH=[30])
+    assert (settings.read, settings.write, settings.other) == ([30], [30], [5])
 
 
 @pytest.mark.parametrize('read_first', [True, False])

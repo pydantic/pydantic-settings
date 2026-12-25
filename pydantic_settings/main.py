@@ -599,6 +599,7 @@ class BaseSettings(BaseModel):
             validate_by_name = _validate_by_name_enabled(settings_cls.model_config)
             consumed: set[str] = set()
             restored: dict[str, dict[str, Any]] = {}
+            fallback_only: set[str] = set()
             for field_name, field_info in settings_cls.model_fields.items():
                 _warn_if_field_info_incomplete(field_info, field_name, init_state)
                 names, _ = _get_alias_names(
@@ -613,7 +614,9 @@ class BaseSettings(BaseModel):
                 if target_key in init_kwargs:
                     consumed.update(names)
                 elif source_key != names[0]:
-                    # A fallback can be another field's normalized key, pending its own rename.
+                    # A normalized key from another field would supply this fallback even
+                    # though the caller never provided it.
+                    fallback_only.update(names[1:])
                     continue
                 restored.setdefault(target_key, {})[source_key] = state[source_key]
 
@@ -626,7 +629,13 @@ class BaseSettings(BaseModel):
                 if all(item is value for item in values.values()):
                     state[target_key] = value
                 else:
-                    state.update(values)
+                    for name, item in values.items():
+                        if name in fallback_only:
+                            # Only the original kwarg can express this value without also
+                            # supplying a different field's missing fallback.
+                            state[target_key] = item
+                        else:
+                            state.setdefault(name, item)
 
     @staticmethod
     def _settings_warn_unused_config_keys(sources: tuple[object, ...], model_config: SettingsConfigDict) -> None:
