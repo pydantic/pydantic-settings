@@ -1884,8 +1884,9 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                 return values
             if isinstance(model_default, list):
                 list_values = json.loads(value)
-                if any(isinstance(item, (dict, list)) for item in list_values):
-                    # Keep nested items in JSON instead of Python reprs or flattened arrays.
+                if not all(self._is_plain_list_item(item) for item in list_values):
+                    # Keep the whole list as JSON when an item would not survive the requested style, e.g. nested
+                    # lists or dicts (Python reprs, lost grouping) or text the parser would split, strip or decode.
                     return values
                 if list_style == 'lazy':
                     values = [','.join(f'{v}' for v in list_values)]
@@ -1894,6 +1895,24 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             elif isinstance(model_default, dict) and dict_style == 'env':
                 values = [_env_style_dict_item(k, v) for k, v in json.loads(value).items()]
         return values
+
+    def _is_plain_list_item(self, item: Any) -> bool:
+        """Whether the CLI parser reads `item` back unchanged when it is written bare, as the argparse and lazy
+        list styles do.
+
+        The parser splits list values on commas and quotes, strips surrounding whitespace, parses values starting
+        with `[` or `{` as JSON and reads `true`, `false`, `null` and `cli_parse_none_str` as JSON literals.
+        """
+        if isinstance(item, (dict, list)):
+            return False
+        if not isinstance(item, str):
+            return True
+        return (
+            not any(char in item for char in ',"')
+            and item == item.strip()
+            and not item.startswith(('[', '{'))
+            and item not in ('true', 'false', 'null', self.cli_parse_none_str)
+        )
 
     @staticmethod
     def _flatten_serialized_args(
