@@ -462,9 +462,10 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
         ]
         result: dict[str, Any] = {}
         for env_name, env_val in env_vars.items():
-            try:
-                prefix = next(prefix for prefix in prefixes if env_name.startswith(prefix))
-            except StopIteration:
+            for prefix in prefixes:
+                if env_name.startswith(prefix):
+                    break
+            else:
                 continue
             # we remove the prefix before splitting in case the prefix has characters in common with the delimiter
             env_name_without_prefix = env_name[len(prefix) :]
