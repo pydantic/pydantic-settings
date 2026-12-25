@@ -595,35 +595,47 @@ class BaseSettings(BaseModel):
         preserving the merged values from the source priority order.
         """
         if init_kwargs and state:
-            state_kwarg_names = set(state.keys())
-            init_kwarg_names = set(init_kwargs.keys())
             validate_by_alias = _validate_by_alias_enabled(settings_cls.model_config)
+            validate_by_name = _validate_by_name_enabled(settings_cls.model_config)
+            consumed: set[str] = set()
+            restored: dict[str, dict[str, Any]] = {}
+            fallback_only: set[str] = set()
             for field_name, field_info in settings_cls.model_fields.items():
                 _warn_if_field_info_incomplete(field_info, field_name, init_state)
-                alias_names, *_ = _get_alias_names(field_name, field_info, validate_by_alias=validate_by_alias)
-                matchable_names = set(alias_names)
-                if _validate_by_name_enabled(settings_cls.model_config):
-                    matchable_names.add(field_name)
-                init_kwarg_name = init_kwarg_names & matchable_names
-                state_kwarg_name = state_kwarg_names & matchable_names
-                if init_kwarg_name and state_kwarg_name:
-                    # Use deterministic selection for both keys.
-                    # Target key: the key from init_kwargs that should be used in the final state.
-                    target_key = next(iter(init_kwarg_name))
-                    # Source key: prefer the alias (first in alias_names) if present in state,
-                    # as InitSettingsSource normalizes to the preferred alias.
-                    # This ensures we get the highest-priority value for this field.
-                    source_key = next((alias for alias in alias_names if alias in state_kwarg_name), None)
-                    if source_key is None:  # pragma: no cover
-                        # Unreachable in practice: `InitSettingsSource` normalizes every matched
-                        # init kwarg to the preferred alias, so when `init_kwarg_name` is non-empty
-                        # that alias is always present in the state. Kept as a defensive fallback.
-                        source_key = field_name if field_name in state_kwarg_name else next(iter(state_kwarg_name))
-                    # Get the value from the source key and remove all matching keys
-                    value = state.pop(source_key)
-                    for key in state_kwarg_name - {source_key}:
-                        state.pop(key, None)
+                names, _ = _get_alias_names(
+                    field_name, field_info, populate_by_name=validate_by_name, validate_by_alias=validate_by_alias
+                )
+                # Resolve both keys in validation order against the original mappings. An alias
+                # discarded for one field may still be the only input for another.
+                source_key = next((name for name in names if name in state), None)
+                if source_key is None:
+                    continue
+                target_key = next((name for name in names if name in init_kwargs), source_key)
+                if target_key in init_kwargs:
+                    consumed.update(names)
+                elif source_key != names[0]:
+                    # A normalized key from another field would supply this fallback even
+                    # though the caller never provided it.
+                    fallback_only.update(names[1:])
+                    continue
+                restored.setdefault(target_key, {})[source_key] = state[source_key]
+
+            for key in consumed:
+                state.pop(key, None)
+            for target_key, values in restored.items():
+                # A shared kwarg can represent the same input for several fields. If a higher-priority
+                # source overrode just one of them, keep their separate keys instead.
+                value = next(iter(values.values()))
+                if all(item is value for item in values.values()):
                     state[target_key] = value
+                else:
+                    for name, item in values.items():
+                        if name in fallback_only:
+                            # Only the original kwarg can express this value without also
+                            # supplying a different field's missing fallback.
+                            state[target_key] = item
+                        else:
+                            state.setdefault(name, item)
 
     @staticmethod
     def _settings_warn_unused_config_keys(sources: tuple[object, ...], model_config: SettingsConfigDict) -> None:
