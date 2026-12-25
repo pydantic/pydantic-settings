@@ -9,7 +9,7 @@ from importlib.resources import files
 from pathlib import Path
 
 import pytest
-from pydantic import BaseModel
+from pydantic import AliasChoices, BaseModel, Field
 
 from pydantic_settings import (
     BaseSettings,
@@ -528,3 +528,30 @@ def test_toml_table_header_traversable(zip_traversable):
             return (TomlConfigSettingsSource(settings_cls, toml_file=trav, toml_table_header=('app',)),)
 
     assert Settings().model_dump() == {'foobar': 'Hello'}
+
+
+@pytest.mark.parametrize(
+    'contents,expected',
+    [('TIMEOUT = 30\n', (30, 30)), ('READ_TIMEOUT = 10\nTIMEOUT = 30\n', (10, 30))],
+)
+def test_toml_shared_alias_choices_fallback(tmp_path: Path, contents: str, expected: tuple[int, int]) -> None:
+    p = tmp_path / 'config.toml'
+    p.write_text(contents)
+
+    class Settings(BaseSettings):
+        read_timeout: int = Field(validation_alias=AliasChoices('READ_TIMEOUT', 'TIMEOUT'))
+        write_timeout: int = Field(validation_alias=AliasChoices('WRITE_TIMEOUT', 'TIMEOUT'))
+
+        @classmethod
+        def settings_customise_sources(
+            cls,
+            settings_cls: type[BaseSettings],
+            init_settings: PydanticBaseSettingsSource,
+            env_settings: PydanticBaseSettingsSource,
+            dotenv_settings: PydanticBaseSettingsSource,
+            file_secret_settings: PydanticBaseSettingsSource,
+        ) -> tuple[PydanticBaseSettingsSource, ...]:
+            return (TomlConfigSettingsSource(settings_cls, toml_file=p),)
+
+    settings = Settings()
+    assert (settings.read_timeout, settings.write_timeout) == expected
