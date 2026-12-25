@@ -87,14 +87,25 @@ if TYPE_CHECKING:
 
 
 class _CliInternalArgParser(ArgumentParser):
-    def __init__(self, cli_exit_on_error: bool = True, **kwargs: Any) -> None:
+    def __init__(self, cli_exit_on_error: bool = True, cli_case_sensitive: bool = True, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self._cli_exit_on_error = cli_exit_on_error
+        self._cli_case_sensitive = cli_case_sensitive
 
     def error(self, message: str) -> NoReturn:
         if not self._cli_exit_on_error:
             raise SettingsError(f'error parsing CLI: {message}')
         super().error(message)
+
+    def _parse_optional(self, arg_string: str) -> Any:
+        # argparse keeps the original token and calls this hook again in the
+        # selected subparser. Fold option names using only this parser's options.
+        prefix = arg_string[:1]
+        if not self._cli_case_sensitive and prefix and prefix in self.prefix_chars:
+            match = _match_option(arg_string, prefix)
+            if match is not None:
+                arg_string, _ = _lower_option(match.group(1), match.group(2), prefix, self._option_string_actions)
+        return super()._parse_optional(arg_string)
 
 
 # argparse reads args like `-1` or `-.5` as values, not options
@@ -104,8 +115,32 @@ _NEGATIVE_NUMBER = re.compile(r'^-\d+$|^-\d*\.\d+$')
 _JSON_NUMBER = re.compile(r'-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?')
 
 
+def _lower_option(flag: str, rest: str, prefix: str, option_actions: Mapping[str, Action]) -> tuple[str, Action | None]:
+    """Lowercase registered options while keeping attached values verbatim."""
+    if flag.lower() in option_actions:
+        return flag.lower() + rest, None if rest else option_actions[flag.lower()]
+    arg = flag + rest
+    if arg.startswith(prefix * 2):
+        return arg, None
+    # Short flags can be clustered, e.g. -VP80. The first flag taking a value ends the cluster.
+    for index in range(1, len(arg)):
+        action = option_actions.get(prefix + arg[index].lower())
+        if action is None:
+            return arg, None
+        if action.nargs != 0:
+            value = arg[index + 1 :]
+            return prefix + arg[1 : index + 1].lower() + value, None if value else action
+    return arg.lower(), None
+
+
+def _match_option(arg: str, prefix: str) -> re.Match[str] | None:
+    if _NEGATIVE_NUMBER.match(arg):
+        return None
+    return re.match(rf'^({re.escape(prefix)}{{1,2}}[^\s=]+)(.*)', arg)
+
+
 def _count_option_values(action: Action | None) -> int | None:
-    """Count the args that `action` takes as values, `None` for any number."""
+    """Count the following args that an option takes, None for any number."""
     if action is None:
         return 0
     if action.nargs is None or action.nargs == '?':
@@ -516,9 +551,11 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             _init_state=_init_state,
         )
 
+        self._parser_case_sensitive = self.case_sensitive or parse_args_method is not None
         root_parser = (
             _CliInternalArgParser(
                 cli_exit_on_error=self.cli_exit_on_error,
+                cli_case_sensitive=self._parser_case_sensitive,
                 prog=self.cli_prog_name,
                 description=_escape_argparse_description(_get_model_description(settings_cls)),
                 formatter_class=formatter_class,
@@ -989,24 +1026,6 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
     def _connect_parser_method(
         self, parser_method: Callable[..., Any] | None, method_name: str, *args: Any, **kwargs: Any
     ) -> Callable[..., Any]:
-        if (
-            parser_method is not None
-            and self.case_sensitive is False
-            and method_name == 'parse_args_method'
-            and isinstance(self._root_parser, _CliInternalArgParser)
-        ):
-
-            def parse_args_insensitive_method(
-                root_parser: _CliInternalArgParser,
-                args: list[str] | tuple[str, ...] | None = None,
-                namespace: Namespace | None = None,
-            ) -> Any:
-                split_args = shlex.split(shlex.join(args)) if args else []
-                insensitive_args = self._lower_option_names(root_parser, split_args)
-                return parser_method(root_parser, insensitive_args, namespace)
-
-            return parse_args_insensitive_method
-
         if parser_method is None:
 
             def none_parser_method(*args: Any, **kwargs: Any) -> Any:
@@ -1018,62 +1037,33 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
 
         return parser_method
 
-    def _lower_option_names(self, parser: ArgumentParser, args: list[str]) -> list[str]:
-        """Lowercase the options in `args` that `parser` registers, keeping every other arg as typed.
-
-        Args after a subcommand name are matched against that subcommand's parser only.
-        """
+    def _lower_options_for_custom_parser(self, parser: ArgumentParser, args: list[str]) -> list[str]:
+        """Preserve the normalized argv historically passed to custom parse callbacks."""
         subparsers = {
             name: subparser
             for action in parser._actions
             if isinstance(action, _SubParsersAction)
             for name, subparser in action.choices.items()
         }
-        flag_prefix = rf'\{self.cli_flag_prefix_char}{{1,2}}'
+        prefix = self.cli_flag_prefix_char
         lowered: list[str] = []
-        # how many of the next args are values of the last option, `None` for any number
         values_left: int | None = 0
         for index, arg in enumerate(args):
             if arg == '--':
-                # everything after '--' is a positional value, not an option
                 return lowered + args[index:]
-            matched = re.match(rf'^({flag_prefix}[^\s=]+)(.*)', arg)
-            if not matched or _NEGATIVE_NUMBER.match(arg):
+            matched = _match_option(arg, prefix)
+            if matched is None:
                 if values_left != 0:
                     if values_left is not None:
                         values_left -= 1
                 elif arg in subparsers:
-                    return lowered + [arg] + self._lower_option_names(subparsers[arg], args[index + 1 :])
+                    return lowered + [arg] + self._lower_options_for_custom_parser(subparsers[arg], args[index + 1 :])
                 lowered.append(arg)
                 continue
-            arg, action = self._lower_option(matched.group(1), matched.group(2), parser._option_string_actions)
+            arg, action = _lower_option(matched.group(1), matched.group(2), prefix, parser._option_string_actions)
             values_left = _count_option_values(action)
             lowered.append(arg)
         return lowered
-
-    def _lower_option(self, flag: str, rest: str, option_actions: Mapping[str, Action]) -> tuple[str, Action | None]:
-        """Lowercase a registered option, or the short options in a token like `-P80` or `-VP80`.
-
-        Returns the arg and, when its value isn't attached, the action that takes the following args as values.
-        """
-        if flag.lower() in option_actions:
-            return flag.lower() + rest, None if rest else option_actions[flag.lower()]
-        prefix = self.cli_flag_prefix_char
-        arg = flag + rest
-        if arg.startswith(prefix * 2):
-            # not a registered option, keep the arg as typed
-            return arg, None
-        for index in range(1, len(arg)):
-            action = option_actions.get(prefix + arg[index].lower())
-            if action is None:
-                # not a registered short option, keep the arg as typed
-                return arg, None
-            if action.nargs != 0:
-                # argparse reads the rest of the arg as the option value
-                value = arg[index + 1 :]
-                return prefix + arg[1 : index + 1].lower() + value, None if value else action
-        # only flags that take no value, e.g. `-VQ`
-        return arg.lower(), None
 
     def _connect_group_method(self, add_argument_group_method: Callable[..., Any] | None) -> Callable[..., Any]:
         add_argument_group = self._connect_parser_method(add_argument_group_method, 'add_argument_group_method')
@@ -1122,6 +1112,18 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         _is_default_parse_args = parse_args_method is None
         if parse_args_method is None:
             parse_args_method = _parse_known_args if self.cli_ignore_unknown_args else ArgumentParser.parse_args
+        elif not self.case_sensitive and isinstance(root_parser, _CliInternalArgParser):
+            custom_parse_args = parse_args_method
+
+            def parse_args_insensitive_method(
+                parser: _CliInternalArgParser,
+                args: list[str] | tuple[str, ...] | None = None,
+                namespace: Namespace | None = None,
+            ) -> Any:
+                split_args = shlex.split(shlex.join(args)) if args else []
+                return custom_parse_args(parser, self._lower_options_for_custom_parser(parser, split_args), namespace)
+
+            parse_args_method = parse_args_insensitive_method
         self._parse_args = self._connect_parser_method(parse_args_method, 'parse_args_method')
         self._add_argument = self._connect_parser_method(add_argument_method, 'add_argument_method')
         self._add_group = self._connect_group_method(add_argument_group_method)
@@ -1301,6 +1303,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     subcommand_arg.parser = self._add_parser(subparsers, *subcommand_arg.args, **subcommand_arg.kwargs)
                     if isinstance(subcommand_arg.parser, _CliInternalArgParser):
                         subcommand_arg.parser._cli_exit_on_error = self.cli_exit_on_error
+                        subcommand_arg.parser._cli_case_sensitive = self._parser_case_sensitive
                     self._add_parser_args(
                         parser=subcommand_arg.parser,
                         model=sub_model,
