@@ -30,6 +30,7 @@ from ..utils import (
     _get_model_fields,
     _is_model_or_dataclass,
     _literal_has_numeric_enum,
+    _resolve_root_annotation,
     _resolve_setting,
     _resolve_type_alias,
     _strip_annotated,
@@ -227,7 +228,7 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
             return value
         if isinstance(value, str):
             return convert(annotation, value)
-        annotation = _resolve_type_alias(annotation)
+        annotation = _resolve_root_annotation(annotation)
         origin = get_origin(annotation)
         args = get_args(annotation)
         if typing_objects.is_annotated(origin):
