@@ -1844,6 +1844,11 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         # Write enum members by value, and convert container items such as enum members,
         # dates or decimals to JSON-compatible values, so the CLI parser can read them back.
         if isinstance(value, Enum):
+            if value.value is not None and not isinstance(value.value, str):
+                # The CLI receives every argument as a string, and a non-string enum value written
+                # as text (e.g. '2' for an int-valued member) is not read back as that member.
+                # The member name is always accepted, in kebab-case when `cli_kebab_case='all'`.
+                return _CliArg.get_kebab_case(value.name, self.cli_kebab_case == 'all')
             value = value.value
         if value is None:
             return self.cli_parse_none_str
