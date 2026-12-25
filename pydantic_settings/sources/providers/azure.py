@@ -177,14 +177,13 @@ class AzureKeyVaultSettingsSource(EnvSettingsSource):
         self, field: FieldInfo, field_name: str, model_config: Mapping[str, Any] | None = None
     ) -> list[tuple[str, str, bool]]:
         field_info = super()._extract_field_info(field, field_name, model_config)
-        if self._dash_to_underscore and not self._snake_case_conversion:
-            return [
-                (field_key, env_name.replace('_', '-'), is_complex) for field_key, env_name, is_complex in field_info
-            ]
-        return field_info
+        return [(field_key, self._secret_name(env_name), is_complex) for field_key, env_name, is_complex in field_info]
 
     def _alias_path_head_env_name(self, head: str) -> str:
-        env_name = super()._alias_path_head_env_name(head)
+        return self._secret_name(super()._alias_path_head_env_name(head))
+
+    def _secret_name(self, env_name: str) -> str:
+        """Name `env_name` the way the vault stores it: kebab-case when `dash_to_underscore` is set."""
         if self._dash_to_underscore and not self._snake_case_conversion:
             return env_name.replace('_', '-')
         return env_name
