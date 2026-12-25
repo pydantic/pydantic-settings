@@ -461,11 +461,12 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
             f'{env_name}{self.env_nested_delimiter}' for _, env_name, _ in self._extract_field_info(field, field_name)
         ]
         result: dict[str, Any] = {}
-        for env_name, env_val in env_vars.items():
+        for env_name in env_vars:
             try:
                 prefix = next(prefix for prefix in prefixes if env_name.startswith(prefix))
             except StopIteration:
                 continue
+            env_val = env_vars[env_name]
             # we remove the prefix before splitting in case the prefix has characters in common with the delimiter
             env_name_without_prefix = env_name[len(prefix) :]
             *keys, last_key = env_name_without_prefix.split(self.env_nested_delimiter, self.maxsplit)

@@ -20,7 +20,7 @@ from pydantic_settings.sources.providers.azure import import_azure_key_vault
 try:
     azure_key_vault = True
     import_azure_key_vault()
-    from azure.core.exceptions import ResourceNotFoundError
+    from azure.core.exceptions import HttpResponseError, ResourceNotFoundError
     from azure.identity import DefaultAzureCredential
     from azure.keyvault.secrets import KeyVaultSecret, SecretClient, SecretProperties
 except ImportError:
@@ -641,3 +641,43 @@ class TestAzureKeyVaultSettingsSource:
         )
         with pytest.raises(ValidationError):
             AzureKeyVaultSettings()
+
+    def test_nested_field_reads_only_matching_secrets(self, mocker: MockerFixture) -> None:
+        """Secrets that match no field are neither read nor able to stop the load."""
+
+        class SqlServer(BaseModel):
+            password: str
+
+        class AzureKeyVaultSettings(BaseSettings):
+            sql_server: SqlServer
+
+            @classmethod
+            def settings_customise_sources(
+                cls, settings_cls: type[BaseSettings], **kwargs: PydanticBaseSettingsSource
+            ) -> tuple[PydanticBaseSettingsSource, ...]:
+                return (
+                    AzureKeyVaultSettingsSource(
+                        settings_cls, 'https://my-resource.vault.azure.net/', DefaultAzureCredential()
+                    ),
+                )
+
+        mocker.patch(
+            f'{AzureKeyVaultSettingsSource.__module__}.{SecretClient.list_properties_of_secrets.__qualname__}',
+            return_value=[
+                type('', (), {'name': name, 'enabled': True})
+                for name in ('unrelated-1', 'sql_server--password', 'unrelated-2')
+            ],
+        )
+
+        def get_secret(name: str) -> KeyVaultSecret:
+            if name != 'sql_server--password':
+                raise HttpResponseError('Forbidden')
+            return KeyVaultSecret(SecretProperties(), 'SecretValue')
+
+        get_secret_mock = mocker.patch(
+            f'{AzureKeyVaultSettingsSource.__module__}.{SecretClient.get_secret.__qualname__}',
+            side_effect=get_secret,
+        )
+
+        assert AzureKeyVaultSettings().sql_server.password == 'SecretValue'
+        get_secret_mock.assert_called_once_with('sql_server--password')
