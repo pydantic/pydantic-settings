@@ -788,14 +788,15 @@ def test_yaml_file_traversable(tmp_path):
 
 
 @pytest.mark.skipif(yaml is None, reason='pyYAML is not installed')
-def test_yaml_file_is_read_as_utf8_by_default(tmp_path: Path, non_utf8_default_encoding: str) -> None:
+@pytest.mark.parametrize('encoding', ['utf-8', 'utf-16'])
+def test_yaml_file_default_encoding(tmp_path: Path, non_utf8_default_encoding: str, encoding: str) -> None:
     p = tmp_path / 'config.yaml'
     p.write_text(
         """
         name: Álvaro
         city: café
         """,
-        encoding='utf-8',
+        encoding=encoding,
     )
 
     class Settings(BaseSettings):
