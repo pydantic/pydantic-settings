@@ -695,6 +695,76 @@ def test_cli_subcommand_preserves_case(case_sensitive, alias):
         )
 
 
+@pytest.mark.parametrize('case_sensitive', [False, True])
+def test_cli_default_subcommand_ignores_option_containing_its_name(case_sensitive):
+    class Value(BaseModel):
+        value: int = 0
+
+    class Settings(BaseSettings):
+        prerun: Value = Value()
+        run: CliSubCommand[Value]
+
+    settings = Settings(
+        _case_sensitive=case_sensitive,
+        _cli_parse_args=['--prerun.value', '1', 'run'],
+        _cli_exit_on_error=False,
+    )
+
+    assert settings.prerun == Value(value=1)
+    assert settings.run == Value()
+
+
+def test_cli_empty_subcommand_ignores_option_containing_its_name():
+    class Value(BaseModel):
+        value: int = 0
+
+    class Empty(BaseModel):
+        pass
+
+    class Settings(BaseSettings):
+        prerun: Value = Value()
+        run: CliSubCommand[Empty]
+
+    settings = Settings(_cli_parse_args=['--prerun.value=1', 'run'], _cli_exit_on_error=False)
+
+    assert settings.prerun == Value(value=1)
+    assert settings.run == Empty()
+
+
+@pytest.mark.parametrize('command_first', [False, True])
+def test_cli_external_parsed_args_order_keeps_selected_subcommand(command_first):
+    class Value(BaseModel):
+        value: int = 0
+
+    class Settings(BaseSettings):
+        prerun: Value = Value()
+        run: CliSubCommand[Value]
+
+    items = [('prerun.value', '1'), (':subcommand', 'run')]
+    parsed_args = dict(reversed(items) if command_first else items)
+    source = CliSettingsSource(Settings)(parsed_args=argparse.Namespace(**parsed_args))
+    settings = Settings(_cli_settings_source=source)
+
+    assert settings.prerun == Value(value=1)
+    assert settings.run == Value()
+
+
+def test_cli_populated_subcommand_next_to_option_containing_its_name():
+    class Value(BaseModel):
+        value: int = 0
+
+    class Settings(BaseSettings):
+        prerun: Value = Value()
+        run: CliSubCommand[Value]
+
+    settings = Settings(_cli_parse_args=['--prerun.value=1', 'run', '--value=2'], _cli_exit_on_error=False)
+    assert settings.prerun == Value(value=1)
+    assert settings.run == Value(value=2)
+
+    with pytest.raises(SettingsError, match=r'unrecognized arguments: --prerun\.value=1'):
+        Settings(_cli_parse_args=['run', '--prerun.value=1'], _cli_exit_on_error=False)
+
+
 def test_cli_help_differentiation(capsys, monkeypatch):
     class Cfg(BaseSettings, cli_prog_name='example.py'):
         foo: str
