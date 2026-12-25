@@ -1046,6 +1046,23 @@ validating them.
     This is only used when the file is not found in the current working directory, and only applies to
     relative paths. It can also be set via the `_env_file_depth` keyword argument on instantiation.
 
+!!! note
+    By default, a dotenv file that does not exist is ignored. Use `env_file_missing` to choose what happens instead:
+
+    * `'ok'` (default): ignore the missing file
+    * `'warn'`: issue a warning
+    * `'error'`: raise a `SettingsError`
+
+    ```py
+    from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_file='.env', env_file_missing='error')
+    ```
+
+    If you pass multiple dotenv files, `env_file_missing` applies to each of them.
+
 !!! tip
     Named pipes (FIFOs) are also supported as dotenv files. This is useful for tools like
     [1Password Environments](https://developer.1password.com/docs/environments), which mount `.env` files as

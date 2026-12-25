@@ -5,7 +5,7 @@ from __future__ import annotations as _annotations
 import warnings
 from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from dotenv import dotenv_values
 from pydantic._internal._typing_extra import (  # type: ignore[attr-defined]
@@ -13,6 +13,7 @@ from pydantic._internal._typing_extra import (  # type: ignore[attr-defined]
 )
 from typing_inspection.introspection import is_union_origin
 
+from ...exceptions import SettingsError
 from ...utils import _debug_logging_enabled, logger
 from ..types import ENV_FILE_SENTINEL, DotenvFiltering, DotenvType, EnvPrefixTarget
 from ..utils import (
@@ -51,12 +52,16 @@ class DotEnvSettingsSource(EnvSettingsSource):
         env_parse_none_str: str | None = None,
         env_parse_enums: bool | None = None,
         env_file_depth: int | None = None,
+        env_file_missing: Literal['ok', 'warn', 'error'] | None = None,
         _init_state: InitState | None = None,
     ) -> None:
         config = settings_cls.model_config
         self.env_file = env_file if env_file != ENV_FILE_SENTINEL else config.get('env_file')
         self.env_file_encoding = _resolve_setting(env_file_encoding, config, 'env_file_encoding')
         self.env_file_depth = _resolve_setting(env_file_depth, config, 'env_file_depth', 0)
+        self.env_file_missing = _resolve_setting(env_file_missing, config, 'env_file_missing', 'ok')
+        if self.env_file_missing not in ('ok', 'warn', 'error'):
+            raise SettingsError(f'invalid env_file_missing value: {self.env_file_missing}')
         self.dotenv_filtering = _resolve_setting(dotenv_filtering, config, 'dotenv_filtering')
         super().__init__(
             settings_cls,
@@ -112,10 +117,21 @@ class DotEnvSettingsSource(EnvSettingsSource):
                 if debug:
                     logger.debug('Loading env file: %s', env_path.resolve())
                 dotenv_vars.update(self._read_env_file(env_path))
-            elif debug:
-                logger.debug('Env file not found, skipping: %s', Path(env_file).expanduser().resolve())
+            else:
+                if debug:
+                    logger.debug('Env file not found, skipping: %s', Path(env_file).expanduser().resolve())
+                self._report_missing_env_file(Path(env_file).expanduser().absolute())
 
         return dotenv_vars
+
+    def _report_missing_env_file(self, path: Path) -> None:
+        # Special files such as `/dev/null` are skipped, but they are not missing.
+        if self.env_file_missing == 'ok' or (path.exists() and not path.is_dir()):
+            return
+        message = f'env file "{path}" not found'
+        if self.env_file_missing == 'error':
+            raise SettingsError(message)
+        warnings.warn(message, stacklevel=2)
 
     def __call__(self) -> dict[str, Any]:  # noqa: C901
         data: dict[str, Any] = super().__call__()

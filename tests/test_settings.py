@@ -3192,6 +3192,103 @@ def test_env_file_depth_negative(cd_tmp_path):
     assert Settings().a == 'default'
 
 
+def test_env_file_missing_ignored_by_default(tmp_path):
+    class Settings(BaseSettings):
+        a: str = 'default'
+
+        model_config = SettingsConfigDict(env_file=tmp_path / '.env')
+
+    assert Settings().a == 'default'
+
+
+def test_env_file_missing_warn(tmp_path):
+    (tmp_path / '.env').write_text('a=test')
+    missing = [tmp_path / '.env.first', tmp_path / '.env.last']
+
+    class Settings(BaseSettings):
+        a: str = 'default'
+
+        model_config = SettingsConfigDict(env_file=[missing[0], tmp_path / '.env', missing[1]], env_file_missing='warn')
+
+    with pytest.warns(UserWarning) as record:
+        assert Settings().a == 'test'
+    assert [str(w.message) for w in record] == [f'env file "{path}" not found' for path in missing]
+
+
+def test_env_file_missing_error(tmp_path):
+    class Settings(BaseSettings, env_file=tmp_path / '.env', env_file_missing='error'):
+        a: str = 'default'
+
+    with pytest.raises(SettingsError, match=re.escape(f'env file "{tmp_path / ".env"}" not found')):
+        Settings()
+
+    # disabling the env file on instantiation leaves nothing to be missing
+    assert Settings(_env_file=None).a == 'default'
+
+    (tmp_path / '.env').write_text('a=test')
+    assert Settings().a == 'test'
+
+
+@pytest.mark.parametrize('names', [('.env', '.env.prod'), ('.env.prod', '.env')])
+def test_env_file_missing_error_applies_to_each_file(tmp_path, names):
+    (tmp_path / '.env').write_text('a=test')
+
+    class Settings(BaseSettings):
+        a: str = 'default'
+
+        model_config = SettingsConfigDict(env_file=[tmp_path / name for name in names], env_file_missing='error')
+
+    with pytest.raises(SettingsError, match=re.escape(f'env file "{tmp_path / ".env.prod"}" not found')):
+        Settings()
+
+
+def test_env_file_missing_error_directory(tmp_path):
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_file=tmp_path, env_file_missing='error')
+
+    with pytest.raises(SettingsError, match=re.escape(f'env file "{tmp_path}" not found')):
+        Settings()
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='requires /dev/null')
+def test_env_file_missing_error_allows_dev_null():
+    class Settings(BaseSettings):
+        a: str = 'default'
+
+        model_config = SettingsConfigDict(env_file='/dev/null', env_file_missing='error')
+
+    assert Settings().a == 'default'
+
+
+def test_env_file_missing_error_with_depth(cd_tmp_path):
+    (cd_tmp_path / '.env').write_text('a=test')
+    sub = cd_tmp_path / 'sub'
+    sub.mkdir()
+    os.chdir(sub)
+
+    class Settings(BaseSettings):
+        a: str = 'default'
+
+        model_config = SettingsConfigDict(env_file='.env', env_file_depth=1, env_file_missing='error')
+
+    assert Settings().a == 'test'
+
+
+def test_env_file_missing_source_arg_overrides_config(tmp_path):
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_file=tmp_path / '.env', env_file_missing='error')
+
+    assert DotEnvSettingsSource(Settings, env_file_missing='ok')() == {}
+
+
+def test_env_file_missing_invalid(tmp_path):
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_file=tmp_path / '.env', env_file_missing='raise')
+
+    with pytest.raises(SettingsError, match='invalid env_file_missing value: raise'):
+        Settings()
+
+
 def test_dotenv_source_positional_args_order(cd_tmp_path):
     """`env_file_depth` must not shift the position of pre-existing positional parameters."""
     (cd_tmp_path / '.env').write_text('a=1')
