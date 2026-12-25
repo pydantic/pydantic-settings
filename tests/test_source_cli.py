@@ -5277,6 +5277,8 @@ def test_cli_serialize_none_enum_value(config, expected_none_str):
 
     assert serialized_cli_args == ['--mode', expected_none_str, expected_none_str]
     assert CliApp.run(Cfg, cli_args=serialized_cli_args).model_dump() == cfg.model_dump()
+
+
 @pytest.mark.parametrize('value', [b'hello', b'', b"quote'and\\path", 'caf\u00e9'.encode()])
 def test_cli_serialize_scalar_bytes(value):
     class Settings(BaseSettings):
@@ -5287,6 +5289,53 @@ def test_cli_serialize_scalar_bytes(value):
 
     assert args == ['--blob', value.decode()]
     assert CliApp.run(Settings, cli_args=args).blob == value
+
+
+@pytest.mark.parametrize(
+    'bytes_mode,value,expected_args',
+    [
+        ('hex', b'hello', ['--blob', '68656c6c6f', '--blobs', '["68656c6c6f"]']),
+        ('hex', b'\xff\x00', ['--blob', 'ff00', '--blobs', '["ff00"]']),
+        ('base64', b'\xff', ['--blob', '_w==', '--blobs', '["_w=="]']),
+        ('base64', bytes(range(250, 256)), ['--blob=-vv8_f7_', '--blobs', '["-vv8_f7_"]']),
+    ],
+)
+def test_cli_serialize_bytes_uses_val_json_bytes(bytes_mode, value, expected_args):
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(val_json_bytes=bytes_mode)
+
+        blob: bytes
+        blobs: list[bytes]
+
+    original = Settings(blob=value, blobs=[value])
+    args = CliApp.serialize(original)
+
+    assert args == expected_args
+    assert CliApp.run(Settings, cli_args=args) == original
+
+
+@pytest.mark.parametrize('bytes_mode,expected', [('hex', 'ff'), ('base64', '_w==')])
+def test_cli_serialize_positional_bytes_uses_val_json_bytes(bytes_mode, expected):
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(val_json_bytes=bytes_mode)
+
+        blob: CliPositionalArg[bytes]
+
+    original = Settings(blob=b'\xff')
+    args = CliApp.serialize(original)
+
+    assert args == [expected]
+    assert CliApp.run(Settings, cli_args=args) == original
+
+
+def test_cli_serialize_bytes_not_valid_utf8():
+    class Settings(BaseSettings):
+        blob: bytes
+
+    with pytest.raises(
+        SettingsError, match="cannot serialize bytes that are not valid UTF-8 with val_json_bytes='utf8'"
+    ):
+        CliApp.serialize(Settings(blob=b'\xff'))
 
 
 def test_cli_serialize_enum_values():

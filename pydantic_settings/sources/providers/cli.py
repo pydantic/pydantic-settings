@@ -1854,10 +1854,21 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             magnitude = -value
             return f'-{magnitude.days} days, {magnitude - timedelta(days=magnitude.days)}'
         if isinstance(value, bytes):
-            value = to_jsonable_python(value)
+            return self._to_jsonable(value)
         if isinstance(value, (Mapping, Sequence, AbstractSet)) and not isinstance(value, (str, bytes, bytearray)):
-            return json.dumps(to_jsonable_python(value))
+            return json.dumps(self._to_jsonable(value))
         return str(value)
+
+    def _to_jsonable(self, value: Any) -> Any:
+        # Write bytes in the encoding the CLI parser reads them back with (`val_json_bytes`).
+        bytes_mode = self.config.get('val_json_bytes', 'utf8')
+        try:
+            return to_jsonable_python(value, bytes_mode=bytes_mode)
+        except UnicodeDecodeError as e:
+            raise SettingsError(
+                f"cannot serialize bytes that are not valid UTF-8 with val_json_bytes='{bytes_mode}', "
+                "set val_json_bytes to 'base64' or 'hex'"
+            ) from e
 
     def _coerce_value_styles(
         self,
