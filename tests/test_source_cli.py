@@ -5419,6 +5419,17 @@ def test_cli_serialize_env_dict_style_falls_back_to_json():
     assert CliApp.run(Cfg, cli_args=serialized_cli_args).model_dump() == cfg.model_dump()
 
 
+@pytest.mark.parametrize('dict_style', ['json', 'env'])
+@pytest.mark.parametrize('value', ['a\\', 'a,b\\', '"q\\', 'a\\\\', '\\"', '}\\'])
+def test_cli_serialize_dict_value_with_backslash(dict_style, value):
+    class Cfg(BaseModel):
+        texts: dict[str, str]
+
+    cfg = Cfg(texts={'k': value})
+    serialized_cli_args = CliApp.serialize(cfg, dict_style=dict_style)
+    assert CliApp.run(Cfg, cli_args=serialized_cli_args).model_dump() == cfg.model_dump()
+
+
 def test_cli_decoding():
     PATH_A_STR = str(PureWindowsPath(Path.cwd()))
     PATH_B_STR = str(PureWindowsPath(Path.cwd() / 'subdir'))

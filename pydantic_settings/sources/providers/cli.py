@@ -885,12 +885,18 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
     def _consume_object_or_array(self, item: str, merged_list: list[str]) -> str:
         count = 1
         close_delim = '}' if item.startswith('{') else ']'
-        in_str = False
+        in_str = escaped = False
         for consumed in range(1, len(item)):
-            if item[consumed] == '"' and item[consumed - 1] != '\\':
-                in_str = not in_str
-            elif in_str:
-                continue
+            if in_str:
+                # A backslash escapes only the next character, so the quote in `"a\\"` still ends the string.
+                if escaped:
+                    escaped = False
+                elif item[consumed] == '\\':
+                    escaped = True
+                elif item[consumed] == '"':
+                    in_str = False
+            elif item[consumed] == '"':
+                in_str = True
             elif item[consumed] in ('{', '['):
                 count += 1
             elif item[consumed] in ('}', ']'):
