@@ -1884,9 +1884,10 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                 return values
             if isinstance(model_default, list):
                 list_values = json.loads(value)
-                if not all(self._is_plain_list_item(item) for item in list_values):
+                if not is_no_decode and not all(self._is_plain_list_item(item) for item in list_values):
                     # Keep the whole list as JSON when an item would not survive the requested style, e.g. nested
                     # lists or dicts (Python reprs, lost grouping) or text the parser would split, strip or decode.
+                    # NoDecode values are passed through undecoded, so they keep the requested style.
                     return values
                 if list_style == 'lazy':
                     values = [','.join(f'{v}' for v in list_values)]

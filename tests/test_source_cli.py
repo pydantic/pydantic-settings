@@ -5361,6 +5361,25 @@ def test_cli_serialize_list_style_falls_back_to_json_for_text_it_would_change(va
     assert CliApp.run(Settings, cli_args=serialized_cli_args) == settings
 
 
+@pytest.mark.parametrize('list_style', ['argparse', 'lazy'])
+@pytest.mark.parametrize('value', ['true', 'null', '[x]', ' padded'])
+def test_cli_serialize_list_style_keeps_no_decode_values(value, list_style):
+    class Settings(BaseModel):
+        names: Annotated[list[str], NoDecode]
+
+        @field_validator('names', mode='before')
+        @classmethod
+        def split_names(cls, v: Any) -> Any:
+            # NoDecode values arrive as raw text, one string per argument or one comma-joined string.
+            return [part for item in ([v] if isinstance(v, str) else v) for part in item.split(',')]
+
+    settings = Settings(names=['plain', value])
+    serialized_cli_args = CliApp.serialize(settings, list_style=list_style)
+
+    assert '["plain"' not in ' '.join(serialized_cli_args)
+    assert CliApp.run(Settings, cli_args=serialized_cli_args) == settings
+
+
 @pytest.mark.parametrize(
     'list_style,expected',
     [
