@@ -408,18 +408,32 @@ class TestAzureKeyVaultSettingsSource:
             fast = 1
             slow = 2
 
+        class ConnectionPool(BaseModel):
+            allowed_ports: list[int] = []
+
         class Database(BaseModel):
             allowed_hosts: list[str] = []
             run_mode: Mode = Mode.slow
+            connection_pool: ConnectionPool = ConnectionPool()
 
         class Settings(BaseSettings):
             database: Database
+            replica_db: Database | None = None
 
         prefix = env_prefix or ''
-        secrets = {f'{prefix}database--allowed-hosts': '["a","b"]', f'{prefix}database--run-mode': 'fast'}
+        secrets = {
+            f'{prefix}database--allowed-hosts': '["a","b"]',
+            f'{prefix}database--run-mode': 'fast',
+            f'{prefix}database--connection-pool--allowed-ports': '[1, 2]',
+            f'{prefix}replica-db--allowed-hosts': '["c"]',
+            f'{prefix}database--not-a-field': 'ignored',
+        }
         settings = self._load_dash_to_underscore_settings(mocker, Settings, secrets, env_prefix, env_parse_enums=True)
 
-        assert settings.database == Database(allowed_hosts=['a', 'b'], run_mode=Mode.fast)
+        assert settings.database == Database(
+            allowed_hosts=['a', 'b'], run_mode=Mode.fast, connection_pool=ConnectionPool(allowed_ports=[1, 2])
+        )
+        assert settings.replica_db == Database(allowed_hosts=['c'])
 
     def test_dash_to_underscore_translation_union_alias(self, mocker: MockerFixture) -> None:
         class FirstDatabase(BaseModel):
