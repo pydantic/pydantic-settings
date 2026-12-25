@@ -41,6 +41,7 @@ from pydantic import (
     Field,
     GetCoreSchemaHandler,
     IPvAnyAddress,
+    Json,
     RootModel,
     SecretStr,
     Tag,
@@ -5096,6 +5097,190 @@ def test_cli_serialize_option_like_list_values(list_style):
     args = CliApp.serialize(cfg, list_style=list_style)
 
     assert CliApp.run(Cfg, cli_args=args, cli_exit_on_error=False) == cfg
+
+
+@pytest.mark.parametrize('list_style', ['json', 'argparse', 'lazy'])
+def test_cli_serialize_root_model_values(list_style):
+    class Payload(BaseModel):
+        count: int = Field(alias='amount')
+
+    class Cfg(BaseModel):
+        pattern: RootModel[str | None] = Field(alias='p')
+        values: RootModel[list[int]]
+        payload: RootModel[Payload]
+        raw: Annotated[RootModel[Json[list[int]]], NoDecode]
+        positional: CliPositionalArg[RootModel[list[int]]]
+
+    cfg = CliApp.run(
+        Cfg,
+        cli_args=['-p=--help', '--values', '[1,2]', '--payload', '{"amount":3}', '--raw', '[4,5]', '[6,7]'],
+    )
+    args = CliApp.serialize(cfg, list_style=list_style)
+
+    assert args[0] == '-p=--help'
+    assert CliApp.run(Cfg, cli_args=args) == cfg
+
+
+@pytest.mark.parametrize(
+    'bytes_mode,wire,expected',
+    [('hex', '31323334', b'1234'), ('hex', 'ff', b'\xff'), ('base64', '_w==', b'\xff')],
+)
+def test_cli_serialize_root_model_bytes(bytes_mode, wire, expected):
+    class Blob(RootModel[bytes]):
+        model_config = ConfigDict(val_json_bytes=bytes_mode)
+
+    class Cfg(BaseSettings):
+        model_config = SettingsConfigDict(val_json_bytes='utf8')
+        blob: Blob
+
+    cfg = CliApp.run(Cfg, cli_args=['--blob', wire])
+    assert cfg.blob.root == expected
+    args = CliApp.serialize(cfg)
+    assert args == ['--blob', wire]
+    assert CliApp.run(Cfg, cli_args=args) == cfg
+
+
+@pytest.mark.parametrize(
+    'root_type,wire',
+    [
+        (list[bytes], '["31323334"]'),
+        (dict[bytes, int], '{"31323334":8}'),
+        (set[bytes], '["31323334"]'),
+        (Json[bytes], '"31323334"'),
+    ],
+)
+@pytest.mark.parametrize('encoding', ['utf8', 'hex'])
+def test_cli_serialize_root_model_nested_bytes(root_type, wire, encoding):
+    class Blob(RootModel[root_type]):
+        model_config = ConfigDict(val_json_bytes='hex', ser_json_bytes=encoding)
+
+    class Cfg(BaseSettings):
+        blob: Blob
+
+    cfg = CliApp.run(Cfg, cli_args=['--blob', wire])
+    if encoding == 'hex':
+        assert CliApp.run(Cfg, cli_args=CliApp.serialize(cfg)) == cfg
+    else:
+        with pytest.raises(SettingsError, match='matching val_json_bytes and ser_json_bytes'):
+            CliApp.serialize(cfg)
+
+
+@pytest.mark.parametrize('wire', ['31323334', 'ff'])
+def test_cli_serialize_root_model_inner_byte_config(wire):
+    class Inner(BaseModel):
+        model_config = ConfigDict(val_json_bytes='hex')
+        content: bytes
+
+    class Cfg(BaseSettings):
+        blob: RootModel[Inner]
+
+    cfg = CliApp.run(Cfg, cli_args=['--blob', json.dumps({'content': wire})])
+    with pytest.raises(SettingsError, match='bytes inside a RootModel'):
+        CliApp.serialize(cfg)
+
+
+def test_cli_serialize_root_model_validation_keys():
+    class Pair(BaseModel):
+        left: int = Field(0, validation_alias='a', serialization_alias='b')
+        right: int = Field(0, validation_alias='b', serialization_alias='a')
+
+    class Payload(BaseModel, extra='allow'):
+        pairs: dict[str, list[Pair]] = Field(validation_alias=AliasChoices('pairs_in', 'items'))
+        count: int = Field(0, serialization_alias='out')
+
+    class Cfg(BaseSettings):
+        value: RootModel[Payload]
+
+    cfg = CliApp.run(Cfg, cli_args=['--value', '{"pairs_in":{"x":[{"a":7,"b":8}]},"count":12,"extra":42}'])
+    args = CliApp.serialize(cfg)
+    assert json.loads(args[1]) == {'pairs_in': {'x': [{'a': 7, 'b': 8}]}, 'count': 12, 'extra': 42}
+    assert CliApp.run(Cfg, cli_args=args) == cfg
+
+
+def test_cli_serialize_root_model_json_validation_keys():
+    class Pair(BaseModel):
+        left: int = Field(validation_alias='a', serialization_alias='b')
+        right: int = Field(validation_alias='b', serialization_alias='a')
+
+    class Cfg(BaseSettings):
+        value: RootModel[Json[Pair]]
+        nested: RootModel[list[Json[Pair]]]
+
+    pair = '{"a":7,"b":8}'
+    cfg = Cfg.model_validate({'value': pair, 'nested': [pair]})
+    args = CliApp.serialize(cfg)
+    assert CliApp.run(Cfg, cli_args=args) == cfg
+
+
+def test_cli_serialize_root_model_aliases_in_typed_mapping():
+    class Item(BaseModel, extra='allow', populate_by_name=True):
+        count: int = Field(0, alias='n')
+        other: int = Field(0, validation_alias=AliasPath('payload', 0))
+
+    class Cfg(BaseSettings):
+        value: RootModel[dict[int, RootModel[Item]]]
+
+    data = {'4': {'n': 7, 'count': 8, 'other': 9}}
+    cfg = CliApp.run(Cfg, cli_args=['--value', json.dumps(data)])
+    args = CliApp.serialize(cfg)
+    assert json.loads(args[1]) == data
+    assert CliApp.run(Cfg, cli_args=args) == cfg
+
+
+def test_cli_serialize_root_model_json_decoding():
+    class Cfg(BaseSettings):
+        values: RootModel[Json[list[int]]]
+        raw: Annotated[RootModel[Json[list[int]]], NoDecode]
+        scalar: RootModel[Json[int]]
+
+    class Disabled(BaseSettings, enable_decoding=False):
+        values: RootModel[Json[list[int]]]
+        forced: Annotated[RootModel[Json[dict[str, int]]], ForceDecode]
+
+    cfg = Cfg.model_validate({'values': '[1,2]', 'raw': '[3,4]', 'scalar': '7'})
+    disabled = Disabled.model_validate({'values': '[1,2]', 'forced': '{"k":3}'})
+    assert CliApp.run(Cfg, cli_args=CliApp.serialize(cfg)) == cfg
+    assert CliApp.run(Disabled, cli_args=CliApp.serialize(disabled)) == disabled
+
+
+def test_cli_serialize_root_model_unrepresentable_keys():
+    class PathOnly(BaseModel):
+        number: int = Field(validation_alias=AliasPath('numbers', 0))
+
+    class Duplicate(BaseModel):
+        left: int = Field(validation_alias='shared')
+        right: int = Field(validation_alias='shared')
+
+    class WithPath(BaseSettings):
+        value: RootModel[PathOnly]
+
+    class WithDuplicate(BaseSettings):
+        value: RootModel[Duplicate]
+
+    class Colliding(BaseModel, extra='allow'):
+        count: int = Field(serialization_alias='out')
+
+    class WithCollision(BaseSettings):
+        value: RootModel[Colliding]
+
+    with pytest.raises(SettingsError, match='Duplicate output key'):
+        CliApp.serialize(CliApp.run(WithCollision, cli_args=['--value', '{"count":7,"out":8}']))
+    with pytest.raises(SettingsError, match='alias path'):
+        CliApp.serialize(CliApp.run(WithPath, cli_args=['--value', '{"numbers":[7]}']))
+    with pytest.raises(SettingsError, match='Duplicate input key'):
+        CliApp.serialize(CliApp.run(WithDuplicate, cli_args=['--value', '{"shared":7}']))
+
+
+@pytest.mark.parametrize('flag', ['--verbose', '--no-verbose'])
+def test_cli_serialize_root_model_boolean_flag(flag):
+    class Cfg(BaseSettings, cli_implicit_flags=True):
+        verbose: RootModel[bool]
+
+    cfg = CliApp.run(Cfg, cli_args=[flag])
+    args = CliApp.serialize(cfg)
+
+    assert args == [flag]
+    assert CliApp.run(Cfg, cli_args=args) == cfg
 
 
 def test_cli_serialize_styles():
