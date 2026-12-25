@@ -20,6 +20,7 @@ from argparse import (
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from datetime import timedelta
 from enum import Enum
 from functools import cached_property
 from itertools import chain
@@ -1821,6 +1822,12 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             value = value.value
         if value is None:
             return self.cli_parse_none_str
+        if isinstance(value, timedelta) and value < timedelta(0):
+            # str() writes a negative duration as a negative day plus a positive time ('-1 day, 23:59:59'), but
+            # pydantic applies a leading sign to the whole duration. Write the sign and the magnitude instead, always
+            # with a day part, so the space keeps argparse from reading a positional value as a flag.
+            magnitude = -value
+            return f'-{magnitude.days} days, {magnitude - timedelta(days=magnitude.days)}'
         if isinstance(value, (Mapping, Sequence, AbstractSet)) and not isinstance(value, (str, bytes, bytearray)):
             return json.dumps(to_jsonable_python(value))
         return str(value)

@@ -80,52 +80,6 @@ from pydantic_settings.sources import (
 )
 from pydantic_settings.sources.providers.cli import _get_model_description
 
-
-@pytest.mark.parametrize(
-    'duration',
-    [timedelta(seconds=-1), timedelta(microseconds=-1), timedelta(days=-2, seconds=123), timedelta(days=2)],
-)
-def test_cli_serialize_timedelta_roundtrip(duration):
-    class Cfg(BaseModel):
-        duration: timedelta
-
-    cfg = Cfg(duration=duration)
-    assert CliApp.run(Cfg, cli_args=CliApp.serialize(cfg)) == cfg
-
-
-@pytest.mark.parametrize('alias_path', [AliasPath('durations', 1), AliasPath('durations', 'deep', 0)])
-def test_cli_serialize_timedelta_alias_path_roundtrip(alias_path):
-    class Cfg(BaseSettings):
-        duration: timedelta = Field(validation_alias=alias_path)
-
-    durations = ['', '2 days, 0:00:00'] if len(alias_path.path) == 2 else {'deep': ['2 days, 0:00:00']}
-    cfg = Cfg.model_validate({'durations': durations})
-    args = CliApp.serialize(cfg)
-    assert args == ['--durations', json.dumps(durations)]
-    assert CliApp.run(Cfg, cli_args=args) == cfg
-
-
-@pytest.mark.parametrize('positionals_first', [False, True])
-@pytest.mark.parametrize('subcommand', [False, True])
-@pytest.mark.parametrize('duration', [timedelta(seconds=-1), timedelta(days=2)])
-def test_cli_serialize_timedelta_preserves_positional_args(positionals_first, subcommand, duration):
-    class Command(BaseModel):
-        duration: CliPositionalArg[timedelta]
-        label: str
-
-    class Root(BaseModel):
-        command: CliSubCommand[Command]
-
-    command = Command(duration=duration, label='example')
-    cfg = Root(command=command) if subcommand else command
-    expected = [str(duration), '--label', 'example'] if positionals_first else ['--label', 'example', str(duration)]
-    if subcommand:
-        expected.insert(0, 'command')
-    # Negative ISO durations would be mistaken for options. Preserve positional
-    # serialization until a fix can also handle positionals_first and subcommands.
-    assert CliApp.serialize(cfg, positionals_first=positionals_first) == expected
-
-
 ARGPARSE_OPTIONS_TEXT = 'options'
 
 
@@ -5349,6 +5303,65 @@ def test_cli_serialize_enum_values():
         'blue',
     ]
     assert CliApp.run(Cfg, cli_args=serialized_cli_args).model_dump() == cfg.model_dump()
+
+
+@pytest.mark.parametrize(
+    'duration,expected',
+    [
+        (timedelta(seconds=-1), ['--duration=-0 days, 0:00:01']),
+        (timedelta(microseconds=-1), ['--duration=-0 days, 0:00:00.000001']),
+        (timedelta(days=-2, seconds=123), ['--duration=-1 days, 23:57:57']),
+        (timedelta(days=2), ['--duration', '2 days, 0:00:00']),
+        (timedelta(0), ['--duration', '0:00:00']),
+    ],
+)
+def test_cli_serialize_timedelta(duration, expected):
+    class Cfg(BaseModel):
+        duration: timedelta
+
+    cfg = Cfg(duration=duration)
+    args = CliApp.serialize(cfg)
+    assert args == expected
+    assert CliApp.run(Cfg, cli_args=args) == cfg
+
+
+@pytest.mark.parametrize('positionals_first', [False, True])
+@pytest.mark.parametrize('subcommand', [False, True])
+@pytest.mark.parametrize('duration', [timedelta(seconds=-1), timedelta(days=-2, seconds=123), timedelta(days=2)])
+def test_cli_serialize_timedelta_positional(positionals_first, subcommand, duration):
+    class Command(BaseModel):
+        duration: CliPositionalArg[timedelta]
+        label: str
+
+    class Root(BaseModel):
+        command: CliSubCommand[Command]
+
+    command = Command(duration=duration, label='example')
+    cfg: BaseModel = Root(command=command) if subcommand else command
+    args = CliApp.serialize(cfg, positionals_first=positionals_first)
+    assert CliApp.run(type(cfg), cli_args=args) == cfg
+
+
+@pytest.mark.parametrize('alias_path', [AliasPath('durations', 1), AliasPath('durations', 'deep', 0)])
+@pytest.mark.parametrize('duration', [timedelta(seconds=-1), timedelta(days=2)])
+def test_cli_serialize_timedelta_alias_path(alias_path, duration):
+    class Cfg(BaseSettings):
+        duration: timedelta = Field(validation_alias=alias_path)
+
+    durations = ['', duration] if len(alias_path.path) == 2 else {'deep': [duration]}
+    cfg = Cfg.model_validate({'durations': durations})
+    assert CliApp.run(Cfg, cli_args=CliApp.serialize(cfg)) == cfg
+
+
+@pytest.mark.parametrize('duration', [timedelta(seconds=-1), timedelta(days=2)])
+def test_cli_serialize_timedelta_containers(duration):
+    class Cfg(BaseModel):
+        durations: list[timedelta]
+        by_name: dict[str, timedelta]
+        maybe: timedelta | None = None
+
+    cfg = Cfg(durations=[duration], by_name={'a': duration}, maybe=duration)
+    assert CliApp.run(Cfg, cli_args=CliApp.serialize(cfg)) == cfg
 
 
 @pytest.mark.parametrize('list_style', ['json', 'lazy', 'argparse'])
