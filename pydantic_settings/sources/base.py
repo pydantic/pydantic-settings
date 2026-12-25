@@ -38,10 +38,10 @@ from .utils import (
     _get_field_metadata,
     _get_model_config,
     _get_model_fields,
+    _get_union_members,
     _is_model_or_dataclass,
     _resolve_setting,
     _resolve_type_alias,
-    _strip_annotated,
     _union_is_complex,
     _validate_by_alias_enabled,
     _validate_by_name_enabled,
@@ -307,6 +307,32 @@ def _get_discriminator_keys(model_cls: type[Any], discriminator: str) -> tuple[s
     """Get the keys that can hold the discriminator value of a discriminated union member: its name and alias."""
     alias = getattr(_get_member_field(model_cls, discriminator), 'validation_alias', None)
     return (discriminator, alias) if isinstance(alias, str) else (discriminator,)
+
+
+def _get_nested_models(field: FieldInfo, values: dict[str, Any]) -> tuple[Any, ...]:
+    """Find the models whose field names can be restored in a case-insensitive source."""
+    models = tuple(m for m in _get_union_members(field.annotation) if m is not type(None))
+    # Only rewrite keys for model unions. Other members, such as dicts, can accept arbitrary keys.
+    if not all(_is_model_or_dataclass(model) for model in models):
+        return ()
+
+    if len(models) > 1 and isinstance(discriminator := _get_discriminator(field), str):
+        lower_values = {name.lower(): value for name, value in values.items()}
+        annotation, _ = _get_field_annotation_and_metadata(field)
+        for member in get_args(annotation):
+            for model in _get_union_members(member):
+                if model is type(None):
+                    continue
+                tag = _get_model_fields(model)[discriminator]
+                if any(
+                    key.lower() in lower_values and lower_values[key.lower()] in get_args(tag.annotation)
+                    for key in _get_discriminator_keys(model, discriminator)
+                ):
+                    if member is model:
+                        return (model,)
+                    # An outer tag can select a whole union. Follow only that branch's discriminator.
+                    return _get_nested_models(FieldInfo.from_annotation(_resolve_type_alias(member)), values)
+    return models
 
 
 def _get_nested_discriminators(annotation: Any) -> list[str] | None:
@@ -634,44 +660,34 @@ class PydanticBaseEnvSettingsSource(PydanticBaseSettingsSource):
             )
             Returns {'VAL1': 'v1', 'SUB_sub': {'Val2': 'v2', 'SUB_sub_SuB': {'VaL3': 'v3'}}}
         """
+        models = _get_nested_models(field, field_values)
+        if not models:
+            return field_values
+
+        fields: dict[str, list[tuple[str, FieldInfo]]] = {}
+        for model in models:
+            validate_by_alias = _validate_by_alias_enabled(_get_model_config(model))
+            for field_name, sub_field in _get_model_fields(model).items():
+                _warn_if_field_info_incomplete(sub_field, field_name, self._init_state)
+                aliases, _ = _get_alias_names(field_name, sub_field, validate_by_alias=validate_by_alias)
+                for alias in aliases:
+                    fields.setdefault(alias.lower(), []).append((alias, sub_field))
+
         values: dict[str, Any] = {}
-
         for name, value in field_values.items():
-            sub_model_field: FieldInfo | None = None
-
-            annotation = _strip_annotated(_unwrap_optional_annotation(_resolve_type_alias(field.annotation)))
-
-            if not _is_model_or_dataclass(annotation):
+            matches = fields.get(name.lower())
+            if not matches:
                 values[name] = value
                 continue
-            model_fields = _get_model_fields(annotation)
-            validate_by_alias = _validate_by_alias_enabled(_get_model_config(annotation))
-
-            # Find field in sub model by looking in fields case insensitively
-            field_key: str | None = None
-            for sub_model_field_name, sub_model_field in model_fields.items():
-                _warn_if_field_info_incomplete(sub_model_field, sub_model_field_name, self._init_state)
-                aliases, _ = _get_alias_names(
-                    sub_model_field_name, sub_model_field, validate_by_alias=validate_by_alias
-                )
-                _search = (alias for alias in aliases if alias.lower() == name.lower())
-                if field_key := next(_search, None):
-                    break
-
-            if not field_key:
+            field_key, sub_field = matches[0]
+            # Without a unique spelling keep the original key, e.g. an exact match in JSON.
+            if len(models) > 1 and any(key != field_key for key, _ in matches):
                 values[name] = value
                 continue
-
-            if (
-                sub_model_field is not None
-                and _is_model_or_dataclass(
-                    _strip_annotated(_unwrap_optional_annotation(_resolve_type_alias(sub_model_field.annotation)))
-                )
-                and isinstance(value, dict)
-            ):
-                values[field_key] = self._replace_field_names_case_insensitively(sub_model_field, value)
-            else:
-                values[field_key] = value
+            # A shared field may be a model in one member and an arbitrary mapping in another.
+            if isinstance(value, dict) and all(f.annotation == sub_field.annotation for _, f in matches):
+                value = self._replace_field_names_case_insensitively(sub_field, value)
+            values[field_key] = value
 
         return values
 
