@@ -15,9 +15,8 @@ from typing import (
     get_origin,
 )
 
-from annotated_types import BaseMetadata, GroupedMetadata
+from annotated_types import GroupedMetadata
 from pydantic import (
-    AfterValidator,
     AliasChoices,
     AliasPath,
     BeforeValidator,
@@ -70,9 +69,11 @@ def _environ_is_case_insensitive() -> bool:
 
 
 def _annotation_for_coercion(annotation: Any) -> Any:
-    """Defer after validators while preserving early validators' existing coercion semantics.
+    """The type an env string is converted to before final validation: the annotation without its metadata, apart
+    from strictness, so that final validation applies the field's validators and constraints once.
 
-    ``None`` means an early validator was found, so the original adapter must be used.
+    Returns `None` if the annotation has a before, plain or wrap validator. Those must see the raw input, so the
+    original annotation is used for them.
     """
     resolved = _resolve_type_alias(annotation)
     origin = get_origin(resolved)
@@ -81,33 +82,24 @@ def _annotation_for_coercion(annotation: Any) -> Any:
         inner, *metadata = args
         if any(isinstance(item, (BeforeValidator, PlainValidator, WrapValidator)) for item in metadata):
             return None
-        coerced_inner = _annotation_for_coercion(inner)
-        if coerced_inner is None:
+        bare = _annotation_for_coercion(inner)
+        if bare is None:
             return None
-        defer_constraints = coerced_inner is not inner
-        coercion_metadata: list[Any] = []
-        for item in metadata:
-            if isinstance(item, AfterValidator):
-                defer_constraints = True
-            elif defer_constraints and isinstance(item, (FieldInfo, GroupedMetadata)):
-                # Constraints after a validator must see its transformed value. Strict
-                # still controls primitive coercion, so preserve it separately.
-                items = item.metadata if isinstance(item, FieldInfo) else item
-                coercion_metadata.extend(md for md in items if isinstance(md, Strict))
-            elif not defer_constraints or isinstance(item, Strict) or not isinstance(item, BaseMetadata):
-                coercion_metadata.append(item)
-        if coerced_inner is inner and len(coercion_metadata) == len(metadata):
-            return annotation
-        if coercion_metadata:
-            return cast('Any', Annotated)[(coerced_inner, *coercion_metadata)]
-        return coerced_inner
+        # `Strict` may be given directly, or inside `Field(strict=True)` or grouped metadata such as `conint`.
+        strict = [
+            md
+            for item in metadata
+            for md in (
+                item.metadata if isinstance(item, FieldInfo) else item if isinstance(item, GroupedMetadata) else [item]
+            )
+            if isinstance(md, Strict)
+        ]
+        return cast('Any', Annotated)[(bare, *strict)] if strict else bare
     if is_union_origin(origin):
-        coercion_args = tuple(_annotation_for_coercion(arg) for arg in args)
-        if any(arg is None for arg in coercion_args):
+        bare_args = [_annotation_for_coercion(arg) for arg in args]
+        if any(arg is None for arg in bare_args):
             return None
-        if all(new is old for new, old in zip(coercion_args, args, strict=True)):
-            return annotation
-        return reduce(or_, coercion_args)
+        return reduce(or_, bare_args)
     return annotation
 
 
