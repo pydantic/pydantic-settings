@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from typing import TYPE_CHECKING
+from unittest import mock
 
 import pytest
 
@@ -116,36 +117,26 @@ def env():
 @pytest.fixture
 def docs_test_env():
     # docs examples assign to os.environ directly, so restore all of it afterwards
-    saved_environ = dict(os.environ)
-    setenv = SetEnv()
+    with mock.patch.dict(os.environ):
+        setenv = SetEnv()
 
-    # envs for basic usage example
-    setenv.set('my_auth_key', 'xxx')
-    setenv.set('my_api_key', 'xxx')
+        # envs for basic usage example
+        setenv.set('my_auth_key', 'xxx')
+        setenv.set('my_api_key', 'xxx')
 
-    # envs for parsing environment variable values example
-    setenv.set('V0', '0')
-    setenv.set('SUB_MODEL', '{"v1": "json-1", "v2": "json-2"}')
-    setenv.set('SUB_MODEL__V2', 'nested-2')
-    setenv.set('SUB_MODEL__V3', '3')
-    setenv.set('SUB_MODEL__DEEP__V4', 'v4')
+        # envs for parsing environment variable values example
+        setenv.set('V0', '0')
+        setenv.set('SUB_MODEL', '{"v1": "json-1", "v2": "json-2"}')
+        setenv.set('SUB_MODEL__V2', 'nested-2')
+        setenv.set('SUB_MODEL__V3', '3')
+        setenv.set('SUB_MODEL__DEEP__V4', 'v4')
 
-    # envs for parsing environment variable values example with env_nested_max_split=1
-    setenv.set('GENERATION_LLM_PROVIDER', 'anthropic')
-    setenv.set('GENERATION_LLM_API_KEY', 'your-api-key')
-    setenv.set('GENERATION_LLM_API_VERSION', '2024-03-15')
+        # envs for parsing environment variable values example with env_nested_max_split=1
+        setenv.set('GENERATION_LLM_PROVIDER', 'anthropic')
+        setenv.set('GENERATION_LLM_API_KEY', 'your-api-key')
+        setenv.set('GENERATION_LLM_API_VERSION', '2024-03-15')
 
-    # Variables from index.md that need to be cleaned up
-    setenv.set('FooAlias', '')
-    setenv.set('BAR', '')
-    setenv.set('TARGET_BAR', '')
-    setenv.set('TARGET_ALL_FooAlias', '')
-    setenv.set('TARGET_ALIAS_FooAliase', '')
-
-    yield setenv
-
-    os.environ.clear()
-    os.environ.update(saved_environ)
+        yield setenv
 
 
 @pytest.fixture
