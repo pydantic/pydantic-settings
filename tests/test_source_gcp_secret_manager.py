@@ -2,6 +2,7 @@
 Test pydantic_settings.GoogleSecretSettingsSource
 """
 
+from types import SimpleNamespace
 from typing import Annotated
 
 import pytest
@@ -831,6 +832,68 @@ class TestGoogleSecretManagerSettingsSource:
         # The second call takes the cached-project early return in _resolve_gcp_project.
         assert source()['test-secret'] == 'secret-value'
         auth_default.assert_not_called()
+
+    @pytest.mark.parametrize('explicit_project', [None, 'explicit-project'])
+    def test_reused_source_tracks_project_from_previous_settings_sources(
+        self, mocker: MockerFixture, explicit_project: str | None
+    ) -> None:
+        """A reused source follows the project from earlier sources unless project_id is explicit."""
+        client = mocker.Mock(spec=SecretManagerServiceClient)
+        client.secret_version_path.side_effect = SecretManagerServiceClient.secret_version_path
+
+        def read_secret(*, name: str) -> SimpleNamespace:
+            return SimpleNamespace(payload=SimpleNamespace(data=name.split('/')[1].encode()))
+
+        client.access_secret_version.side_effect = read_secret
+        auth = mocker.patch('pydantic_settings.sources.providers.gcp.google_auth_default')
+
+        class Settings(BaseSettings):
+            project_id: str
+            password: str
+
+            @classmethod
+            def settings_customise_sources(
+                cls,
+                settings_cls: type[BaseSettings],
+                init_settings: PydanticBaseSettingsSource,
+                env_settings: PydanticBaseSettingsSource,
+                dotenv_settings: PydanticBaseSettingsSource,
+                file_secret_settings: PydanticBaseSettingsSource,
+            ) -> tuple[PydanticBaseSettingsSource, ...]:
+                return init_settings, source
+
+        source = GoogleSecretManagerSettingsSource(Settings, secret_client=client, project_id=explicit_project)
+        first = Settings(project_id='first-project')
+        second = Settings(project_id='second-project')
+        assert first.password == (explicit_project or 'first-project')
+        assert second.password == (explicit_project or 'second-project')
+        auth.assert_not_called()
+
+    def test_project_cache_is_invalidated_when_previous_source_project_changes(self, mocker: MockerFixture) -> None:
+        """The cached project is resolved again when the earlier source's project appears, changes or disappears."""
+        client = mocker.Mock(spec=SecretManagerServiceClient)
+        client.secret_version_path.side_effect = SecretManagerServiceClient.secret_version_path
+
+        def read_secret(*, name: str) -> SimpleNamespace:
+            return SimpleNamespace(payload=SimpleNamespace(data=name.split('/')[1].encode()))
+
+        client.access_secret_version.side_effect = read_secret
+        auth = mocker.patch(
+            'pydantic_settings.sources.providers.gcp.google_auth_default', return_value=(None, 'default-project')
+        )
+
+        class Settings(BaseSettings):
+            password: str
+
+        source = GoogleSecretManagerSettingsSource(Settings, secret_client=client, project_id_field='GCP_PROJECT')
+        assert source()['password'] == 'default-project'
+        assert source()['password'] == 'default-project'
+        auth.assert_called_once()
+        source._set_current_state({'GCP_PROJECT': 'state-project'})
+        assert source()['password'] == 'state-project'
+        source._set_current_state({})
+        assert source()['password'] == 'default-project'
+        assert auth.call_count == 2
 
     def test_init_triggers_import(self, mocker, test_settings):
         """Test that initializing the source triggers the import if globals are None."""

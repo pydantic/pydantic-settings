@@ -676,7 +676,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         }
         if selected_subcommands:
             last_selected_subcommand = max(selected_subcommands, key=len)
-            if not any(field_name for field_name in parsed_args if f'{last_selected_subcommand}.' in field_name):
+            if not any(field_name.startswith(f'{last_selected_subcommand}.') for field_name in parsed_args):
                 parsed_args.setdefault(last_selected_subcommand, '{}')
         else:
             last_selected_subcommand = ''
@@ -1847,13 +1847,11 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             value = value.value
         if value is None:
             return self.cli_parse_none_str
-        # Json[T] expects JSON text again, even when validation returned a string or a boolean.
-        if (
-            field_info is not None
-            and isinstance(value, (str, bool))
-            and any(isinstance(md, Json) for md in _get_field_metadata(field_info))  # type: ignore[misc]
-        ):
-            return json.dumps(value)
+        # Each Json layer needs its own JSON input, even when validation returned a string or a boolean.
+        if field_info is not None and isinstance(value, (str, bool)):
+            for md in _get_field_metadata(field_info):
+                if isinstance(md, Json):  # type: ignore[misc]
+                    value = json.dumps(value)
         if isinstance(value, timedelta) and value < timedelta(0):
             # str() writes a negative duration as a negative day plus a positive time ('-1 day, 23:59:59'), but
             # pydantic applies a leading sign to the whole duration. Write the sign and the magnitude instead, always
@@ -1890,13 +1888,37 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             if not is_no_decode and isinstance(model_default, (list, dict)) and not model_default:
                 return values
             if isinstance(model_default, list):
+                list_values = json.loads(value)
+                if not is_no_decode and not all(self._is_plain_list_item(item) for item in list_values):
+                    # Keep the whole list as JSON when an item would not survive the requested style, e.g. nested
+                    # lists or dicts (Python reprs, lost grouping) or text the parser would split, strip or decode.
+                    # NoDecode values are passed through undecoded, so they keep the requested style.
+                    return values
                 if list_style == 'lazy':
-                    values = [','.join(f'{v}' for v in json.loads(value))]
+                    values = [','.join(f'{v}' for v in list_values)]
                 elif list_style == 'argparse':
-                    values = [f'{v}' for v in json.loads(value)]
+                    values = [f'{v}' for v in list_values]
             elif isinstance(model_default, dict) and dict_style == 'env':
                 values = [_env_style_dict_item(k, v) for k, v in json.loads(value).items()]
         return values
+
+    def _is_plain_list_item(self, item: Any) -> bool:
+        """Whether the CLI parser reads `item` back unchanged when it is written bare, as the argparse and lazy
+        list styles do.
+
+        The parser splits list values on commas and quotes, strips surrounding whitespace, parses values starting
+        with `[` or `{` as JSON and reads `true`, `false`, `null` and `cli_parse_none_str` as JSON literals.
+        """
+        if isinstance(item, (dict, list)):
+            return False
+        if not isinstance(item, str):
+            return True
+        return (
+            not any(char in item for char in ',"')
+            and item == item.strip()
+            and not item.startswith(('[', '{'))
+            and item not in ('true', 'false', 'null', self.cli_parse_none_str)
+        )
 
     @staticmethod
     def _flatten_serialized_args(
@@ -1982,7 +2004,10 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
 
             matched = re.match(r'(-*)(.+)', arg.preferred_arg_name)
             flag_chars, arg_name = matched.groups() if matched else ('', '')
-            value: str | list[Any] | dict[str, Any] = self._serialize_value(model_default, field_info)
+            # CliApp.run validates wrapped models again after parsing. Only encode fields on the settings
+            # instance itself, leaving wrapped and nested models on their existing serialization path.
+            json_field = field_info if not _is_submodel and type(model) is self.settings_cls else None
+            value: str | list[Any] | dict[str, Any] = self._serialize_value(model_default, json_field)
 
             if arg.is_alias_path_only:
                 # For alias path only, we won't know the complete value until we've finished parsing the entire class. In
@@ -1995,7 +2020,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     positional_args += [self._serialize_value(value) for value in model_default]
                 else:
                     # Keep an empty list as '[]' so it is not dropped and replaced by the default when parsed.
-                    positional_args.append(self._serialize_value(model_default, field_info))
+                    positional_args.append(self._serialize_value(model_default, json_field))
                 continue
 
             # Note: prepend 'no-' for boolean optional action flag if model_default value is False and flag is not a short option
