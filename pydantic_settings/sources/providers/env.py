@@ -7,7 +7,6 @@ from enum import Enum
 from typing import (
     TYPE_CHECKING,
     Any,
-    cast,
     get_args,
     get_origin,
 )
@@ -516,7 +515,13 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
             if isinstance(env_var, dict) and (
                 last_key not in env_var or not isinstance(env_val, EnvNoneType) or env_var[last_key] == {}
             ):
-                env_var[last_key] = self._coerce_env_val_strict(target_field, env_val)
+                # A raw type (e.g. the value type of a dict field) is coerced like a field of that type
+                coerce_field = (
+                    target_field
+                    if target_field is None or isinstance(target_field, FieldInfo)
+                    else FieldInfo.from_annotation(target_field)
+                )
+                env_var[last_key] = self._coerce_env_val_strict(coerce_field, env_val)
         return result
 
     def _coerce_env_val_strict(self, field: FieldInfo | None, value: Any) -> Any:
@@ -549,7 +554,7 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
                 has_json = any(isinstance(md, Json) for md in metadata)  # type: ignore[misc]
                 if not has_json and not _annotation_contains_types(annotation, (Json,), is_instance=True):
                     try:
-                        return TypeAdapter(cast('Any', field.annotation)).validate_python(value)
+                        return self._type_adapter(field.annotation).validate_python(value)
                     except ValidationError:
                         pass
                     # Try JSON decoding as fallback (e.g. 'true' -> True for StrictBool). This is done outside the
@@ -557,7 +562,7 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
                     # chained to an error raised here (e.g. a `RecursionError`) and shown despite `hide_input_in_errors`.
                     decoded = json.loads(value)
                     if not isinstance(decoded, str):
-                        return TypeAdapter(cast('Any', field.annotation)).validate_python(decoded)
+                        return self._type_adapter(field.annotation).validate_python(decoded)
         except (ValidationError, json.JSONDecodeError, RecursionError):
             # Allow validation error to be raised at time of instantiation. `RecursionError`: a value nested too deeply
             # for `json.loads` is left as is, like any other value that isn't valid JSON.
