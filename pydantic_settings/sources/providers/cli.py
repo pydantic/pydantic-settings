@@ -1897,13 +1897,13 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         self, arg: _CliArg, arg_name: str, value: str | list[Any] | dict[str, Any], *, is_false: bool
     ) -> list[str | list[Any] | dict[str, Any]]:
         action = arg.kwargs.get('action')
-        if action is _CliPrefixedBooleanOptionalAction:
+        if action in (BooleanOptionalAction, _CliPrefixedBooleanOptionalAction):
             if is_false:
                 # A preferred short alias has no negative spelling, so use the first long alias if present.
                 negative_options = map(_CliPrefixedBooleanOptionalAction.negative_option, arg.args)
                 return [next(filter(None, negative_options), arg_name)]
             return [arg_name]
-        if action in (BooleanOptionalAction, 'store_true', 'store_false'):
+        if action in ('store_true', 'store_false'):
             return [arg_name]
         if (
             arg.kwargs.get('nargs') not in ('*', '+')
@@ -1983,10 +1983,6 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     # Keep an empty list as '[]' so it is not dropped and replaced by the default when parsed.
                     positional_args.append(self._serialize_value(model_default))
                 continue
-
-            # Add the standard argparse negative spelling for long options.
-            if arg.kwargs.get('action') == BooleanOptionalAction and model_default is False and flag_chars == '--':
-                flag_chars += 'no-'
 
             for index, coerced_value in enumerate(
                 self._coerce_value_styles(

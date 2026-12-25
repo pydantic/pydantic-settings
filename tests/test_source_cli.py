@@ -3693,7 +3693,7 @@ def test_cli_dual_flag_prefix_char(prefix):
     assert CliApp.run(Cfg, cli_args=CliApp.serialize(cfg)) == cfg
 
 
-@pytest.mark.parametrize('prefix', ['+', '/'])
+@pytest.mark.parametrize('prefix', ['-', '+', '/'])
 def test_cli_dual_flag_serialization_with_preferred_short_alias(prefix):
     class Cfg(BaseSettings, cli_flag_prefix_char=prefix):
         color: CliDualFlag[bool] = Field(validation_alias=AliasChoices('c', 'color'))
