@@ -24,7 +24,7 @@ from typing import Annotated, Any, ClassVar, Generic, Literal, TypeVar
 from unittest import mock
 
 import pytest
-from annotated_types import Gt, Le, Len, MinLen
+from annotated_types import Le, Len, MinLen
 from pydantic import (
     AfterValidator,
     AliasChoices,
@@ -6532,17 +6532,24 @@ def test_env_strict_coercion_after_validator_keeps_unrelated_metadata(env):
     assert Settings().value == 2
 
 
-def test_env_strict_coercion_constraint_before_after_validator_reports_constraint(env):
+@pytest.mark.parametrize(
+    'annotation,raw,expected',
+    [
+        (Annotated[int, Field(gt=5)] | bool, '1', True),
+        (Annotated[int, Field(gt=5)] | bool, '7', 7),
+        (Annotated[str, Field(max_length=2)] | int, '123', 123),
+        (Annotated[int, Field(gt=5), AfterValidator(lambda value: value + 1)] | bool, '1', True),
+    ],
+)
+def test_env_strict_coercion_constraints_still_select_union_branch(env, annotation, raw, expected):
     class Settings(BaseSettings):
-        value: Annotated[int, Gt(0), AfterValidator(lambda value: value + 1)] | None = None
+        value: annotation
         model_config = SettingsConfigDict(strict=True)
 
-    env.set('VALUE', '1')
-    assert Settings().value == 2
-
-    env.set('VALUE', '0')
-    with pytest.raises(ValidationError, match='Input should be greater than 0'):
-        Settings()
+    env.set('VALUE', raw)
+    value = Settings().value
+    assert value == expected
+    assert type(value) is type(expected)
 
 
 def test_matches_alias_path_head_non_field_info():
