@@ -364,13 +364,6 @@ def _strip_annotated(annotation: Any) -> Any:
 
 
 def _annotation_enum_val_to_name(annotation: Any, value: Any) -> str | None:
-    # Different IntEnums can compare equal. Prefer the default's name only if it selects that member.
-    if (
-        isinstance(value, Enum)
-        and is_union_origin(get_origin(annotation))
-        and _annotation_enum_name_to_val(annotation, value.name) is value
-    ):
-        return value.name
     for type_ in (annotation, get_origin(annotation)):
         if _lenient_issubclass(type_, Enum):
             enum_type = cast('type[Enum]', type_)

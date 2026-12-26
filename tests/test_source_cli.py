@@ -3962,18 +3962,22 @@ def test_cli_user_settings_source_exceptions():
         CliSettingsSource(CfgWithSubCommand, add_subparsers_method=None)
 
 
-def test_cli_enum_default_with_equal_union_members():
+@pytest.mark.parametrize(
+    'kebab_case,expected', [(False, 'remote_only'), ('no_enums', 'remote_only'), ('all', 'remote-only')]
+)
+def test_cli_enum_default_with_equal_union_members(kebab_case, expected):
     class Local(IntEnum):
         offline = 0
 
     class Remote(IntEnum):
-        online = 0
+        remote_only = 0
 
     class Cfg(BaseSettings):
-        mode: Local | Remote = Remote.online
+        model_config = SettingsConfigDict(cli_kebab_case=kebab_case)
+        mode: Local | Remote = Remote.remote_only
 
-    assert '(default: online)' in CliApp.format_help(Cfg)
-    assert Cfg(_cli_parse_args=['--mode', 'online']).mode is Remote.online
+    assert f'(default: {expected})' in CliApp.format_help(Cfg)
+    assert Cfg(_cli_parse_args=['--mode', expected]).mode is Remote.remote_only
 
 
 def test_cli_enum_default_with_shadowed_name():
