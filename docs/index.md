@@ -3213,7 +3213,7 @@ Other settings sources are available for common configuration files:
 - `JsonConfigSettingsSource` using `json_file` and `json_file_encoding` arguments
 - `PyprojectTomlConfigSettingsSource` using *(optional)* `pyproject_toml_depth` and *(optional)* `pyproject_toml_table_header` arguments
 - `TomlConfigSettingsSource` using `toml_file` argument and *(optional)* `toml_table_header` argument
-- `YamlConfigSettingsSource` using `yaml_file` and yaml_file_encoding arguments
+- `YamlConfigSettingsSource` using `yaml_file`, *(optional)* `yaml_file_encoding`, and *(optional)* `yaml_config_section` arguments
 
 To use them, you can use the same mechanism described [here](#customise-settings-sources).
 
@@ -3431,6 +3431,53 @@ This will allow you to read the following TOML file:
 [my-table]
 field = "value from my-table"
 ```
+
+### YAML
+
+To load settings from a YAML file, install the optional `yaml` dependency (`pip install pydantic-settings[yaml]`) and use `YamlConfigSettingsSource`.
+
+If you want to load from a specific section in the YAML file, set `yaml_config_section` in `model_config` or pass it directly to `YamlConfigSettingsSource` (which overrides the model configuration). Nested sections can be selected using dot-notation paths such as `'app.settings'`; literal keys containing dots are matched before splitting on `.`.
+
+```python
+from pydantic_settings import (
+    BaseSettings,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+    YamlConfigSettingsSource,
+)
+
+
+class Settings(BaseSettings):
+    host: str
+    port: int
+
+    model_config = SettingsConfigDict(
+        yaml_file='config.yaml', yaml_config_section='app.settings'
+    )
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        return (YamlConfigSettingsSource(settings_cls),)
+```
+
+This will allow you to read the following YAML file:
+
+```yaml
+# config.yaml
+app:
+  settings:
+    host: localhost
+    port: 8000
+```
+
+Passing an empty string (`yaml_config_section=''`) raises a `ValueError`. If the configured YAML file does not exist, `yaml_config_section` is ignored and fields fall back to their defaults or other sources; if the file exists and the section is missing, a `KeyError` is raised.
 
 ### pyproject.toml
 
