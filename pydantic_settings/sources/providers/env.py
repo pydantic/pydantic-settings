@@ -548,6 +548,11 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
         if not isinstance(field, FieldInfo):
             return field
         discriminator = _get_discriminator(field)
+        if discriminator is None and is_union_origin(get_origin(field.annotation)):
+            # pydantic leaves the discriminator of `Annotated[A | B, Discriminator('kind')] | None` on the inner union
+            members = [arg for arg in get_args(field.annotation) if arg is not type(None)]
+            if len(members) == 1:
+                discriminator = _get_discriminator(FieldInfo.from_annotation(members[0]))
         if not isinstance(discriminator, str):
             return field
         selected = []
