@@ -3976,6 +3976,21 @@ def test_cli_enum_default_with_equal_union_members():
     assert Cfg(_cli_parse_args=['--mode', 'online']).mode is Remote.online
 
 
+def test_cli_enum_default_with_shadowed_name():
+    class Local(IntEnum):
+        offline = 0
+        online = 1
+
+    class Remote(IntEnum):
+        online = 0
+
+    class Cfg(BaseSettings):
+        mode: Local | Remote = Field(default=Remote.online, union_mode='left_to_right')
+
+    assert '(default: offline)' in CliApp.format_help(Cfg)
+    assert Cfg(_cli_parse_args=['--mode', 'offline']).mode is Cfg(_cli_parse_args=[]).mode is Local.offline
+
+
 def test_cli_enum_default_through_nested_annotation(capsys, monkeypatch):
     class Cfg(BaseSettings, cli_parse_args=True, cli_prog_name='example.py'):
         fruit: Annotated[FruitsEnum, Field(description='fruit')] | None = FruitsEnum.kiwi
