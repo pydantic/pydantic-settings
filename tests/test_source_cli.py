@@ -5486,6 +5486,27 @@ def test_cli_serialize_bytes_not_valid_utf8():
         CliApp.serialize(Settings(blob=b'\xff'))
 
 
+@pytest.mark.parametrize('dict_style', ['json', 'env'])
+def test_cli_serialize_enum_keys_matching_member_names(dict_style):
+    class Mode(Enum):
+        OLD = 'CURRENT'
+        OTHER = 'LEGACY'
+        CURRENT = 'stable'
+        LEGACY = CURRENT
+
+    class Cfg(BaseSettings):
+        amounts: dict[Mode, int]
+
+    cfg = Cfg(amounts={Mode.OLD: 1, Mode.OTHER: 2, Mode.CURRENT: 3})
+    args = CliApp.serialize(cfg, dict_style=dict_style)
+    assert args == (
+        ['--amounts', '{"OLD": 1, "OTHER": 2, "stable": 3}']
+        if dict_style == 'json'
+        else ['--amounts', 'OLD=1', '--amounts', 'OTHER=2', '--amounts', 'stable=3']
+    )
+    assert CliApp.run(Cfg, cli_args=args).amounts == cfg.amounts
+
+
 def test_cli_serialize_enum_values():
     class Color(Enum):
         RED = 'red'

@@ -1840,6 +1840,25 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         alias_default[alias_path_index] = value
         return alias_path_only_defaults[arg_name]
 
+    @staticmethod
+    def _serialize_enum_keys(value: Any, arg: _CliArg) -> Any:
+        if not isinstance(value, dict) or arg.is_no_decode or arg.is_alias_path_only:
+            return value
+        annotation = arg.field_info.annotation
+        args = get_args(annotation)
+        if get_origin(annotation) not in (dict, Mapping) or len(args) != 2 or not _lenient_issubclass(args[0], Enum):
+            return value
+
+        # The CLI resolves member names before validating values. Two different keys can even
+        # resolve to aliases of the same member and overwrite each other before validation.
+        members = args[0].__members__
+        return {
+            key.name
+            if isinstance(key, Enum) and isinstance(key.value, str) and members.get(key.value, key) is not key
+            else key: item
+            for key, item in value.items()
+        }
+
     def _serialize_value(self, value: Any) -> str:
         # Write enum members by value, and convert container items such as enum members,
         # dates or decimals to JSON-compatible values, so the CLI parser can read them back.
@@ -1997,6 +2016,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                 unknown_args += sub_args['unknown']
                 continue
 
+            model_default = self._serialize_enum_keys(model_default, arg)
             matched = re.match(r'(-*)(.+)', arg.preferred_arg_name)
             flag_chars, arg_name = matched.groups() if matched else ('', '')
             value: str | list[Any] | dict[str, Any] = self._serialize_value(model_default)
