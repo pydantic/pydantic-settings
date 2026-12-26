@@ -3,13 +3,15 @@ from __future__ import annotations as _annotations
 import warnings
 from collections.abc import Iterator, Mapping
 from functools import cached_property
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, get_args, get_origin
 
 from pydantic.fields import FieldInfo
+from typing_inspection import typing_objects
+from typing_inspection.introspection import is_union_origin
 
 from ...exceptions import SettingsError
 from ..types import SecretVersion
-from ..utils import InitState, _parse_env_none_str, _validate_by_name_enabled
+from ..utils import InitState, _parse_env_none_str, _resolve_type_alias, _validate_by_name_enabled
 from .env import EnvSettingsSource
 
 if TYPE_CHECKING:
@@ -49,6 +51,23 @@ def _is_not_found_error(exc: Exception) -> bool:
         return isinstance(exc, NotFound)
     except ImportError:  # pragma: no cover
         return False
+
+
+def _secret_version(annotation: Any, metadata: list[Any]) -> str | None:
+    """Return the version of the `SecretVersion` in `metadata` or in `annotation`, looking through its type
+    aliases and union members.
+    """
+    version = next((m.version for m in metadata if isinstance(m, SecretVersion)), None)
+    if version is not None:
+        return version
+    annotation = _resolve_type_alias(annotation)
+    origin = get_origin(annotation)
+    if typing_objects.is_annotated(origin):
+        inner, *meta = get_args(annotation)
+        return _secret_version(inner, meta)
+    if is_union_origin(origin):
+        return next((v for arg in get_args(annotation) if (v := _secret_version(arg, [])) is not None), None)
+    return None
 
 
 class GoogleSecretManagerMapping(Mapping[str, str | None]):
@@ -119,6 +138,15 @@ class GoogleSecretManagerMapping(Mapping[str, str | None]):
             return list(dict.fromkeys(name.lower() for name in self._secret_name_map))
         return list(self._secret_name_map.keys())
 
+    def _gcp_secret_name(self, key: str) -> str | None:
+        if self._case_sensitive:
+            return key
+        # Prefer the exactly named secret over its case variants.
+        gcp_secret_name = self._secret_name_map.get(key)
+        if gcp_secret_name is None:
+            gcp_secret_name = self._secret_name_map.get(key.lower())
+        return gcp_secret_name
+
     def _secret_version_path(self, key: str, version: str = 'latest') -> str:
         return self._secret_client.secret_version_path(self._project_id, key, version)
 
@@ -146,10 +174,20 @@ class GoogleSecretManagerMapping(Mapping[str, str | None]):
         self._loaded_secrets[key] = value
         return value
 
-    def _readable_items(self) -> dict[str, str | None]:
-        """Return the listed secrets that can be read, leaving out those that are missing or inaccessible."""
+    def _readable_items(self, versions: Mapping[str, str] | None = None) -> dict[str, str | None]:
+        """Return the listed secrets that can be read, leaving out those that are missing or inaccessible.
+
+        A secret with an entry in `versions` is read at that version instead of `latest`, and left out
+        if it can't be.
+        """
         items: dict[str, str | None] = {}
         for key in self:
+            if versions and key in versions:
+                # Every listed key has a secret name.
+                pinned_value = self._get_secret_value(self._gcp_secret_name(key) or key, versions[key])
+                if pinned_value is not None:
+                    items[key] = pinned_value
+                continue
             try:
                 value = self[key]
             except KeyError:
@@ -162,13 +200,7 @@ class GoogleSecretManagerMapping(Mapping[str, str | None]):
         if key in self._loaded_secrets:
             return self._loaded_secrets[key]
 
-        if self._case_sensitive:
-            return self._load_secret(key, key)
-
-        gcp_secret_name = self._secret_name_map.get(key)
-        if gcp_secret_name is None:
-            gcp_secret_name = self._secret_name_map.get(key.lower())
-
+        gcp_secret_name = self._gcp_secret_name(key)
         if not gcp_secret_name:
             raise KeyError(key)
         return self._load_secret(key, gcp_secret_name)
@@ -185,6 +217,7 @@ class GoogleSecretManagerSettingsSource(EnvSettingsSource):
     _secret_client: SecretManagerServiceClient | None
     _project_id: str | None
     _explicit_project_id: str | None
+    _project_id_state: str | None
 
     def __init__(
         self,
@@ -230,6 +263,7 @@ class GoogleSecretManagerSettingsSource(EnvSettingsSource):
         # value and is written exclusively by _resolve_gcp_project.
         self._explicit_project_id = project_id
         self._project_id = None
+        self._project_id_state = None
         self._credentials = credentials
         self._secret_client = secret_client
         self._project_id_field = project_id_field
@@ -265,8 +299,28 @@ class GoogleSecretManagerSettingsSource(EnvSettingsSource):
         if isinstance(env_vars, GoogleSecretManagerMapping):
             # A listed secret that can't be read is not set, as for top-level fields: it must neither
             # set a nested field to None nor, when missing, stop the other secrets from loading.
-            env_vars = env_vars._readable_items()
+            # Nor is a secret pinned with `SecretVersion` read at `latest` when its version can't be read.
+            versions = {
+                env_name: version
+                for env_name in env_vars
+                if (version := self._nested_secret_version(field_name, field, env_name)) is not None
+            }
+            env_vars = env_vars._readable_items(versions)
         return super().explode_env_vars(field_name, field, env_vars)
+
+    def _nested_secret_version(self, field_name: str, field: FieldInfo, env_name: str) -> str | None:
+        """Return the `SecretVersion` pinned on the nested field `env_name` sets, found as in `explode_env_vars`."""
+        prefixes = [f'{name}{self.env_nested_delimiter}' for _, name, _ in self._extract_field_info(field, field_name)]
+        prefix = next((prefix for prefix in prefixes if env_name.startswith(prefix)), None)
+        if prefix is None:
+            return None
+        target_field: FieldInfo | Any | None = field
+        for key in env_name[len(prefix) :].split(self.env_nested_delimiter, self.maxsplit):
+            target_field = self.next_field(target_field, key, self.case_sensitive)
+        if isinstance(target_field, FieldInfo):
+            return _secret_version(target_field.annotation, target_field.metadata)
+        # A raw type, such as a dict value type, or None when no field matches.
+        return _secret_version(target_field, [])
 
     def get_field_value(self, field: FieldInfo, field_name: str) -> tuple[Any, str, bool]:
         """Override get_field_value to get the secret value from GCP Secret Manager.
@@ -282,7 +336,7 @@ class GoogleSecretManagerSettingsSource(EnvSettingsSource):
             configuration).
         """
 
-        secret_version = next((m.version for m in field.metadata if isinstance(m, SecretVersion)), None)
+        secret_version = _secret_version(field.annotation, field.metadata)
         field_info = [
             (field_key, self._declared_env_name(field_key, env_name), value_is_complex)
             for field_key, env_name, value_is_complex in self._extract_field_info(field, field_name)
@@ -293,14 +347,7 @@ class GoogleSecretManagerSettingsSource(EnvSettingsSource):
         # of the same secret name to be retrieved independently and cached in the GoogleSecretManagerMapping
         if secret_version and isinstance(self.env_vars, GoogleSecretManagerMapping):
             for field_key, env_name, value_is_complex in field_info:
-                if self.case_sensitive:
-                    gcp_secret_name: str | None = env_name
-                else:
-                    # Prefer the exactly named secret over its case variants.
-                    gcp_secret_name = self.env_vars._secret_name_map.get(env_name)
-                    if gcp_secret_name is None:
-                        gcp_secret_name = self.env_vars._secret_name_map.get(env_name.lower())
-
+                gcp_secret_name = self.env_vars._gcp_secret_name(env_name)
                 if gcp_secret_name:
                     env_val = self.env_vars._get_secret_value(gcp_secret_name, secret_version)
                     if env_val is not None:
@@ -334,7 +381,11 @@ class GoogleSecretManagerSettingsSource(EnvSettingsSource):
         ``project_id`` argument, the ``project_id_field`` value from previous settings
         sources (``current_state``), and finally ``google.auth.default()``.
         """
-        if self._project_id is not None:
+        state_value = self.current_state.get(self._project_id_field)
+        state_project_id = state_value if isinstance(state_value, str) else None
+        if self._project_id is not None and (
+            self._explicit_project_id is not None or state_project_id == self._project_id_state
+        ):
             return
 
         project_id = self._explicit_project_id
@@ -342,9 +393,7 @@ class GoogleSecretManagerSettingsSource(EnvSettingsSource):
 
         # Fall back to a value resolved by a previous (higher priority) settings source.
         if project_id is None:
-            state_project_id = self.current_state.get(self._project_id_field)
-            if isinstance(state_project_id, str):
-                project_id = state_project_id
+            project_id = state_project_id
 
         # Fall back to google.auth.default for whatever is still missing.
         # Credentials are only needed if we have to build a client ourselves — if the
@@ -368,6 +417,7 @@ class GoogleSecretManagerSettingsSource(EnvSettingsSource):
 
         self._credentials = credentials
         self._project_id = project_id
+        self._project_id_state = state_project_id
         if self._secret_client is None:
             self._secret_client = SecretManagerServiceClient(credentials=self._credentials)
 

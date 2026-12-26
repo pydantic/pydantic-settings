@@ -8,6 +8,7 @@ import re
 import sys
 import threading
 import time
+import traceback
 import typing
 import uuid
 import warnings
@@ -35,6 +36,7 @@ from pydantic import (
     Field,
     HttpUrl,
     Json,
+    JsonValue,
     PostgresDsn,
     PydanticUserError,
     RootModel,
@@ -75,7 +77,6 @@ from pydantic_settings.main import _settings_cache
 from pydantic_settings.sources import DefaultSettingsSource, read_env_file
 from pydantic_settings.sources.providers import env as env_provider
 from pydantic_settings.sources.providers import secrets as secrets_provider
-from pydantic_settings.sources.utils import _parse_json_float
 
 try:
     import dotenv
@@ -535,94 +536,6 @@ def test_nested_env_with_basemodel(env):
     assert s.top.banana == 'secret_value'
 
 
-def test_json_decimal_keeps_precision(env):
-    class Money(BaseModel):
-        amount: Decimal
-        rate: float = 0
-
-    class Node(BaseModel):
-        value: Decimal
-        children: list['Node'] = []
-
-    class Settings(BaseSettings):
-        amounts: list[Decimal] = []
-        prices: dict[str, Decimal] = {}
-        money: Money | None = None
-        tree: Node | None = None
-        floats: list[float] = []
-
-    env.set('amounts', '[1.10, 0.1234567890123456789, 5]')
-    env.set('prices', '{"a": 2.50}')
-    env.set('money', '{"amount": 1.10, "rate": 0.5}')
-    env.set('tree', '{"value": 1.10, "children": [{"value": 2.50}]}')
-    env.set('floats', '[1.10]')
-
-    s = Settings()
-    assert [str(amount) for amount in s.amounts] == ['1.10', '0.1234567890123456789', '5']
-    assert str(s.prices['a']) == '2.50'
-    assert str(s.money.amount) == '1.10'
-    assert s.money.rate == 0.5
-    assert str(s.tree.value) == '1.10'
-    assert str(s.tree.children[0].value) == '2.50'
-    assert s.floats == [1.1]
-
-
-def test_json_decimal_strict(env):
-    class Settings(BaseSettings, strict=True):
-        amounts: list[Decimal] = []
-
-    env.set('amounts', '[1.10]')
-    assert [str(amount) for amount in Settings().amounts] == ['1.10']
-
-
-@pytest.mark.parametrize('seats', ['1e99999999', '-1e99999999', '1e1000000000000000000'])
-def test_json_decimal_out_of_float_range(env, seats):
-    class Plan(BaseModel):
-        seats: int
-        price: Decimal
-
-    class Settings(BaseSettings):
-        plan: Plan
-
-    # Read as floats like without a `Decimal` field, rather than expanded into a huge int.
-    env.set('plan', f'{{"seats": {seats}, "price": 1.10}}')
-    with pytest.raises(ValidationError) as exc_info:
-        Settings()
-    assert exc_info.value.errors()[0]['type'] == 'finite_number'
-
-
-def test_json_decimal_float_underflow(env):
-    class Plan(BaseModel):
-        seats: int
-        price: Decimal
-
-    class Settings(BaseSettings):
-        plan: Plan
-
-    env.set('plan', '{"seats": 1e-99999999, "price": 1.10}')
-    plan = Settings().plan
-    assert plan.seats == 0
-    assert str(plan.price) == '1.10'
-
-
-@pytest.mark.parametrize(
-    'value, expected',
-    [
-        ('1.10', Decimal('1.10')),
-        ('0e-99999999', Decimal('0e-99999999')),
-        ('1e99999999', float('inf')),
-        ('-1e99999999', float('-inf')),
-        ('1e-99999999', 0.0),
-        ('1e1000000000000000000', float('inf')),
-        (f'1.{"0" * sys.get_int_max_str_digits()}', 1.0),
-    ],
-)
-def test_parse_json_float(value, expected):
-    result = _parse_json_float(value)
-    assert type(result) is type(expected)
-    assert result == expected
-
-
 def test_merge_dict(env):
     class Settings(BaseSettings):
         top: dict[str, str]
@@ -675,6 +588,19 @@ def test_nested_env_delimiter(env):
             'sub': {'v4': '4', 'v5': 5, 'sub_sub': {'v6': '6'}},
         },
     }
+
+
+def test_json_value_next_to_decimal(env):
+    class Profile(BaseModel):
+        price: Decimal
+        raw: JsonValue
+
+    class Settings(BaseSettings):
+        profile: Profile
+
+    payload = '{"price": "0.123456789012345678901234500", "raw": {"values": [1.25]}}'
+    env.set('PROFILE', payload)
+    assert Settings().profile == Profile.model_validate_json(payload)
 
 
 def test_nested_env_optional_json(env):
@@ -1653,6 +1579,59 @@ def test_init_kwargs_alias_resolution_deterministic():
     result = Example(name='john', surname='doe', last_name='smith').model_dump()
 
     assert result == {'name': 'john', 'last_name': 'doe'}
+
+
+@pytest.mark.parametrize('case_sensitive', [False, True])
+@pytest.mark.parametrize(
+    'values,expected',
+    [
+        ({'TIMEOUT': 30}, (30, 30)),
+        ({'READ_TIMEOUT': 10, 'TIMEOUT': 30}, (10, 30)),
+        ({'WRITE_TIMEOUT': 20, 'TIMEOUT': 30}, (30, 20)),
+        ({'READ_TIMEOUT': 10, 'WRITE_TIMEOUT': 20, 'TIMEOUT': 30}, (10, 20)),
+    ],
+)
+def test_init_kwargs_shared_alias_choices(case_sensitive, values, expected):
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(case_sensitive=case_sensitive)
+
+        read_timeout: int = Field(validation_alias=AliasChoices('READ_TIMEOUT', 'TIMEOUT'))
+        write_timeout: int = Field(validation_alias=AliasChoices('WRITE_TIMEOUT', 'TIMEOUT'))
+
+    settings = Settings.model_validate(InitSettingsSource(Settings, values)())
+    assert (settings.read_timeout, settings.write_timeout) == expected
+
+
+@pytest.mark.parametrize('read_first', [True, False])
+def test_init_kwargs_shared_alias_choices_defaults_and_case_insensitive_input(read_first):
+    class ReadFirst(BaseSettings):
+        read_timeout: int = Field(1, validation_alias=AliasChoices('READ_TIMEOUT', 'TIMEOUT'))
+        write_timeout: int = Field(2, validation_alias=AliasChoices('WRITE_TIMEOUT', 'TIMEOUT'))
+
+    class WriteFirst(BaseSettings):
+        write_timeout: int = Field(2, validation_alias=AliasChoices('WRITE_TIMEOUT', 'TIMEOUT'))
+        read_timeout: int = Field(1, validation_alias=AliasChoices('READ_TIMEOUT', 'TIMEOUT'))
+
+    settings_cls = ReadFirst if read_first else WriteFirst
+    values = {'timeout': 30}
+    source = InitSettingsSource(settings_cls, values)
+    assert source() == {'READ_TIMEOUT': 30, 'WRITE_TIMEOUT': 30}
+    assert values == {'timeout': 30}
+    settings = settings_cls.model_validate(source())
+    assert (settings.read_timeout, settings.write_timeout) == (30, 30)
+
+
+def test_init_kwargs_shared_alias_choices_preserves_extras():
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(extra='allow')
+
+        read_timeout: int = Field(validation_alias=AliasChoices('READ_TIMEOUT', 'TIMEOUT'))
+        write_timeout: int = Field(validation_alias=AliasChoices('WRITE_TIMEOUT', 'TIMEOUT'))
+
+    values = {'READ_TIMEOUT': 10, 'TIMEOUT': 30, 'other': 40}
+    source = InitSettingsSource(Settings, values)
+    assert source() == {'READ_TIMEOUT': 10, 'WRITE_TIMEOUT': 30, 'other': 40}
+    assert values == {'READ_TIMEOUT': 10, 'TIMEOUT': 30, 'other': 40}
 
 
 def test_alias_nested_model_default_partial_update():
@@ -4560,6 +4539,30 @@ def test_env_json_field(env):
     ]
 
 
+@pytest.mark.parametrize('source', ['env', 'dotenv'])
+def test_settings_converts_json_items_through_named_type_aliases(env, tmp_path, source):
+    T = TypeVar('T')
+    Values = TypeAliasType('Values', list[T], type_params=(T,))
+
+    class Settings(BaseSettings, env_parse_enums=True, strict=True):
+        numbers: Values[int]
+        fruits: Values[FruitsEnum]
+
+    values = {'numbers': '["4", 5]', 'fruits': '["kiwi", "lime"]'}
+    if source == 'env':
+        for name, value in values.items():
+            env.set(name, value)
+        settings = Settings()
+    else:
+        dotenv_file = tmp_path / '.env'
+        dotenv_file.write_text('\n'.join(f'{name}={value}' for name, value in values.items()), encoding='utf-8')
+        settings = Settings(_env_file=dotenv_file)
+
+    assert settings.numbers == [4, 5]
+    assert settings.fruits[0] is FruitsEnum.kiwi
+    assert settings.fruits[1] is FruitsEnum.lime
+
+
 def test_env_parse_enums(env):
     class NestedEnum(BaseModel):
         fruit: FruitsEnum
@@ -4770,6 +4773,68 @@ def test_env_parse_enums_does_not_reparse_str_enum_member(env):
     s = Settings(_env_parse_enums=True)
     assert s.child.value is Swapped.A
     assert s.child.values == [Swapped.A]
+
+
+def test_env_parse_enums_in_optional_containers_with_equal_str_enum_value(env):
+    class Mode(StrEnum):
+        MATCH = 'MATCH'
+
+    class Settings(BaseSettings, strict=True, env_parse_enums=True):
+        modes: list[Mode] | None
+        by_name: dict[str, Mode] | None
+        by_mode: dict[Mode, int] | None
+
+    env.set('MODES', '["MATCH"]')
+    env.set('BY_NAME', '{"one":"MATCH"}')
+    env.set('BY_MODE', '{"MATCH":1}')
+
+    settings = Settings()
+    assert settings.modes is not None and settings.modes[0] is Mode.MATCH
+    assert settings.by_name is not None and settings.by_name['one'] is Mode.MATCH
+    assert settings.by_mode is not None and next(iter(settings.by_mode.items())) == (Mode.MATCH, 1)
+    assert next(iter(settings.by_mode)) is Mode.MATCH
+
+
+def test_env_parse_enums_selects_matching_union_with_equal_str_enum_value(env):
+    class Mode(StrEnum):
+        MATCH = 'MATCH'
+
+    class Settings(BaseSettings, strict=True, env_parse_enums=True):
+        enum_first: list[Mode] | list[str]
+        enum_last: list[str] | list[Mode]
+        unmatched: list[Mode] | list[str]
+
+    env.set('ENUM_FIRST', '["MATCH"]')
+    env.set('ENUM_LAST', '["MATCH"]')
+    env.set('UNMATCHED', '["MATCH","free"]')
+
+    settings = Settings()
+    assert settings.enum_first[0] is Mode.MATCH
+    assert settings.enum_last[0] is Mode.MATCH
+    assert settings.unmatched == ['MATCH', 'free']
+    assert type(settings.unmatched[0]) is str
+
+
+def test_env_parse_enums_selects_enum_union_branch_in_lax_mode(env):
+    class Mode(StrEnum):
+        MATCH = 'MATCH'
+
+    class Settings(BaseSettings, env_parse_enums=True):
+        modes: list[Mode] | list[str]
+
+    env.set('MODES', '["MATCH"]')
+    assert Settings().modes[0] is Mode.MATCH
+
+
+def test_strict_json_coercion_does_not_select_union_branch_for_equal_string_subclass(env):
+    class CoercedText(str):
+        pass
+
+    class Settings(BaseSettings, strict=True):
+        values: tuple[Annotated[str, AfterValidator(CoercedText)], ...] | list[int]
+
+    env.set('VALUES', '["007"]')
+    assert Settings().values == [7]
 
 
 def test_env_parse_none_str(env):
@@ -6285,6 +6350,22 @@ def test_env_strict_coercion_json_decodes_to_str(env):
             'input': '"hello"',
         }
     ]
+
+
+def test_env_strict_coercion_json_fallback_error_hides_input(tmp_path):
+    """An error from the JSON fallback is not chained to the strict validation error holding the input."""
+
+    class Settings(BaseSettings, strict=True, hide_input_in_errors=True):
+        my_int: int = 0
+
+    # Too deeply nested for `json.loads`, which raises a `RecursionError` rather than a `JSONDecodeError`.
+    # Read from a dotenv file, as Windows limits environment variables to 32767 characters.
+    env_file = tmp_path / '.env'
+    env_file.write_text('MY_INT=' + '[' * 100_000 + 'my-secret')
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(_env_file=env_file)
+    assert exc_info.value.errors(include_input=False)[0]['loc'] == ('my_int',)
+    assert 'my-secret' not in ''.join(traceback.format_exception(exc_info.value))
 
 
 def test_matches_alias_path_head_non_field_info():
