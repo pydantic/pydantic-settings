@@ -549,9 +549,11 @@ class BaseSettings(BaseModel):
 
             # Strip any default values not explicitly set before returning final state
             for key in defaults.keys() & default_objects.keys():
-                if state[key] != defaults[key]:
+                if not _is_unchanged(state[key], defaults[key]):
                     state[key] = _strip_unset_defaults(state[key], defaults[key], default_objects[key])
-            state = {key: val for key, val in state.items() if key not in defaults or defaults[key] != val}
+            state = {
+                key: val for key, val in state.items() if key not in defaults or not _is_unchanged(val, defaults[key])
+            }
 
             if _debug_logging_enabled():
                 cls._settings_log_debug(states)
@@ -752,12 +754,20 @@ def _strip_unset_defaults(value: Any, default: Any, default_obj: BaseModel) -> A
 
 
 def _is_unchanged(value: Any, default: Any) -> bool:
-    """Whether `value` equals `default`, checking identity first like a dict comparison does.
+    """Compare before validation, keeping type changes such as `0` to `False` even inside a dumped model.
 
     Values whose `==` fails or has no truth value, like numpy arrays, count as changed.
     """
+    if value is default:
+        return True
+    if type(value) is not type(default):
+        return False
     try:
-        return value is default or bool(value == default)
+        if isinstance(value, dict):
+            return value.keys() == default.keys() and all(_is_unchanged(v, default[k]) for k, v in value.items())
+        if isinstance(value, (list, tuple)):
+            return len(value) == len(default) and all(_is_unchanged(v, d) for v, d in zip(value, default, strict=True))
+        return bool(value == default)
     except Exception:
         return False
 
