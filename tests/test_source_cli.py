@@ -6734,3 +6734,29 @@ def test_serialize_cli_unknown_args_subcommand_end_of_options():
         serialized = CliApp.serialize(root, positionals_first=positionals_first)
         assert serialized == ['--flag', 'world', 'sub_cmd', '--v0', '2', '--', '--unk=3']
         assert CliApp.run(Root, cli_args=serialized) == root
+
+
+@pytest.mark.parametrize('kebab_case', [False, 'all'])
+def test_cli_serialize_non_string_enum_values(kebab_case):
+    class Level(Enum):
+        LOW_LEVEL = 1
+        HIGH_LEVEL = 2
+
+    class Ratio(Enum):
+        HALF = 0.5
+        FULL = 1.0
+
+    class Cfg(BaseSettings):
+        model_config = SettingsConfigDict(cli_kebab_case=kebab_case)
+
+        level: Level = Level.LOW_LEVEL
+        ratio: Ratio = Ratio.FULL
+        maybe: Level | None = None
+        pos: CliPositionalArg[Level]
+
+    cfg = Cfg(level=Level.HIGH_LEVEL, ratio=Ratio.HALF, maybe=Level.LOW_LEVEL, pos=Level.HIGH_LEVEL)
+    serialized_cli_args = CliApp.serialize(cfg)
+
+    high, low = ('HIGH-LEVEL', 'LOW-LEVEL') if kebab_case == 'all' else ('HIGH_LEVEL', 'LOW_LEVEL')
+    assert serialized_cli_args == ['--level', high, '--ratio', 'HALF', '--maybe', low, high]
+    assert CliApp.run(Cfg, cli_args=serialized_cli_args).model_dump() == cfg.model_dump()
