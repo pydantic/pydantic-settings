@@ -3,6 +3,7 @@ from __future__ import annotations as _annotations
 import json
 import os
 from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from enum import Enum
 from typing import (
     TYPE_CHECKING,
@@ -253,7 +254,7 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
                     item_annotations = list(args)
                 else:
                     return value
-            elif _lenient_issubclass(origin, (Sequence, set, frozenset)) and len(args) == 1:
+            elif _lenient_issubclass(origin, (Sequence, AbstractSet)) and len(args) == 1:
                 item_annotations = [args[0]] * len(value)
             else:
                 return value
