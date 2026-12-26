@@ -3962,6 +3962,39 @@ def test_cli_user_settings_source_exceptions():
         CliSettingsSource(CfgWithSubCommand, add_subparsers_method=None)
 
 
+@pytest.mark.parametrize(
+    'kebab_case,expected', [(False, 'remote_only'), ('no_enums', 'remote_only'), ('all', 'remote-only')]
+)
+def test_cli_enum_default_with_equal_union_members(kebab_case, expected):
+    class Local(IntEnum):
+        offline = 0
+
+    class Remote(IntEnum):
+        remote_only = 0
+
+    class Cfg(BaseSettings):
+        model_config = SettingsConfigDict(cli_kebab_case=kebab_case)
+        mode: Local | Remote = Remote.remote_only
+
+    assert f'(default: {expected})' in CliApp.format_help(Cfg)
+    assert Cfg(_cli_parse_args=['--mode', expected]).mode is Remote.remote_only
+
+
+def test_cli_enum_default_with_shadowed_name():
+    class Local(IntEnum):
+        offline = 0
+        online = 1
+
+    class Remote(IntEnum):
+        online = 0
+
+    class Cfg(BaseSettings):
+        mode: Local | Remote = Field(default=Remote.online, union_mode='left_to_right')
+
+    assert '(default: offline)' in CliApp.format_help(Cfg)
+    assert Cfg(_cli_parse_args=['--mode', 'offline']).mode is Cfg(_cli_parse_args=[]).mode is Local.offline
+
+
 def test_cli_enum_default_through_nested_annotation(capsys, monkeypatch):
     class Cfg(BaseSettings, cli_parse_args=True, cli_prog_name='example.py'):
         fruit: Annotated[FruitsEnum, Field(description='fruit')] | None = FruitsEnum.kiwi
