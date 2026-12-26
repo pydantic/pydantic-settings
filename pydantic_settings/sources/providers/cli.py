@@ -20,6 +20,7 @@ from argparse import (
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from datetime import timedelta
 from enum import Enum
 from functools import cached_property
 from itertools import chain
@@ -173,6 +174,25 @@ def _collect_sub_models(type_: Any, sub_models: list[type[BaseModel]]) -> None:
     elif is_union_origin(get_origin(stripped)):
         for arg in get_args(stripped):
             _collect_sub_models(arg, sub_models)
+
+
+def _env_style_dict_item(key: str, value: Any) -> str:
+    """Format one dict item for `dict_style='env'`, as `key=value` when the CLI parser reads it back unchanged.
+
+    The parser splits items on commas and quotes, splits each item at its first `=` and strips surrounding whitespace,
+    so containers, `None` and text it would alter are written as a one-item JSON object, which it accepts alongside
+    `key=value` items.
+    """
+    item = f'{key}={value}'
+    if (
+        isinstance(value, (str, int, float))
+        and not any(char in item for char in ',"')
+        and '=' not in key
+        and item == item.strip()
+        and not item.startswith(('[', '{'))
+    ):
+        return item
+    return json.dumps({key: value})
 
 
 def _is_mapping_annotation(annotation: Any) -> bool:
@@ -656,7 +676,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         }
         if selected_subcommands:
             last_selected_subcommand = max(selected_subcommands, key=len)
-            if not any(field_name for field_name in parsed_args if f'{last_selected_subcommand}.' in field_name):
+            if not any(field_name.startswith(f'{last_selected_subcommand}.') for field_name in parsed_args):
                 parsed_args.setdefault(last_selected_subcommand, '{}')
         else:
             last_selected_subcommand = ''
@@ -794,7 +814,6 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             elif is_use_decode != is_decode:
                 raise SettingsError('Mixing Decode and NoDecode across different AliasPath fields is not allowed')
             if is_use_decode:
-                item = item.replace('\\', '\\\\')
                 unquoted_item = item[1:-1] if item.startswith('"') and item.endswith('"') else item
                 if _JSON_NUMBER.fullmatch(unquoted_item):
                     item = f'"{unquoted_item}"' if is_num_type_str else unquoted_item
@@ -816,7 +835,8 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     break
                 val = val.strip()
                 is_empty_array = False
-                if val.startswith('[') and val.endswith(']'):
+                is_json_array = val.startswith('[') and val.endswith(']')
+                if is_json_array:
                     val = val[1:-1].strip()
                     is_empty_array = not val
                 while val:
@@ -828,13 +848,19 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                         if val.startswith(('{', '[')):
                             val = self._consume_object_or_array(val, merged_list)
                         else:
+                            cli_arg = self._parser_map.get(field_name, {}).get(len(merged_list))
+                            decode = cli_arg is None or not cli_arg.is_no_decode
                             try:
-                                val = self._consume_string_or_number(val, merged_list, merge_type)
+                                val = self._consume_string_or_number(
+                                    val, merged_list, merge_type, decode, is_json_array
+                                )
                             except ValueError:
                                 if merge_type is inferred_type:
                                     raise
                                 merge_type = inferred_type
-                                val = self._consume_string_or_number(val, merged_list, merge_type)
+                                val = self._consume_string_or_number(
+                                    val, merged_list, merge_type, decode, is_json_array
+                                )
                         is_last_consumed_a_value = True
                 if not is_last_consumed_a_value and not is_empty_array:
                     # An explicitly empty array contributes no items, unlike a missing value.
@@ -859,12 +885,18 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
     def _consume_object_or_array(self, item: str, merged_list: list[str]) -> str:
         count = 1
         close_delim = '}' if item.startswith('{') else ']'
-        in_str = False
+        in_str = escaped = False
         for consumed in range(1, len(item)):
-            if item[consumed] == '"' and item[consumed - 1] != '\\':
-                in_str = not in_str
-            elif in_str:
-                continue
+            if in_str:
+                # A backslash escapes only the next character, so the quote in `"a\\"` still ends the string.
+                if escaped:
+                    escaped = False
+                elif item[consumed] == '\\':
+                    escaped = True
+                elif item[consumed] == '"':
+                    in_str = False
+            elif item[consumed] == '"':
+                in_str = True
             elif item[consumed] in ('{', '['):
                 count += 1
             elif item[consumed] in ('}', ']'):
@@ -874,7 +906,16 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     return item[consumed + 1 :]
         raise SettingsError(f'Missing end delimiter "{close_delim}"')
 
-    def _consume_string_or_number(self, item: str, merged_list: list[str], merge_type: type[Any] | None) -> str:
+    def _consume_string_or_number(
+        self, item: str, merged_list: list[str], merge_type: type[Any] | None, decode: bool, is_json_array: bool
+    ) -> str:
+        if decode and is_json_array and merge_type is list and item.startswith('"'):
+            # Inside a JSON array, a quoted value is a JSON string, so its escapes (`\"`, `\n`, `\u00e9`) are decoded.
+            _, consumed = json.JSONDecoder().raw_decode(item)
+            if item[consumed:].strip() and not item[consumed:].lstrip().startswith(','):
+                raise SettingsError('Expected a comma after a quoted list value')
+            merged_list.append(item[:consumed])
+            return item[consumed:]
         consumed = 0 if merge_type is not str else len(item)
         is_find_end_quote = False
         while consumed < len(item):
@@ -890,8 +931,12 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             if not _JSON_NUMBER.fullmatch(val_string):
                 if val_string == self.cli_parse_none_str:
                     val_string = 'null'
-                if val_string not in ('true', 'false', 'null') and not val_string.startswith('"'):
-                    val_string = f'"{val_string}"'
+                if decode and merge_type is list and len(val_string) > 1 and val_string[0] == val_string[-1] == '"':
+                    # Outside a JSON array, quotes only group a value (e.g. one with a comma), so its backslashes are
+                    # literal, as in a Windows path like `"C:\temp"`, apart from `\"` for a quote.
+                    val_string = json.dumps(val_string[1:-1].replace('\\"', '"'))
+                elif val_string not in ('true', 'false', 'null') and not val_string.startswith('"'):
+                    val_string = json.dumps(val_string) if decode else f'"{val_string}"'
             merged_list.append(val_string)
         else:
             key, val = (kv for kv in val_string.split('=', 1))
@@ -1796,15 +1841,34 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         return alias_path_only_defaults[arg_name]
 
     def _serialize_value(self, value: Any) -> str:
-        if value is None:
-            return self.cli_parse_none_str
         # Write enum members by value, and convert container items such as enum members,
         # dates or decimals to JSON-compatible values, so the CLI parser can read them back.
         if isinstance(value, Enum):
             value = value.value
+        if value is None:
+            return self.cli_parse_none_str
+        if isinstance(value, timedelta) and value < timedelta(0):
+            # str() writes a negative duration as a negative day plus a positive time ('-1 day, 23:59:59'), but
+            # pydantic applies a leading sign to the whole duration. Write the sign and the magnitude instead, always
+            # with a day part, so the space keeps argparse from reading a positional value as a flag.
+            magnitude = -value
+            return f'-{magnitude.days} days, {magnitude - timedelta(days=magnitude.days)}'
+        if isinstance(value, bytes):
+            return self._to_jsonable(value)
         if isinstance(value, (Mapping, Sequence, AbstractSet)) and not isinstance(value, (str, bytes, bytearray)):
-            return json.dumps(to_jsonable_python(value))
+            return json.dumps(self._to_jsonable(value))
         return str(value)
+
+    def _to_jsonable(self, value: Any) -> Any:
+        # Write bytes in the encoding the CLI parser reads them back with (`val_json_bytes`).
+        bytes_mode = self.config.get('val_json_bytes', 'utf8')
+        try:
+            return to_jsonable_python(value, bytes_mode=bytes_mode)
+        except UnicodeDecodeError as e:
+            raise SettingsError(
+                f"cannot serialize bytes that are not valid UTF-8 with val_json_bytes='{bytes_mode}', "
+                "set val_json_bytes to 'base64' or 'hex'"
+            ) from e
 
     def _coerce_value_styles(
         self,
@@ -1819,13 +1883,37 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             if not is_no_decode and isinstance(model_default, (list, dict)) and not model_default:
                 return values
             if isinstance(model_default, list):
+                list_values = json.loads(value)
+                if not is_no_decode and not all(self._is_plain_list_item(item) for item in list_values):
+                    # Keep the whole list as JSON when an item would not survive the requested style, e.g. nested
+                    # lists or dicts (Python reprs, lost grouping) or text the parser would split, strip or decode.
+                    # NoDecode values are passed through undecoded, so they keep the requested style.
+                    return values
                 if list_style == 'lazy':
-                    values = [','.join(f'{v}' for v in json.loads(value))]
+                    values = [','.join(f'{v}' for v in list_values)]
                 elif list_style == 'argparse':
-                    values = [f'{v}' for v in json.loads(value)]
+                    values = [f'{v}' for v in list_values]
             elif isinstance(model_default, dict) and dict_style == 'env':
-                values = [f'{k}={v}' for k, v in json.loads(value).items()]
+                values = [_env_style_dict_item(k, v) for k, v in json.loads(value).items()]
         return values
+
+    def _is_plain_list_item(self, item: Any) -> bool:
+        """Whether the CLI parser reads `item` back unchanged when it is written bare, as the argparse and lazy
+        list styles do.
+
+        The parser splits list values on commas and quotes, strips surrounding whitespace, parses values starting
+        with `[` or `{` as JSON and reads `true`, `false`, `null` and `cli_parse_none_str` as JSON literals.
+        """
+        if isinstance(item, (dict, list)):
+            return False
+        if not isinstance(item, str):
+            return True
+        return (
+            not any(char in item for char in ',"')
+            and item == item.strip()
+            and not item.startswith(('[', '{'))
+            and item not in ('true', 'false', 'null', self.cli_parse_none_str)
+        )
 
     @staticmethod
     def _flatten_serialized_args(
@@ -1856,14 +1944,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             return False
 
         items = value.split(',')
-        return len(items) == item_count and all(
-            item == item.strip()
-            and (not item or item.isprintable())
-            and '"' not in item
-            and not item.startswith(('[', '{'))
-            and item not in ('true', 'false', 'null', self.cli_parse_none_str)
-            for item in items
-        )
+        return len(items) == item_count and all(self._is_plain_list_item(item) and item.isprintable() for item in items)
 
     def _serialize_optional_arg(
         self, arg: _CliArg, arg_name: str, value: str | list[Any] | dict[str, Any], lazy_list_count: int | None

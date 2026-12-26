@@ -104,6 +104,24 @@ print(Settings().model_dump())
 
     Check the [Environment variable names documentation](#environment-variable-names) for more information.
 
+!!! note
+    Every field can be loaded from settings sources. To keep a value that sources must not override,
+    annotate it as `ClassVar`:
+
+    ```py
+    from typing import ClassVar
+
+    from pydantic_settings import BaseSettings
+
+
+    class Settings(BaseSettings):
+        api_version: ClassVar[str] = 'v1'
+    ```
+
+    A `ClassVar` is not a field, so it is ignored by all settings sources, but it is also left out of
+    `model_dump()` and the JSON Schema, and can't be passed to `Settings()`. `Field(exclude=True)` doesn't help
+    here: it only affects serialization, not loading.
+
 ## Validation of default values
 
 Unlike pydantic `BaseModel`, default values of `BaseSettings` fields are validated by default.
@@ -883,6 +901,42 @@ print(Settings().model_dump())
 1. The `numbers1` field is not annotated with `ForceDecode`, so it will not be parsed as JSON.
    and we have to provide a custom validator to parse the value.
 
+
+### Validators with strict mode
+
+With `strict=True`, environment variable values are converted to the field type before the settings model is
+validated. If a field's [validator](https://docs.pydantic.dev/latest/concepts/validators/) sits inside a union member
+(e.g. `Annotated[int, AfterValidator(...)] | None`) or a [`type` statement alias](https://docs.python.org/3/reference/simple_stmts.html#type),
+it is part of that conversion, so it can run twice for values from environment variables and dotenv files. Put the
+validator on the field instead, outside the union, or use a `field_validator`:
+
+```py
+import os
+from typing import Annotated
+
+from pydantic import AfterValidator
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def add_one(value: int | None) -> int | None:
+    return None if value is None else value + 1
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(strict=True)
+
+    value: Annotated[int | None, AfterValidator(add_one)] = None  # (1)!
+
+
+os.environ['VALUE'] = '1'
+print(Settings().model_dump())
+#> {'value': 2}
+```
+
+1. The validator wraps the whole `int | None` annotation, so it also receives `None` and runs once.
+   Writing it as `Annotated[int, AfterValidator(add_one)] | None` could apply it twice to `VALUE=1`.
+
 ## Nested model default partial updates
 
 By default, Pydantic settings does not allow partial updates to nested model default objects. This behavior can be
@@ -1644,9 +1698,11 @@ An instantiated Pydantic model can be serialized into its CLI arguments using th
 
 For optional arguments that take one value per occurrence, `--` and values starting with the CLI flag prefix are attached with
 `=`. For example, `pattern='--help'` is serialized as `['--pattern=--help']` so it is parsed as a value.
-For named `CliVariadicArg` lists of strings, integers, or floats, `list_style='lazy'` can also attach the comma-separated
-value when its items can be read back without escaping and the CLI flag prefix is different from `=`. Use `list_style='json'`
-for a list such as `['--draft', 'red,blue']`, including when the field also accepts a mapping.
+
+For named `CliVariadicArg` lists of strings, integers, or floats, `list_style='lazy'` can attach an option-like value
+as one token, e.g. `['--patterns=--help,last']`, when the flag prefix is different from `=`.
+With normal decoding, lists containing commas or quotes in an item stay in JSON so the item boundaries are preserved.
+For fields that also accept a mapping, use `list_style='json'` to pass option-like items unambiguously.
 
 Round-tripping the literal value `--` requires Python 3.11.8 or later, or 3.12.2 or later. Earlier releases discard it
 because of an [argparse bug](https://github.com/python/cpython/issues/81691).

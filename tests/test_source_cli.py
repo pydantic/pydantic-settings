@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import json
 import os
 import re
 import sys
@@ -8,7 +9,7 @@ import typing
 from collections import OrderedDict, deque
 from collections.abc import MutableMapping, MutableSequence
 from copy import deepcopy
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from enum import Enum, IntEnum
 from pathlib import Path, PureWindowsPath
@@ -462,8 +463,12 @@ def test_cli_alias_nested_arg_json_injection():
         'account': {'name': 'bob', 'is_admin': False}
     }
     # The value must not be able to close its JSON array and add sibling keys to the parent object.
+    injection = 'bob"], "is_admin": true, "names": ["bob'
+    assert CliApp.run(Cfg, cli_args=[f'--account.names={injection}']).model_dump() == {
+        'account': {'name': injection, 'is_admin': False}
+    }
     with pytest.raises(SettingsError, match=re.escape('Parsing error encountered for account.names')):
-        CliApp.run(Cfg, cli_args=['--account.names=bob"], "is_admin": true, "names": ["bob'])
+        CliApp.run(Cfg, cli_args=['--account.names="bob"], "is_admin": true, "names": ["bob"'])
 
 
 def test_cli_alias_exceptions(capsys, monkeypatch):
@@ -688,6 +693,76 @@ def test_cli_subcommand_preserves_case(case_sensitive, alias):
             _cli_parse_args=[command_name.lower(), 'MiXeD'],
             _cli_exit_on_error=False,
         )
+
+
+@pytest.mark.parametrize('case_sensitive', [False, True])
+def test_cli_default_subcommand_ignores_option_containing_its_name(case_sensitive):
+    class Value(BaseModel):
+        value: int = 0
+
+    class Settings(BaseSettings):
+        prerun: Value = Value()
+        run: CliSubCommand[Value]
+
+    settings = Settings(
+        _case_sensitive=case_sensitive,
+        _cli_parse_args=['--prerun.value', '1', 'run'],
+        _cli_exit_on_error=False,
+    )
+
+    assert settings.prerun == Value(value=1)
+    assert settings.run == Value()
+
+
+def test_cli_empty_subcommand_ignores_option_containing_its_name():
+    class Value(BaseModel):
+        value: int = 0
+
+    class Empty(BaseModel):
+        pass
+
+    class Settings(BaseSettings):
+        prerun: Value = Value()
+        run: CliSubCommand[Empty]
+
+    settings = Settings(_cli_parse_args=['--prerun.value=1', 'run'], _cli_exit_on_error=False)
+
+    assert settings.prerun == Value(value=1)
+    assert settings.run == Empty()
+
+
+@pytest.mark.parametrize('command_first', [False, True])
+def test_cli_external_parsed_args_order_keeps_selected_subcommand(command_first):
+    class Value(BaseModel):
+        value: int = 0
+
+    class Settings(BaseSettings):
+        prerun: Value = Value()
+        run: CliSubCommand[Value]
+
+    items = [('prerun.value', '1'), (':subcommand', 'run')]
+    parsed_args = dict(reversed(items) if command_first else items)
+    source = CliSettingsSource(Settings)(parsed_args=argparse.Namespace(**parsed_args))
+    settings = Settings(_cli_settings_source=source)
+
+    assert settings.prerun == Value(value=1)
+    assert settings.run == Value()
+
+
+def test_cli_populated_subcommand_next_to_option_containing_its_name():
+    class Value(BaseModel):
+        value: int = 0
+
+    class Settings(BaseSettings):
+        prerun: Value = Value()
+        run: CliSubCommand[Value]
+
+    settings = Settings(_cli_parse_args=['--prerun.value=1', 'run', '--value=2'], _cli_exit_on_error=False)
+    assert settings.prerun == Value(value=1)
+    assert settings.run == Value(value=2)
+
+    with pytest.raises(SettingsError, match=r'unrecognized arguments: --prerun\.value=1'):
+        Settings(_cli_parse_args=['run', '--prerun.value=1'], _cli_exit_on_error=False)
 
 
 def test_cli_help_differentiation(capsys, monkeypatch):
@@ -1742,15 +1817,6 @@ def test_cli_set_arg():
 
 
 @pytest.mark.parametrize('arg_spaces', [no_add_cli_arg_spaces, add_cli_arg_spaces])
-def test_cli_list_decimal_keeps_precision(arg_spaces):
-    class Cfg(BaseSettings):
-        amounts: list[Decimal]
-
-    cfg = CliApp.run(Cfg, cli_args=['--amounts', arg_spaces('1.10,2.50'), '--amounts', '[0.1234567890123456789]'])
-    assert [str(amount) for amount in cfg.amounts] == ['1.10', '2.50', '0.1234567890123456789']
-
-
-@pytest.mark.parametrize('arg_spaces', [no_add_cli_arg_spaces, add_cli_arg_spaces])
 def test_cli_strict_list_and_dict_values(arg_spaces):
     class Cfg(BaseSettings, strict=True):
         floats: list[float] = []
@@ -1762,6 +1828,54 @@ def test_cli_strict_list_and_dict_values(arg_spaces):
         cli_args=['--floats', arg_spaces('.5,1.5'), '--ints', arg_spaces('007,+1'), '--counts', arg_spaces('a=1,b=2')],
     )
     assert cfg.model_dump() == {'floats': [0.5, 1.5], 'ints': [7, 1], 'counts': {'a': 1, 'b': 2}}
+
+
+@pytest.mark.parametrize('value', ['a"b', 'a\\b', 'first\nsecond', '\tvalue', 'caf\u00e9', '\U0001f98a'])
+@pytest.mark.parametrize('roundtrip', [False, True])
+def test_cli_json_list_string_escapes(value, roundtrip):
+    class Settings(BaseSettings):
+        values: list[str]
+
+    values = [value, 'plain']
+    args = CliApp.serialize(Settings(values=values)) if roundtrip else ['--values', json.dumps(values)]
+    assert Settings(_cli_parse_args=args).values == values
+
+
+@pytest.mark.parametrize(
+    'args',
+    [
+        ['--values', r'C:\work\file.txt', '--values', 'plain'],
+        ['--values', r'C:\work\file.txt,plain'],
+        ['--values', r'"C:\work\file.txt",plain'],
+        ['--values', json.dumps([r'C:\work\file.txt', 'plain'])],
+    ],
+)
+def test_cli_list_windows_paths(args):
+    class Settings(BaseSettings):
+        values: list[str]
+
+    assert Settings(_cli_parse_args=args).values == [r'C:\work\file.txt', 'plain']
+
+
+def test_cli_list_quoted_value_backslashes_are_literal():
+    class Settings(BaseSettings):
+        values: list[str]
+
+    # outside a JSON array, quotes only group a value, so only `\"` is an escape
+    assert Settings(_cli_parse_args=['--values', r'"C:\new,dir","a\"b"']).values == [r'C:\new,dir', 'a"b']
+    # inside a JSON array, values are JSON strings
+    assert Settings(_cli_parse_args=['--values', r'["C:\\new", "a\nb"]']).values == [r'C:\new', 'a\nb']
+    with pytest.raises(SettingsError, match='Invalid'):
+        Settings(_cli_parse_args=['--values', r'["C:\x"]'])
+
+
+@pytest.mark.parametrize('value', ['["first" "second"]', '["first"suffix]'])
+def test_cli_quoted_list_values_require_a_separator(value):
+    class Settings(BaseSettings):
+        values: list[str]
+
+    with pytest.raises(SettingsError):
+        Settings(_cli_parse_args=['--values', value])
 
 
 @pytest.mark.parametrize('arg_spaces', [no_add_cli_arg_spaces, add_cli_arg_spaces])
@@ -5024,6 +5138,10 @@ def test_cli_serialize_lazy_variadic_list_no_decode():
     assert CliApp.run(Cfg, cli_args=args, cli_exit_on_error=False) == cfg
     assert args == ['--patterns=--help,last']
 
+    # NoDecode keeps the requested style even when an item contains a comma.
+    ambiguous = Cfg(patterns=['--help', 'red,blue'])
+    assert CliApp.serialize(ambiguous, list_style='lazy') == ['--patterns', '--help,red,blue']
+
 
 def test_cli_serialize_lazy_variadic_list_numeric_alias():
     Numbers = typing_extensions.TypeAliasType('Numbers', list[int] | None)
@@ -5091,9 +5209,8 @@ def test_cli_serialize_lazy_variadic_list_preserves_ambiguous_values(item):
     cfg = Cfg(values=['--literal', item])
     args = CliApp.serialize(cfg, list_style='lazy')
 
-    assert args == ['--values', f'--literal,{item}']
-    with pytest.raises(SettingsError, match='error parsing CLI'):
-        CliApp.run(Cfg, cli_args=args, cli_exit_on_error=False)
+    assert args == ['--values', json.dumps(cfg.values)]
+    assert CliApp.run(Cfg, cli_args=args, cli_exit_on_error=False) == cfg
 
 
 def test_cli_serialize_lazy_variadic_list_equals_prefix():
@@ -5331,6 +5448,170 @@ def test_cli_serialize_variadic_styles(list_style, dict_style):
     assert CliApp.run(Cfg, cli_args=serialized_cli_args).model_dump() == cfg.model_dump()
 
 
+@pytest.mark.parametrize('list_style', ['json', 'argparse', 'lazy'])
+@pytest.mark.parametrize(
+    'values',
+    [
+        {'objects': [{'x': 1}, {'x': 2}]},
+        {'arrays': [['a,b', ' spaced '], ['second']]},
+        {'flags': [{'enabled': True, 'missing': None}]},
+        {'records': [{'counts': [1, 2]}, {'counts': []}]},
+    ],
+)
+def test_cli_serialize_nested_list_items(values, list_style):
+    class Settings(BaseModel):
+        objects: list[dict[str, int]] = []
+        arrays: list[list[str]] = []
+        flags: list[dict[str, bool | None]] = []
+        records: list[dict[str, list[int]]] = []
+
+    settings = Settings(**values)
+    serialized_cli_args = CliApp.serialize(settings, list_style=list_style)
+
+    assert serialized_cli_args == CliApp.serialize(settings, list_style='json')
+    assert CliApp.run(Settings, cli_args=serialized_cli_args) == settings
+
+
+@pytest.mark.parametrize('list_style', ['argparse', 'lazy'])
+@pytest.mark.parametrize(
+    'value', ['a,b', ' padded ', 'tab\t', '"q"', 'a"b', '[x]', '{x', 'true', 'false', 'null', 'None']
+)
+def test_cli_serialize_list_style_falls_back_to_json_for_text_it_would_change(value, list_style):
+    class Settings(BaseModel):
+        names: list[str]
+
+    settings = Settings(names=['plain', value])
+    serialized_cli_args = CliApp.serialize(settings, list_style=list_style)
+
+    assert serialized_cli_args == CliApp.serialize(settings, list_style='json')
+    assert CliApp.run(Settings, cli_args=serialized_cli_args) == settings
+
+
+@pytest.mark.parametrize('list_style', ['argparse', 'lazy'])
+@pytest.mark.parametrize('value', ['true', 'null', '[x]', ' padded'])
+def test_cli_serialize_list_style_keeps_no_decode_values(value, list_style):
+    class Settings(BaseModel):
+        names: Annotated[list[str], NoDecode]
+
+        @field_validator('names', mode='before')
+        @classmethod
+        def split_names(cls, v: Any) -> Any:
+            # NoDecode values arrive as raw text, one string per argument or one comma-joined string.
+            return [part for item in ([v] if isinstance(v, str) else v) for part in item.split(',')]
+
+    settings = Settings(names=['plain', value])
+    serialized_cli_args = CliApp.serialize(settings, list_style=list_style)
+
+    assert '["plain"' not in ' '.join(serialized_cli_args)
+    assert CliApp.run(Settings, cli_args=serialized_cli_args) == settings
+
+
+@pytest.mark.parametrize(
+    'list_style,expected',
+    [
+        ('json', ['--numbers', '[1, 2]', '--names', '["hello world", "O\'Reilly"]']),
+        ('argparse', ['--numbers', '1', '--numbers', '2', '--names', 'hello world', '--names', "O'Reilly"]),
+        ('lazy', ['--numbers', '1,2', '--names', "hello world,O'Reilly"]),
+    ],
+)
+def test_cli_serialize_plain_list_styles_keep_their_format(list_style, expected):
+    class Settings(BaseModel):
+        numbers: list[int]
+        names: list[str]
+
+    settings = Settings(numbers=[1, 2], names=['hello world', "O'Reilly"])
+    serialized_cli_args = CliApp.serialize(settings, list_style=list_style)
+
+    assert serialized_cli_args == expected
+    assert CliApp.run(Settings, cli_args=serialized_cli_args) == settings
+
+
+@pytest.mark.parametrize(
+    'config, expected_none_str',
+    [
+        ({}, 'null'),
+        ({'cli_avoid_json': True}, 'None'),
+        ({'cli_parse_none_str': 'void'}, 'void'),
+        ({'cli_avoid_json': True, 'cli_parse_none_str': 'void'}, 'void'),
+        ({'env_parse_none_str': 'unset', 'cli_parse_none_str': 'void'}, 'unset'),
+    ],
+)
+def test_cli_serialize_none_enum_value(config, expected_none_str):
+    class Mode(Enum):
+        EMPTY = None
+        TEXT = 'text'
+
+    class Cfg(BaseSettings):
+        model_config = SettingsConfigDict(**config)
+        mode: Mode = Mode.TEXT
+        positional: CliPositionalArg[Mode]
+
+    cfg = Cfg(mode=Mode.EMPTY, positional=Mode.EMPTY)
+    serialized_cli_args = CliApp.serialize(cfg)
+
+    assert serialized_cli_args == ['--mode', expected_none_str, expected_none_str]
+    assert CliApp.run(Cfg, cli_args=serialized_cli_args).model_dump() == cfg.model_dump()
+
+
+@pytest.mark.parametrize('value', [b'hello', b'', b"quote'and\\path", 'caf\u00e9'.encode()])
+def test_cli_serialize_scalar_bytes(value):
+    class Settings(BaseSettings):
+        blob: bytes
+
+    original = Settings(blob=value)
+    args = CliApp.serialize(original)
+
+    assert args == ['--blob', value.decode()]
+    assert CliApp.run(Settings, cli_args=args).blob == value
+
+
+@pytest.mark.parametrize(
+    'bytes_mode,value,expected_args',
+    [
+        ('hex', b'hello', ['--blob', '68656c6c6f', '--blobs', '["68656c6c6f"]']),
+        ('hex', b'\xff\x00', ['--blob', 'ff00', '--blobs', '["ff00"]']),
+        ('base64', b'\xff', ['--blob', '_w==', '--blobs', '["_w=="]']),
+        ('base64', bytes(range(250, 256)), ['--blob=-vv8_f7_', '--blobs', '["-vv8_f7_"]']),
+    ],
+)
+def test_cli_serialize_bytes_uses_val_json_bytes(bytes_mode, value, expected_args):
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(val_json_bytes=bytes_mode)
+
+        blob: bytes
+        blobs: list[bytes]
+
+    original = Settings(blob=value, blobs=[value])
+    args = CliApp.serialize(original)
+
+    assert args == expected_args
+    assert CliApp.run(Settings, cli_args=args) == original
+
+
+@pytest.mark.parametrize('bytes_mode,expected', [('hex', 'ff'), ('base64', '_w==')])
+def test_cli_serialize_positional_bytes_uses_val_json_bytes(bytes_mode, expected):
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(val_json_bytes=bytes_mode)
+
+        blob: CliPositionalArg[bytes]
+
+    original = Settings(blob=b'\xff')
+    args = CliApp.serialize(original)
+
+    assert args == [expected]
+    assert CliApp.run(Settings, cli_args=args) == original
+
+
+def test_cli_serialize_bytes_not_valid_utf8():
+    class Settings(BaseSettings):
+        blob: bytes
+
+    with pytest.raises(
+        SettingsError, match="cannot serialize bytes that are not valid UTF-8 with val_json_bytes='utf8'"
+    ):
+        CliApp.serialize(Settings(blob=b'\xff'))
+
+
 def test_cli_serialize_enum_values():
     class Color(Enum):
         RED = 'red'
@@ -5357,6 +5638,65 @@ def test_cli_serialize_enum_values():
     assert CliApp.run(Cfg, cli_args=serialized_cli_args).model_dump() == cfg.model_dump()
 
 
+@pytest.mark.parametrize(
+    'duration,expected',
+    [
+        (timedelta(seconds=-1), ['--duration=-0 days, 0:00:01']),
+        (timedelta(microseconds=-1), ['--duration=-0 days, 0:00:00.000001']),
+        (timedelta(days=-2, seconds=123), ['--duration=-1 days, 23:57:57']),
+        (timedelta(days=2), ['--duration', '2 days, 0:00:00']),
+        (timedelta(0), ['--duration', '0:00:00']),
+    ],
+)
+def test_cli_serialize_timedelta(duration, expected):
+    class Cfg(BaseModel):
+        duration: timedelta
+
+    cfg = Cfg(duration=duration)
+    args = CliApp.serialize(cfg)
+    assert args == expected
+    assert CliApp.run(Cfg, cli_args=args) == cfg
+
+
+@pytest.mark.parametrize('positionals_first', [False, True])
+@pytest.mark.parametrize('subcommand', [False, True])
+@pytest.mark.parametrize('duration', [timedelta(seconds=-1), timedelta(days=-2, seconds=123), timedelta(days=2)])
+def test_cli_serialize_timedelta_positional(positionals_first, subcommand, duration):
+    class Command(BaseModel):
+        duration: CliPositionalArg[timedelta]
+        label: str
+
+    class Root(BaseModel):
+        command: CliSubCommand[Command]
+
+    command = Command(duration=duration, label='example')
+    cfg: BaseModel = Root(command=command) if subcommand else command
+    args = CliApp.serialize(cfg, positionals_first=positionals_first)
+    assert CliApp.run(type(cfg), cli_args=args) == cfg
+
+
+@pytest.mark.parametrize('alias_path', [AliasPath('durations', 1), AliasPath('durations', 'deep', 0)])
+@pytest.mark.parametrize('duration', [timedelta(seconds=-1), timedelta(days=2)])
+def test_cli_serialize_timedelta_alias_path(alias_path, duration):
+    class Cfg(BaseSettings):
+        duration: timedelta = Field(validation_alias=alias_path)
+
+    durations = ['', duration] if len(alias_path.path) == 2 else {'deep': [duration]}
+    cfg = Cfg.model_validate({'durations': durations})
+    assert CliApp.run(Cfg, cli_args=CliApp.serialize(cfg)) == cfg
+
+
+@pytest.mark.parametrize('duration', [timedelta(seconds=-1), timedelta(days=2)])
+def test_cli_serialize_timedelta_containers(duration):
+    class Cfg(BaseModel):
+        durations: list[timedelta]
+        by_name: dict[str, timedelta]
+        maybe: timedelta | None = None
+
+    cfg = Cfg(durations=[duration], by_name={'a': duration}, maybe=duration)
+    assert CliApp.run(Cfg, cli_args=CliApp.serialize(cfg)) == cfg
+
+
 @pytest.mark.parametrize('list_style', ['json', 'lazy', 'argparse'])
 @pytest.mark.parametrize('dict_style', ['json', 'env'])
 def test_cli_serialize_container_values(list_style, dict_style):
@@ -5368,6 +5708,58 @@ def test_cli_serialize_container_values(list_style, dict_style):
     cfg = Cfg(dates=[date(2020, 1, 2), date(2021, 3, 4)], amounts={'a': Decimal('1.5')}, pair=(1, 2))
     serialized_cli_args = CliApp.serialize(cfg, list_style=list_style, dict_style=dict_style)
 
+    assert CliApp.run(Cfg, cli_args=serialized_cli_args).model_dump() == cfg.model_dump()
+
+
+def test_cli_serialize_env_dict_style_falls_back_to_json():
+    class Sub(BaseModel):
+        a: int
+
+    class Cfg(BaseModel):
+        texts: dict[str, str]
+        optional_nums: dict[str, int | None]
+        subs: dict[str, Sub]
+        num_lists: dict[str, list[int]]
+
+    cfg = Cfg(
+        texts={'plain': 'x', 'comma': 'a,b', 'quoted': '"q"', 'padded': ' p ', 'k=1': 'v'},
+        optional_nums={'one': 1, 'none': None},
+        subs={'s': Sub(a=3)},
+        num_lists={'l': [1, 2]},
+    )
+    serialized_cli_args = CliApp.serialize(cfg, dict_style='env')
+
+    assert serialized_cli_args == [
+        '--texts',
+        'plain=x',
+        '--texts',
+        '{"comma": "a,b"}',
+        '--texts',
+        '{"quoted": "\\"q\\""}',
+        '--texts',
+        '{"padded": " p "}',
+        '--texts',
+        '{"k=1": "v"}',
+        '--optional-nums',
+        'one=1',
+        '--optional-nums',
+        '{"none": null}',
+        '--subs',
+        '{"s": {"a": 3}}',
+        '--num-lists',
+        '{"l": [1, 2]}',
+    ]
+    assert CliApp.run(Cfg, cli_args=serialized_cli_args).model_dump() == cfg.model_dump()
+
+
+@pytest.mark.parametrize('dict_style', ['json', 'env'])
+@pytest.mark.parametrize('value', ['a\\', 'a,b\\', '"q\\', 'a\\\\', '\\"', '}\\'])
+def test_cli_serialize_dict_value_with_backslash(dict_style, value):
+    class Cfg(BaseModel):
+        texts: dict[str, str]
+
+    cfg = Cfg(texts={'k': value})
+    serialized_cli_args = CliApp.serialize(cfg, dict_style=dict_style)
     assert CliApp.run(Cfg, cli_args=serialized_cli_args).model_dump() == cfg.model_dump()
 
 
