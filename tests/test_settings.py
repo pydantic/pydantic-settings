@@ -4322,6 +4322,79 @@ def test_nested_discriminated_union_shared_field_name(env):
     assert s.app.cache == Redis(hosts='n3:6379')
 
 
+def test_nested_discriminated_union_shared_field_name_parse_enums_and_strict(env):
+    """Enum parsing and strict coercion use the field type of the member the discriminator selects."""
+
+    class Color(IntEnum):
+        RED = 1
+
+    class TextColor(BaseModel):
+        kind: Literal['text'] = 'text'
+        color: str = ''
+        port: int = 0
+
+    class EnumColor(BaseModel):
+        kind: Literal['enum'] = 'enum'
+        color: Color = Color.RED
+        port: str = ''
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__', env_parse_enums=True, strict=True)
+
+        m: TextColor | EnumColor = Field(TextColor(), discriminator='kind')
+
+    env.set('m__kind', 'enum')
+    env.set('m__color', 'RED')
+    env.set('m__port', '8080')
+
+    assert Settings().m == EnumColor(color=Color.RED, port='8080')
+
+
+@pytest.mark.parametrize('case_sensitive', [False, True])
+def test_nested_discriminated_union_shared_field_name_annotated_alias_and_prefix(env, case_sensitive):
+    """The discriminator is read from `Discriminator(...)`, by its alias, with the env prefix and case sensitivity."""
+
+    class Redis(BaseModel):
+        kind: Literal['redis'] = Field('redis', alias='Kind')
+        hosts: str = ''
+
+    class Cluster(BaseModel):
+        kind: Literal['cluster'] = Field('cluster', alias='Kind')
+        hosts: list[str] = []
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__', env_prefix='APP_', case_sensitive=case_sensitive)
+
+        cache: Annotated[Redis | Cluster, Discriminator('kind')] = Redis()
+
+    env.set('APP_cache__Kind', 'cluster')
+    env.set('APP_cache__hosts', '["n1"]')
+
+    assert Settings().cache == Cluster(hosts=['n1'])
+
+
+def test_nested_discriminated_union_shared_field_name_dotenv(tmp_path):
+    """The discriminator's value is also read from a dotenv file."""
+
+    class Redis(BaseModel):
+        kind: Literal['redis'] = 'redis'
+        hosts: str = ''
+
+    class Cluster(BaseModel):
+        kind: Literal['cluster'] = 'cluster'
+        hosts: list[str] = []
+
+    p = tmp_path / '.env'
+    p.write_text('CACHE__KIND=cluster\nCACHE__HOSTS=["n1", "n2"]\n')
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__', env_file=p)
+
+        cache: Redis | Cluster = Field(Redis(), discriminator='kind')
+
+    assert Settings().cache == Cluster(hosts=['n1', 'n2'])
+
+
 def test_nested_model_case_insensitive(env):
     class SubSubSub(BaseModel):
         VaL3: str
