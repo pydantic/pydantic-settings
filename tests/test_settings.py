@@ -1,9 +1,11 @@
+import copy
 import dataclasses
 import gc
 import json
 import logging
 import os
 import pathlib
+import pickle
 import re
 import sys
 import threading
@@ -1156,8 +1158,29 @@ def test_set_dict_model(env):
 
 def test_invalid_json(env):
     env.set('apples', '["russet", "granny smith",]')
-    with pytest.raises(SettingsError, match='error parsing value for field "apples" from source "EnvSettingsSource"'):
+    with pytest.raises(
+        SettingsError, match='error parsing value for field "apples" from source "EnvSettingsSource"'
+    ) as exc_info:
         ComplexSettings()
+    assert exc_info.value.field_name == 'apples'
+    assert exc_info.value.source_name == 'EnvSettingsSource'
+
+
+def test_settings_error_about_no_field():
+    error = SettingsError('directory "missing" does not exist')
+
+    assert error.field_name is None
+    assert error.source_name is None
+    assert str(error) == 'directory "missing" does not exist'
+
+
+def test_settings_error_is_copied_and_pickled_with_its_field():
+    error = SettingsError('error parsing value', field_name='apples', source_name='EnvSettingsSource')
+
+    for clone in (copy.copy(error), pickle.loads(pickle.dumps(error))):
+        assert str(clone) == 'error parsing value'
+        assert clone.field_name == 'apples'
+        assert clone.source_name == 'EnvSettingsSource'
 
 
 def test_required_sub_model(env):
@@ -4129,8 +4152,10 @@ def test_custom_source_get_field_value_error(env):
 
     with pytest.raises(
         SettingsError, match='error getting value for field "top" from source "BadCustomSettingsSource"'
-    ):
+    ) as exc_info:
         Settings()
+    assert exc_info.value.field_name == 'top'
+    assert exc_info.value.source_name == 'BadCustomSettingsSource'
 
 
 def test_nested_env_complex_values(env):
