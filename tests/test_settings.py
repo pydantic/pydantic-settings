@@ -6647,3 +6647,263 @@ def test_debug_secret_file_resolution(env, caplog, tmp_path):
     messages = [r.getMessage() for r in caplog.records]
     assert any(f'Loading secret file: {(tmp_path / "name").resolve()}' == m for m in messages)
     assert any('Secret file not found, skipping' in m and 'missing' in m for m in messages)
+
+
+def test_get_env_var_names():
+    class DeepSubModel(BaseModel):
+        v4: str
+
+    class SubModel(BaseModel):
+        v1: str = 'default'
+        deep: DeepSubModel | None = None
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_prefix='APP_', env_nested_delimiter='__')
+
+        v0: str = 'default'
+        api_key: str = Field(default='', validation_alias=AliasChoices('API_KEY', 'LEGACY_API_KEY'))
+        sub_model: SubModel = SubModel()
+
+    names = EnvSettingsSource(Settings).get_env_var_names()
+
+    assert [(entry.path, entry.env_var_names) for entry in names] == [
+        (('v0',), ('APP_V0',)),
+        (('api_key',), ('API_KEY', 'LEGACY_API_KEY')),
+        (('sub_model',), ('APP_SUB_MODEL',)),
+        (('sub_model', 'v1'), ('APP_SUB_MODEL__V1',)),
+        (('sub_model', 'deep'), ('APP_SUB_MODEL__DEEP',)),
+        (('sub_model', 'deep', 'v4'), ('APP_SUB_MODEL__DEEP__V4',)),
+    ]
+    assert names[0].field_info is Settings.model_fields['v0']
+    assert names[3].field_info is SubModel.model_fields['v1']
+    assert names[5].field_info is DeepSubModel.model_fields['v4']
+
+
+def test_get_env_var_names_are_read(env):
+    class DeepSubModel(BaseModel):
+        v4: str = 'default'
+
+    class SubModel(BaseModel):
+        v1: str = 'default'
+        v2: str = Field(default='default', validation_alias='V2_ALIAS')
+        deep: DeepSubModel = DeepSubModel()
+
+    @pydantic_dataclasses.dataclass
+    class SubDataclass:
+        v3: str = 'default'
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_prefix='APP_', env_nested_delimiter='__')
+
+        v0: str = 'default'
+        api_key: str = Field(default='default', validation_alias=AliasChoices('API_KEY', 'LEGACY_API_KEY'))
+        sub_model: SubModel = SubModel()
+        optional_sub_model: SubModel | None = None
+        sub_dataclass: SubDataclass = SubDataclass()
+
+    str_names = [
+        (entry.path, env_var_name)
+        for entry in EnvSettingsSource(Settings).get_env_var_names()
+        if entry.field_info.annotation is str
+        for env_var_name in entry.env_var_names
+    ]
+    assert len(str_names) == 10
+
+    for path, env_var_name in str_names:
+        env.set(env_var_name, 'from env')
+        value: Any = Settings()
+        for field_name in path:
+            value = getattr(value, field_name)
+        assert value == 'from env', env_var_name
+        env.pop(env_var_name)
+
+
+def test_get_env_var_names_without_nested_delimiter():
+    class SubModel(BaseModel):
+        v1: str = 'default'
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_prefix='APP_')
+
+        sub_model: SubModel = SubModel()
+
+    names = EnvSettingsSource(Settings).get_env_var_names()
+
+    assert [(entry.path, entry.env_var_names) for entry in names] == [(('sub_model',), ('APP_SUB_MODEL',))]
+
+
+def test_get_env_var_names_case_sensitive():
+    class SubModel(BaseModel):
+        V1: str = 'default'
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_prefix='App_', env_nested_delimiter='__', case_sensitive=True)
+
+        sub_Model: SubModel = SubModel()
+
+    # Windows downgrades `case_sensitive`, see `test_case_sensitive_downgraded_when_environ_is_case_insensitive`.
+    with mock.patch.object(env_provider, '_environ_is_case_insensitive', return_value=False):
+        names = EnvSettingsSource(Settings).get_env_var_names()
+
+    assert [(entry.path, entry.env_var_names) for entry in names] == [
+        (('sub_Model',), ('App_sub_Model',)),
+        (('sub_Model', 'V1'), ('App_sub_Model__V1',)),
+    ]
+
+
+@pytest.mark.parametrize(
+    'env_prefix_target,expected',
+    [
+        ('variable', ('TOKEN_ALIAS',)),
+        ('alias', ('APP_TOKEN_ALIAS',)),
+        ('all', ('APP_TOKEN_ALIAS',)),
+    ],
+)
+def test_get_env_var_names_env_prefix_target(env_prefix_target, expected):
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_prefix='APP_', env_prefix_target=env_prefix_target)
+
+        token: str = Field(default='', validation_alias='TOKEN_ALIAS')
+
+    (entry,) = EnvSettingsSource(Settings).get_env_var_names()
+
+    assert entry.env_var_names == expected
+
+
+def test_get_env_var_names_nested_alias():
+    class SubModel(BaseModel):
+        model_config = ConfigDict(validate_by_name=True, validate_by_alias=True)
+
+        v1: str = Field(default='default', validation_alias='V1_ALIAS')
+
+    class NameOnlySubModel(BaseModel):
+        model_config = ConfigDict(validate_by_name=True, validate_by_alias=False)
+
+        v1: str = Field(default='default', validation_alias='V1_ALIAS')
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__')
+
+        sub_model: SubModel = SubModel()
+        name_only: NameOnlySubModel = NameOnlySubModel()
+
+    names = EnvSettingsSource(Settings).get_env_var_names()
+
+    assert [(entry.path, entry.env_var_names) for entry in names] == [
+        (('sub_model',), ('SUB_MODEL',)),
+        (('sub_model', 'v1'), ('SUB_MODEL__V1_ALIAS', 'SUB_MODEL__V1')),
+        (('name_only',), ('NAME_ONLY',)),
+        (('name_only', 'v1'), ('NAME_ONLY__V1',)),
+    ]
+
+
+def test_get_env_var_names_nested_alias_starting_with_the_field_name(env):
+    class SubModel(BaseModel):
+        v1: str = Field(default='default', validation_alias='SUB_MODEL__V1')
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__', env_nested_max_split=1)
+
+        sub_model: SubModel = SubModel()
+
+    names = EnvSettingsSource(Settings).get_env_var_names()
+
+    assert [(entry.path, entry.env_var_names) for entry in names] == [
+        (('sub_model',), ('SUB_MODEL',)),
+        (('sub_model', 'v1'), ('SUB_MODEL__SUB_MODEL__V1',)),
+    ]
+
+    env.set('SUB_MODEL__SUB_MODEL__V1', 'from env')
+    assert Settings().sub_model.v1 == 'from env'
+
+
+def test_get_env_var_names_union_of_models():
+    class Cat(BaseModel):
+        name: str = 'cat'
+        lives: int = 9
+
+    class Dog(BaseModel):
+        name: str = 'dog'
+        breed: str = ''
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__')
+
+        pet: Cat | Dog | None = None
+
+    names = EnvSettingsSource(Settings).get_env_var_names()
+
+    assert [(entry.path, entry.env_var_names) for entry in names] == [
+        (('pet',), ('PET',)),
+        (('pet', 'name'), ('PET__NAME',)),
+        (('pet', 'lives'), ('PET__LIVES',)),
+        (('pet', 'breed'), ('PET__BREED',)),
+    ]
+    assert names[1].field_info is Cat.model_fields['name']
+
+
+def test_get_env_var_names_model_nested_in_itself():
+    class Node(BaseModel):
+        value: str = ''
+        child: 'Node | None' = None
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__')
+
+        node: Node = Node()
+
+    names = EnvSettingsSource(Settings).get_env_var_names()
+
+    assert [(entry.path, entry.env_var_names) for entry in names] == [
+        (('node',), ('NODE',)),
+        (('node', 'value'), ('NODE__VALUE',)),
+        (('node', 'child'), ('NODE__CHILD',)),
+    ]
+
+
+@pytest.mark.parametrize(
+    'env_nested_max_split,expected',
+    [
+        (1, ['GENERATION', 'GENERATION_LLM']),
+        (2, ['GENERATION', 'GENERATION_LLM', 'GENERATION_LLM_PROVIDER']),
+        (None, ['GENERATION', 'GENERATION_LLM', 'GENERATION_LLM_PROVIDER']),
+    ],
+)
+def test_get_env_var_names_nested_max_split(env_nested_max_split, expected):
+    class LLMConfig(BaseModel):
+        provider: str = 'openai'
+
+    class GenerationConfig(BaseModel):
+        llm: LLMConfig = LLMConfig()
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='_', env_nested_max_split=env_nested_max_split)
+
+        generation: GenerationConfig = GenerationConfig()
+
+    names = EnvSettingsSource(Settings).get_env_var_names()
+
+    assert [env_var_name for entry in names for env_var_name in entry.env_var_names] == expected
+
+
+def test_get_env_var_names_stops_at_containers_and_root_models():
+    class SubModel(BaseModel):
+        v1: str = 'default'
+
+    class Root(RootModel[dict[str, str]]):
+        pass
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__')
+
+        by_key: dict[str, SubModel] = {}
+        items: list[SubModel] = []
+        root: Root = Root({})
+
+    names = EnvSettingsSource(Settings).get_env_var_names()
+
+    assert [(entry.path, entry.env_var_names) for entry in names] == [
+        (('by_key',), ('BY_KEY',)),
+        (('items',), ('ITEMS',)),
+        (('root',), ('ROOT',)),
+    ]
