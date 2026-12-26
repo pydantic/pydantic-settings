@@ -3962,6 +3962,20 @@ def test_cli_user_settings_source_exceptions():
         CliSettingsSource(CfgWithSubCommand, add_subparsers_method=None)
 
 
+def test_cli_enum_default_with_equal_union_members():
+    class Local(IntEnum):
+        offline = 0
+
+    class Remote(IntEnum):
+        online = 0
+
+    class Cfg(BaseSettings):
+        mode: Local | Remote = Remote.online
+
+    assert '(default: online)' in CliApp.format_help(Cfg)
+    assert Cfg(_cli_parse_args=['--mode', 'online']).mode is Remote.online
+
+
 def test_cli_enum_default_through_nested_annotation(capsys, monkeypatch):
     class Cfg(BaseSettings, cli_parse_args=True, cli_prog_name='example.py'):
         fruit: Annotated[FruitsEnum, Field(description='fruit')] | None = FruitsEnum.kiwi
