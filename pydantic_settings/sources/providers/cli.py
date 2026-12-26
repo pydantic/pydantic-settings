@@ -2009,7 +2009,10 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
 
             if _CliPositionalArg in field_info.metadata:
                 if isinstance(model_default, list) and (model_default or arg.is_no_decode):
-                    positional_args += [self._serialize_value(value) for value in model_default]
+                    items = [self._serialize_value(item) for item in model_default]
+                    if not arg.is_no_decode and not all(self._is_plain_list_item(item) for item in items):
+                        items = [self._serialize_value(model_default)]
+                    positional_args += items
                 else:
                     # Keep an empty list as '[]' so it is not dropped and replaced by the default when parsed.
                     positional_args.append(self._serialize_value(model_default))
