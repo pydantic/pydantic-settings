@@ -379,39 +379,64 @@ def _key_by_validation_alias(default: Any, dumped: Any) -> Any:
     return result
 
 
-def _match_default_keys(default: Any, dumped: Any, value: Any) -> Any:
-    """Use the incoming validation key so partial updates merge into the matching default.
+def _find_update(value: dict[str, Any], choices: Sequence[str | AliasPath]) -> tuple[str, Any] | None:
+    """Find the first matching input, preserving the order of mixed AliasChoices."""
+    for choice in choices:
+        if isinstance(choice, str):
+            if choice in value:
+                return choice, value[choice]
+            continue
+        # AliasPath.search_dict_for_path isn't available on all supported pydantic versions.
+        item: Any = value
+        try:
+            for part in choice.path:
+                if isinstance(item, str):
+                    break
+                item = item[part]
+            else:
+                return cast(str, choice.path[0]), item
+        except (KeyError, IndexError, TypeError):
+            continue
+    return None
 
-    A nested update can use a secondary alias or the field name. Leaving the default under the first
-    alias would give it priority, while dropping it would lose the other fields of a nested model.
+
+def _match_default_keys(default: Any, dumped: Any, value: Any) -> Any:
+    """Map the update to the default's validation keys before merging.
+
+    A secondary alias can supply more than one field. Read each update from the original mapping so
+    those fields can merge it with their own defaults independently.
     """
     if not isinstance(dumped, dict) or not isinstance(value, dict):
-        return dumped
-    if isinstance(default, dict):
-        return {
-            key: _match_default_keys(default.get(key), sub, value[key]) if key in value else sub
-            for key, sub in dumped.items()
-        }
+        return value
     if not _is_model_or_dataclass(type(default)):
-        # A stdlib dataclass has no aliases, but the pydantic dataclasses inside it can
-        return {
-            key: _match_default_keys(getattr(default, key, None), sub, value[key]) if key in value else sub
-            for key, sub in dumped.items()
-        }
+        # Follow nested models in dictionaries and stdlib dataclasses.
+        result = value.copy()
+        for key in dumped.keys() & value.keys():
+            child = default.get(key) if isinstance(default, dict) else getattr(default, key, None)
+            result[key] = _match_default_keys(child, dumped[key], value[key])
+        return result
     config = _get_model_config(type(default))
-    result = dict(dumped)
+    validate_by_alias = _validate_by_alias_enabled(config)
+    updates: dict[str, Any] = {}
+    consumed: set[str] = set()
     for field_name, field_info in _get_model_fields(type(default)).items():
-        names, is_alias_path_only = _get_alias_names(
-            field_name,
-            field_info,
-            populate_by_name=_validate_by_name_enabled(config),
-            validate_by_alias=_validate_by_alias_enabled(config),
-        )
-        key = field_name if is_alias_path_only else names[0]
-        incoming = next((name for name in names if name in value), None)
-        if incoming is not None and key in result:
-            result[incoming] = _match_default_keys(getattr(default, field_name, None), result.pop(key), value[incoming])
-    return result
+        names, path_only = _get_alias_names(field_name, field_info, validate_by_alias=validate_by_alias)
+        if path_only:
+            # The first segment belongs to the input path, not to the field itself.
+            continue
+        key = names[0]
+        choices: Sequence[str | AliasPath] = names
+        if validate_by_alias and isinstance(field_info.validation_alias, AliasChoices):
+            choices = field_info.validation_alias.choices
+        if _validate_by_name_enabled(config):
+            choices = (*choices, field_name)
+        incoming = _find_update(value, choices)
+        if incoming is not None and key in dumped:
+            source_key, item = incoming
+            updates[key] = _match_default_keys(getattr(default, field_name, None), dumped[key], item)
+            consumed.add(source_key)
+    # Preserve unmatched inputs, including extras, for normal pydantic validation.
+    return {key: item for key, item in value.items() if key not in consumed} | updates
 
 
 class DefaultSettingsSource(PydanticBaseSettingsSource):
@@ -490,10 +515,6 @@ class DefaultSettingsSource(PydanticBaseSettingsSource):
             # The default's fields don't apply when any discriminator selects another member.
             if any(value[key] != default_tag for keys, default_tag in discriminators for key in keys if key in value):
                 del defaults[alias]
-        for alias in defaults.keys() & self.current_state.keys():
-            defaults[alias] = _match_default_keys(
-                self._alias_defaults[alias], defaults[alias], self.current_state[alias]
-            )
         return defaults
 
     def __repr__(self) -> str:

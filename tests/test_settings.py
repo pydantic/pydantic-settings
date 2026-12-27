@@ -1411,6 +1411,56 @@ def test_nested_model_default_partial_update_under_another_key(key):
     assert result.db.deep.model_fields_set == {'retries', 'timeout'}
 
 
+def test_nested_model_default_partial_update_preserves_alias_path():
+    class Child(BaseModel):
+        value: int = Field(10, validation_alias=AliasPath('path', 'value'))
+
+    class Settings(BaseSettings, nested_model_default_partial_update=True):
+        child: Child = Child(path={'value': 20})
+
+    assert Settings(child={'path': {'value': 30}}).child.value == 30
+
+
+def test_nested_model_default_partial_update_mixed_alias_choices():
+    class Database(BaseModel):
+        port: int = Field(validation_alias=AliasChoices('PORT', AliasPath('legacy', 0)))
+        host: str = 'localhost'
+
+    class Settings(BaseSettings, nested_model_default_partial_update=True):
+        db: Database = Database(PORT=8181)
+
+    assert Settings(db={'legacy': [8080]}).db.port == 8080
+    assert Settings(db={'PORT': 80, 'legacy': [8080]}).db.port == 80
+    assert Settings(db={'legacy': [], 'host': 'db'}).db.port == 8181
+    assert Settings(db={'legacy': '9000', 'host': 'db'}).db.port == 8181
+
+
+def test_nested_model_default_partial_update_shared_alias():
+    class Options(BaseModel):
+        retries: int = 0
+        timeout: int = 0
+        enabled: bool = True
+
+    class Database(BaseModel):
+        model_config = ConfigDict(extra='forbid')
+        read: Options = Field(validation_alias=AliasChoices('READ', 'BOTH'))
+        write: Options = Field(validation_alias=AliasChoices('WRITE', 'BOTH'))
+
+    class Settings(BaseSettings, nested_model_default_partial_update=True):
+        db: Database = Database(READ=Options(retries=3), WRITE=Options(retries=5))
+
+    update = {'BOTH': {'timeout': 1}}
+    result = Settings(db=update)
+    assert result.db.read == Options(retries=3, timeout=1)
+    assert result.db.write == Options(retries=5, timeout=1)
+    assert result.db.read.model_fields_set == result.db.write.model_fields_set == {'retries', 'timeout'}
+    assert update == {'BOTH': {'timeout': 1}}
+
+    result = Settings(db={'READ': {'timeout': 9}, **update})
+    assert result.db.read == Options(retries=3, timeout=9)
+    assert result.db.write == Options(retries=5, timeout=1)
+
+
 def test_nested_model_default_partial_update_keeps_subfields_validated_by_name(env):
     class Database(BaseModel):
         model_config = ConfigDict(validate_by_alias=False, validate_by_name=True)
@@ -2692,6 +2742,21 @@ def test_init_and_default_sources_get_field_value_stubs():
 
     assert InitSettingsSource(Settings, {}).get_field_value(field, 'foo') == (None, '', False)
     assert DefaultSettingsSource(Settings).get_field_value(field, 'foo') == (None, '', False)
+
+
+def test_custom_default_source_without_model_defaults():
+    class ExternalDefaults(DefaultSettingsSource):
+        def __call__(self):
+            return {'host': 'default'}
+
+    class Settings(BaseSettings):
+        host: str
+
+        @classmethod
+        def settings_customise_sources(cls, settings_cls, init_settings, **kwargs):
+            return init_settings, ExternalDefaults(settings_cls)
+
+    assert Settings(host='custom').host == 'custom'
 
 
 def test_settings_customise_sources_returning_no_sources():
