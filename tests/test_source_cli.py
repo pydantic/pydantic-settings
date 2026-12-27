@@ -56,6 +56,7 @@ from pydantic_core import CoreSchema, core_schema
 
 from pydantic_settings import (
     BaseSettings,
+    CliAllowLeadingDash,
     CliApp,
     ForceDecode,
     NoDecode,
@@ -6734,3 +6735,54 @@ def test_serialize_cli_unknown_args_subcommand_end_of_options():
         serialized = CliApp.serialize(root, positionals_first=positionals_first)
         assert serialized == ['--flag', 'world', 'sub_cmd', '--v0', '2', '--', '--unk=3']
         assert CliApp.run(Root, cli_args=serialized) == root
+
+
+def test_cli_allow_leading_dash():
+    class Dash(BaseSettings, cli_parse_args=True, cli_shortcuts={'flag': 'f'}):
+        flag: CliAllowLeadingDash[str] = '--features'
+        extra: CliAllowLeadingDash[list[str]] = []
+        plain: str = 'default'
+
+    s1 = CliApp.run(Dash, cli_args=['--flag', '-qfeatures'])
+    assert s1.flag == '-qfeatures'
+
+    s2 = CliApp.run(Dash, cli_args=['--flag', '--features'])
+    assert s2.flag == '--features'
+
+    s3 = CliApp.run(Dash, cli_args=['--flag', '-h'])
+    assert s3.flag == '-h'
+
+    s4 = CliApp.run(Dash, cli_args=['-f', '-qfeatures'])
+    assert s4.flag == '-qfeatures'
+
+    s5 = CliApp.run(Dash, cli_args=['--FLAG', '-QFeatures'])
+    assert s5.flag == '-QFeatures'
+
+    s6 = CliApp.run(Dash, cli_args=['--extra', '-a', '--extra', '--bb'])
+    assert s6.extra == ['-a', '--bb']
+
+    # Non-annotated fields keep standard argparse behavior and reject leading dashes.
+    with pytest.raises(SystemExit):
+        CliApp.run(Dash, cli_args=['--plain', '-qfeatures'])
+
+
+def test_cli_allow_leading_dash_case_sensitive_and_subcommand():
+    class Sub(BaseSettings):
+        flag: CliAllowLeadingDash[str] = '--default'
+
+    class Root(BaseSettings, case_sensitive=True):
+        name: str = ''
+        flag: CliAllowLeadingDash[str] = '--root'
+        opt: CliAllowLeadingDash[str] | None = None
+        sub: CliSubCommand[Sub]
+
+    root = CliApp.run(Root, cli_args=['--flag', '-x', '--opt', '-optval', 'sub', '--flag', '--bar'])
+    assert root.flag == '-x'
+    assert root.opt == '-optval'
+    assert root.sub is not None and root.sub.flag == '--bar'
+
+    # An option value matching a subcommand name must not switch into the subcommand parser.
+    root_collision = CliApp.run(Root, cli_args=['--name', 'sub', '--flag', '-bar'])
+    assert root_collision.name == 'sub'
+    assert root_collision.flag == '-bar'
+    assert root_collision.sub is None

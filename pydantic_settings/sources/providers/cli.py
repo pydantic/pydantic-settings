@@ -55,6 +55,7 @@ from ..types import (
     ForceDecode,
     NoDecode,
     PydanticModel,
+    _CliAllowLeadingDash,
     _CliDualFlag,
     _CliExplicitFlag,
     _CliImplicitFlag,
@@ -397,6 +398,7 @@ CliDualFlag = Annotated[_CliBoolFlag, _CliDualFlag]
 CLI_SUPPRESS = SUPPRESS
 CliSuppress = Annotated[T, CLI_SUPPRESS]
 CliUnknownArgs = Annotated[list[str], Field(default=[]), _CliUnknownArgs, NoDecode]
+CliAllowLeadingDash = Annotated[T, _CliAllowLeadingDash]
 
 
 class CliSettingsSource(EnvSettingsSource, Generic[T]):
@@ -1017,21 +1019,27 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
     ) -> Callable[..., Any]:
         if (
             parser_method is not None
-            and self.case_sensitive is False
             and method_name == 'parse_args_method'
             and isinstance(self._root_parser, _CliInternalArgParser)
         ):
 
-            def parse_args_insensitive_method(
+            def parse_args_wrapper(
                 root_parser: _CliInternalArgParser,
                 args: list[str] | tuple[str, ...] | None = None,
                 namespace: Namespace | None = None,
             ) -> Any:
-                split_args = shlex.split(shlex.join(args)) if args else []
-                insensitive_args = self._lower_option_names(root_parser, split_args)
-                return parser_method(root_parser, insensitive_args, namespace)
+                if self.case_sensitive is False:
+                    arg_list = shlex.split(shlex.join(args)) if args else []
+                    if self._cli_allow_leading_dash_actions:
+                        arg_list = self._bind_leading_dash_values(root_parser, arg_list)
+                    arg_list = self._lower_option_names(root_parser, arg_list)
+                    return parser_method(root_parser, arg_list, namespace)
+                if self._cli_allow_leading_dash_actions and args is not None:
+                    bound_args = self._bind_leading_dash_values(root_parser, list(args))
+                    return parser_method(root_parser, bound_args, namespace)
+                return parser_method(root_parser, args, namespace)
 
-            return parse_args_insensitive_method
+            return parse_args_wrapper
 
         if parser_method is None:
 
@@ -1043,6 +1051,71 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             return none_parser_method
 
         return parser_method
+
+    @staticmethod
+    def _has_cli_allow_leading_dash(field_info: FieldInfo) -> bool:
+        if _CliAllowLeadingDash in field_info.metadata:
+            return True
+        annotation = field_info.annotation
+        if annotation is not None and is_union_origin(get_origin(annotation)):
+            for branch in get_args(annotation):
+                if get_origin(branch) is Annotated and _CliAllowLeadingDash in get_args(branch)[1:]:
+                    return True
+        return False
+
+    def _bind_leading_dash_values(self, parser: ArgumentParser, args: list[str]) -> list[str]:
+        """Bind leading-dash values to preceding options marked with `CliAllowLeadingDash`.
+
+        Rewrites `['--opt', '-val']` to `['--opt=-val']` (and `['-o', '-val']` to `['-o-val']`)
+        so `argparse` treats `-val` as the option's value instead of a separate flag.
+        """
+        subparsers = {
+            name: subparser
+            for action in parser._actions
+            if isinstance(action, _SubParsersAction)
+            for name, subparser in action.choices.items()
+        }
+        option_actions = (
+            parser._option_string_actions
+            if self.case_sensitive
+            else {k.lower(): v for k, v in parser._option_string_actions.items()}
+        )
+        prefix = self.cli_flag_prefix_char
+        bound: list[str] = []
+        values_left: int | None = 0
+        index = 0
+        while index < len(args):
+            arg = args[index]
+            if arg == prefix * 2:
+                return bound + args[index:]
+            lookup = arg if self.case_sensitive else arg.lower()
+            action = option_actions.get(lookup)
+            if action is not None:
+                if (
+                    action in self._cli_allow_leading_dash_actions
+                    and index + 1 < len(args)
+                    and args[index + 1].startswith(prefix)
+                ):
+                    next_arg = args[index + 1]
+                    if arg.startswith(prefix * 2):
+                        bound.append(f'{arg}={next_arg}')
+                    else:
+                        bound.append(f'{arg}{next_arg}')
+                    values_left = 0
+                    index += 2
+                    continue
+                values_left = _count_option_values(action)
+                bound.append(arg)
+                index += 1
+                continue
+            if values_left != 0:
+                if values_left is not None:
+                    values_left -= 1
+            elif arg in subparsers:
+                return bound + [arg] + self._bind_leading_dash_values(subparsers[arg], args[index + 1 :])
+            bound.append(arg)
+            index += 1
+        return bound
 
     def _lower_option_names(self, parser: ArgumentParser, args: list[str]) -> list[str]:
         """Lowercase the options in `args` that `parser` registers, keeping every other arg as typed.
@@ -1156,6 +1229,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         self._format_help = self._connect_parser_method(format_help_method, 'format_help_method')
         self._formatter_class = formatter_class
         self._cli_dict_args: dict[str, Any] = {}
+        self._cli_allow_leading_dash_actions: set[Action] = set()
         self._parser_map: defaultdict[str | FieldInfo, dict[int | str | type[BaseModel] | None, _CliArg]] = defaultdict(
             dict
         )
@@ -1416,7 +1490,9 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                         flag_prefix += 'no-'
                     arg.args = [f'{flag_prefix[: 1 if len(name) == 1 else None]}{name}' for name in arg_names]
                     self._add_env_var_names(arg.dest, arg.kwargs['help'], env_var_names)
-                    self._add_argument(context, *arg.args, **arg.kwargs)
+                    action = self._add_argument(context, *arg.args, **arg.kwargs)
+                    if self._has_cli_allow_leading_dash(field_info) and isinstance(action, Action):
+                        self._cli_allow_leading_dash_actions.add(action)
                     added_args += list(arg_names)
 
         self._add_parser_alias_paths(parser, alias_path_args, added_args, arg_prefix, subcommand_prefix, group)

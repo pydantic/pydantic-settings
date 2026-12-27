@@ -12,6 +12,7 @@ from .providers.aws import AWSSecretsManagerSettingsSource, AWSSystemsManagerSet
 from .providers.azure import AzureKeyVaultSettingsSource
 from .providers.cli import (
     CLI_SUPPRESS,
+    CliAllowLeadingDash,
     CliDualFlag,
     CliExplicitFlag,
     CliImplicitFlag,
@@ -53,6 +54,7 @@ __all__ = [
     'AWSSecretsManagerSettingsSource',
     'AWSSystemsManagerSettingsSource',
     'AzureKeyVaultSettingsSource',
+    'CliAllowLeadingDash',
     'CliDualFlag',
     'CliExplicitFlag',
     'CliImplicitFlag',

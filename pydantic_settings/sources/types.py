@@ -77,6 +77,10 @@ class _CliUnknownArgs:
     pass
 
 
+class _CliAllowLeadingDash:
+    pass
+
+
 class SecretVersion:
     def __init__(self, version: str) -> None:
         self.version = version
@@ -98,6 +102,7 @@ __all__ = [
     'PathType',
     'PydanticModel',
     'SecretVersion',
+    '_CliAllowLeadingDash',
     '_CliDualFlag',
     '_CliExplicitFlag',
     '_CliImplicitFlag',
