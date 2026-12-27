@@ -20,6 +20,7 @@ from argparse import (
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from datetime import timedelta
 from enum import Enum
 from functools import cached_property
 from itertools import chain
@@ -73,6 +74,8 @@ from ..utils import (
     _get_model_fields,
     _get_union_members,
     _is_function,
+    _is_model_or_dataclass,
+    _resolve_setting,
     _strip_annotated,
     _validate_by_alias_enabled,
     _validate_by_name_enabled,
@@ -97,6 +100,9 @@ class _CliInternalArgParser(ArgumentParser):
 
 # argparse reads args like `-1` or `-.5` as values, not options
 _NEGATIVE_NUMBER = re.compile(r'^-\d+$|^-\d*\.\d+$')
+
+# a number as JSON writes it; `float()` also accepts `.5`, `007`, `+1`, `1_000` and `inf`, which JSON rejects
+_JSON_NUMBER = re.compile(r'-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?')
 
 
 def _count_option_values(action: Action | None) -> int | None:
@@ -149,14 +155,44 @@ def _get_model_description(model_cls: type[Any]) -> str | None:
     return None
 
 
+def _escape_argparse_description(description: str | None) -> str | None:
+    """Escape bare `%` in a description for argparse.
+
+    argparse only %-formats a description when it contains `%(prog)`, so a bare `%` is fine on its own but breaks
+    `--help` once `%(prog)` is present. `%(prog)` and already escaped `%%` are kept as they are.
+    """
+    if description is None or '%(prog)' not in description:
+        return description
+    return re.sub(r'%%|%\(prog\)|%', lambda m: '%%' if m.group() == '%' else m.group(), description)
+
+
 def _collect_sub_models(type_: Any, sub_models: list[type[BaseModel]]) -> None:
     """Recursively collect BaseModel subclasses from possibly nested union types."""
     stripped = _strip_annotated(type_)
-    if is_model_class(stripped) or is_pydantic_dataclass(stripped):
-        sub_models.append(stripped)  # type: ignore[arg-type]
+    if _is_model_or_dataclass(stripped):
+        sub_models.append(stripped)
     elif is_union_origin(get_origin(stripped)):
         for arg in get_args(stripped):
             _collect_sub_models(arg, sub_models)
+
+
+def _env_style_dict_item(key: str, value: Any) -> str:
+    """Format one dict item for `dict_style='env'`, as `key=value` when the CLI parser reads it back unchanged.
+
+    The parser splits items on commas and quotes, splits each item at its first `=` and strips surrounding whitespace,
+    so containers, `None` and text it would alter are written as a one-item JSON object, which it accepts alongside
+    `key=value` items.
+    """
+    item = f'{key}={value}'
+    if (
+        isinstance(value, (str, int, float))
+        and not any(char in item for char in ',"')
+        and '=' not in key
+        and item == item.strip()
+        and not item.startswith(('[', '{'))
+    ):
+        return item
+    return json.dumps({key: value})
 
 
 def _is_mapping_annotation(annotation: Any) -> bool:
@@ -274,9 +310,11 @@ class _CliArg(BaseModel):
             not self.subcommand_dest
             and self.arg_prefix
             and self.field_info.validation_alias is not None
+            and self.validate_by_alias
             and not self.is_parser_submodel
         ):
-            # Strip prefix if validation alias is set and value is not complex.
+            # Strip prefix if validation alias is set, is the preferred name (validate_by_alias), and value is not complex.
+            # With validate_by_alias=False the field name is used and is looked up with the prefix.
             # Related https://github.com/pydantic/pydantic-settings/pull/25
             return f'{self.arg_prefix}{self.preferred_alias}'[self.env_prefix_len :]
         return f'{self.arg_prefix}{self.preferred_alias}'
@@ -443,50 +481,24 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         _env_settings_source: EnvSettingsSource | None = None,
         _init_state: InitState | None = None,
     ) -> None:
-        self.cli_prog_name = (
-            cli_prog_name if cli_prog_name is not None else settings_cls.model_config.get('cli_prog_name', sys.argv[0])
-        )
-        self.cli_hide_none_type = (
-            cli_hide_none_type
-            if cli_hide_none_type is not None
-            else settings_cls.model_config.get('cli_hide_none_type', False)
-        )
-        self.cli_avoid_json = (
-            cli_avoid_json if cli_avoid_json is not None else settings_cls.model_config.get('cli_avoid_json', False)
-        )
+        config = settings_cls.model_config
+        # `sys.argv[0]` is only looked up when needed, as `sys.argv` may be empty in an embedded interpreter.
+        self.cli_prog_name = cli_prog_name if cli_prog_name is not None else config.get('cli_prog_name', sys.argv[0])
+        self.cli_hide_none_type = _resolve_setting(cli_hide_none_type, config, 'cli_hide_none_type', False)
+        self.cli_avoid_json = _resolve_setting(cli_avoid_json, config, 'cli_avoid_json', False)
         if not cli_parse_none_str:
-            cli_parse_none_str = settings_cls.model_config.get('env_parse_none_str') or settings_cls.model_config.get(
-                'cli_parse_none_str'
-            )
+            cli_parse_none_str = config.get('env_parse_none_str') or config.get('cli_parse_none_str')
         if not cli_parse_none_str:
             cli_parse_none_str = 'None' if self.cli_avoid_json is True else 'null'
         self.cli_parse_none_str = cli_parse_none_str
-        self.cli_enforce_required = (
-            cli_enforce_required
-            if cli_enforce_required is not None
-            else settings_cls.model_config.get('cli_enforce_required', False)
+        self.cli_enforce_required = _resolve_setting(cli_enforce_required, config, 'cli_enforce_required', False)
+        self.cli_use_class_docs_for_groups = _resolve_setting(
+            cli_use_class_docs_for_groups, config, 'cli_use_class_docs_for_groups', False
         )
-        self.cli_use_class_docs_for_groups = (
-            cli_use_class_docs_for_groups
-            if cli_use_class_docs_for_groups is not None
-            else settings_cls.model_config.get('cli_use_class_docs_for_groups', False)
-        )
-        self.cli_show_env_vars = (
-            cli_show_env_vars
-            if cli_show_env_vars is not None
-            else settings_cls.model_config.get('cli_show_env_vars', False)
-        )
-        self.cli_exit_on_error = (
-            cli_exit_on_error
-            if cli_exit_on_error is not None
-            else settings_cls.model_config.get('cli_exit_on_error', True)
-        )
-        self.cli_prefix = cli_prefix if cli_prefix is not None else settings_cls.model_config.get('cli_prefix', '')
-        self.cli_flag_prefix_char = (
-            cli_flag_prefix_char
-            if cli_flag_prefix_char is not None
-            else settings_cls.model_config.get('cli_flag_prefix_char', '-')
-        )
+        self.cli_show_env_vars = _resolve_setting(cli_show_env_vars, config, 'cli_show_env_vars', False)
+        self.cli_exit_on_error = _resolve_setting(cli_exit_on_error, config, 'cli_exit_on_error', True)
+        self.cli_prefix = _resolve_setting(cli_prefix, config, 'cli_prefix', '')
+        self.cli_flag_prefix_char = _resolve_setting(cli_flag_prefix_char, config, 'cli_flag_prefix_char', '-')
         self._cli_flag_prefix = self.cli_flag_prefix_char * 2
         if self.cli_prefix:
             if (
@@ -496,22 +508,12 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             ):
                 raise SettingsError(f'CLI settings source prefix is invalid: {self.cli_prefix}')
             self.cli_prefix += '.'
-        self.cli_implicit_flags = (
-            cli_implicit_flags
-            if cli_implicit_flags is not None
-            else settings_cls.model_config.get('cli_implicit_flags', False)
+        self.cli_implicit_flags = _resolve_setting(cli_implicit_flags, config, 'cli_implicit_flags', False)
+        self.cli_ignore_unknown_args = _resolve_setting(
+            cli_ignore_unknown_args, config, 'cli_ignore_unknown_args', False
         )
-        self.cli_ignore_unknown_args = (
-            cli_ignore_unknown_args
-            if cli_ignore_unknown_args is not None
-            else settings_cls.model_config.get('cli_ignore_unknown_args', False)
-        )
-        self.cli_kebab_case = (
-            cli_kebab_case if cli_kebab_case is not None else settings_cls.model_config.get('cli_kebab_case', False)
-        )
-        self.cli_shortcuts = (
-            cli_shortcuts if cli_shortcuts is not None else settings_cls.model_config.get('cli_shortcuts', None)
-        )
+        self.cli_kebab_case = _resolve_setting(cli_kebab_case, config, 'cli_kebab_case', False)
+        self.cli_shortcuts = _resolve_setting(cli_shortcuts, config, 'cli_shortcuts')
         self._env_settings_source: EnvSettingsSource | None = None
         if self.cli_show_env_vars:
             self._env_settings_source = _env_settings_source or EnvSettingsSource(settings_cls)
@@ -528,6 +530,8 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             env_parse_enums=True,
             env_prefix=self.cli_prefix,
             case_sensitive=case_sensitive,
+            # An explicitly empty CLI argument is a value, not an unset one.
+            env_ignore_empty=False,
             env_nested_max_split=0,
             _init_state=_init_state,
         )
@@ -536,7 +540,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             _CliInternalArgParser(
                 cli_exit_on_error=self.cli_exit_on_error,
                 prog=self.cli_prog_name,
-                description=_get_model_description(settings_cls),
+                description=_escape_argparse_description(_get_model_description(settings_cls)),
                 formatter_class=formatter_class,
                 prefix_chars=self.cli_flag_prefix_char,
                 allow_abbrev=False,
@@ -672,8 +676,8 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         }
         if selected_subcommands:
             last_selected_subcommand = max(selected_subcommands, key=len)
-            if not any(field_name for field_name in parsed_args if f'{last_selected_subcommand}.' in field_name):
-                parsed_args[last_selected_subcommand] = '{}'
+            if not any(field_name.startswith(f'{last_selected_subcommand}.') for field_name in parsed_args):
+                parsed_args.setdefault(last_selected_subcommand, '{}')
         else:
             last_selected_subcommand = ''
 
@@ -760,7 +764,14 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         if arg.is_alias_path_only and arg.arg_prefix.endswith('.'):
             del parsed_args[field_name]
             nested_dest = arg.arg_prefix[:-1]
-            nested_val = f'"{arg.preferred_alias}": {self._merge_parsed_list(val, field_name)}'
+            merged_val = self._merge_parsed_list(val, field_name)
+            try:
+                # Only splice in one complete JSON value, so it cannot close itself early and inject sibling keys
+                # into the parent object. The original text is kept to preserve number precision.
+                json.loads(merged_val)
+            except ValueError as e:
+                raise SettingsError(f'Parsing error encountered for {field_name}: {e}') from e
+            nested_val = f'{json.dumps(arg.preferred_alias)}: {merged_val}'
             parsed_args[nested_dest] = (
                 f'{{{nested_val}}}'
                 if nested_dest not in parsed_args
@@ -803,13 +814,9 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             elif is_use_decode != is_decode:
                 raise SettingsError('Mixing Decode and NoDecode across different AliasPath fields is not allowed')
             if is_use_decode:
-                item = item.replace('\\', '\\\\')
-                try:
-                    unquoted_item = item[1:-1] if item.startswith('"') and item.endswith('"') else item
-                    float(unquoted_item)
+                unquoted_item = item[1:-1] if item.startswith('"') and item.endswith('"') else item
+                if _JSON_NUMBER.fullmatch(unquoted_item):
                     item = f'"{unquoted_item}"' if is_num_type_str else unquoted_item
-                except ValueError:
-                    pass
             elif item.startswith('"') and item.endswith('"'):
                 item = item[1:-1]
             decode_list.append(item)
@@ -828,7 +835,8 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     break
                 val = val.strip()
                 is_empty_array = False
-                if val.startswith('[') and val.endswith(']'):
+                is_json_array = val.startswith('[') and val.endswith(']')
+                if is_json_array:
                     val = val[1:-1].strip()
                     is_empty_array = not val
                 while val:
@@ -840,13 +848,19 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                         if val.startswith(('{', '[')):
                             val = self._consume_object_or_array(val, merged_list)
                         else:
+                            cli_arg = self._parser_map.get(field_name, {}).get(len(merged_list))
+                            decode = cli_arg is None or not cli_arg.is_no_decode
                             try:
-                                val = self._consume_string_or_number(val, merged_list, merge_type)
+                                val = self._consume_string_or_number(
+                                    val, merged_list, merge_type, decode, is_json_array
+                                )
                             except ValueError:
                                 if merge_type is inferred_type:
                                     raise
                                 merge_type = inferred_type
-                                val = self._consume_string_or_number(val, merged_list, merge_type)
+                                val = self._consume_string_or_number(
+                                    val, merged_list, merge_type, decode, is_json_array
+                                )
                         is_last_consumed_a_value = True
                 if not is_last_consumed_a_value and not is_empty_array:
                     # An explicitly empty array contributes no items, unlike a missing value.
@@ -871,12 +885,18 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
     def _consume_object_or_array(self, item: str, merged_list: list[str]) -> str:
         count = 1
         close_delim = '}' if item.startswith('{') else ']'
-        in_str = False
+        in_str = escaped = False
         for consumed in range(1, len(item)):
-            if item[consumed] == '"' and item[consumed - 1] != '\\':
-                in_str = not in_str
-            elif in_str:
-                continue
+            if in_str:
+                # A backslash escapes only the next character, so the quote in `"a\\"` still ends the string.
+                if escaped:
+                    escaped = False
+                elif item[consumed] == '\\':
+                    escaped = True
+                elif item[consumed] == '"':
+                    in_str = False
+            elif item[consumed] == '"':
+                in_str = True
             elif item[consumed] in ('{', '['):
                 count += 1
             elif item[consumed] in ('}', ']'):
@@ -886,7 +906,16 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     return item[consumed + 1 :]
         raise SettingsError(f'Missing end delimiter "{close_delim}"')
 
-    def _consume_string_or_number(self, item: str, merged_list: list[str], merge_type: type[Any] | None) -> str:
+    def _consume_string_or_number(
+        self, item: str, merged_list: list[str], merge_type: type[Any] | None, decode: bool, is_json_array: bool
+    ) -> str:
+        if decode and is_json_array and merge_type is list and item.startswith('"'):
+            # Inside a JSON array, a quoted value is a JSON string, so its escapes (`\"`, `\n`, `\u00e9`) are decoded.
+            _, consumed = json.JSONDecoder().raw_decode(item)
+            if item[consumed:].strip() and not item[consumed:].lstrip().startswith(','):
+                raise SettingsError('Expected a comma after a quoted list value')
+            merged_list.append(item[:consumed])
+            return item[consumed:]
         consumed = 0 if merge_type is not str else len(item)
         is_find_end_quote = False
         while consumed < len(item):
@@ -899,13 +928,15 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             raise SettingsError('Mismatched quotes')
         val_string = item[:consumed].strip()
         if merge_type in (list, str):
-            try:
-                float(val_string)
-            except ValueError:
+            if not _JSON_NUMBER.fullmatch(val_string):
                 if val_string == self.cli_parse_none_str:
                     val_string = 'null'
-                if val_string not in ('true', 'false', 'null') and not val_string.startswith('"'):
-                    val_string = f'"{val_string}"'
+                if decode and merge_type is list and len(val_string) > 1 and val_string[0] == val_string[-1] == '"':
+                    # Outside a JSON array, quotes only group a value (e.g. one with a comma), so its backslashes are
+                    # literal, as in a Windows path like `"C:\temp"`, apart from `\"` for a quote.
+                    val_string = json.dumps(val_string[1:-1].replace('\\"', '"'))
+                elif val_string not in ('true', 'false', 'null') and not val_string.startswith('"'):
+                    val_string = json.dumps(val_string) if decode else f'"{val_string}"'
             merged_list.append(val_string)
         else:
             key, val = (kv for kv in val_string.split('=', 1))
@@ -947,7 +978,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     raise SettingsError(f'subcommand argument {model.__name__}.{field_name} has multiple aliases')
                 field_types = [type_ for type_ in get_args(field_info.annotation) if type_ is not type(None)]
                 for field_type in field_types:
-                    if not (is_model_class(field_type) or is_pydantic_dataclass(field_type)):
+                    if not _is_model_or_dataclass(field_type):
                         raise SettingsError(
                             f'subcommand argument {model.__name__}.{field_name} has type not derived from BaseModel'
                         )
@@ -1237,10 +1268,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         # Ignore model default if the default is a model and not a subclass of the current model.
         model_default = (
             None
-            if (
-                (is_model_class(type(model_default)) or is_pydantic_dataclass(type(model_default)))
-                and not issubclass(type(model_default), model)
-            )
+            if (_is_model_or_dataclass(type(model_default)) and not issubclass(type(model_default), model))
             else model_default
         )
         model_config = _get_model_config(model)
@@ -1270,17 +1298,20 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     subcommand_arg.args = [subcommand_alias]
                     subcommand_arg.kwargs['allow_abbrev'] = False
                     subcommand_arg.kwargs['formatter_class'] = self._formatter_class
-                    subcommand_arg.kwargs['description'] = _get_model_description(sub_model)
-                    subcommand_arg.kwargs['help'] = None if len(arg.sub_models) > 1 else field_info.description
+                    subcommand_arg.kwargs['description'] = self._description_escape(_get_model_description(sub_model))
+                    subcommand_help = None if len(arg.sub_models) > 1 else field_info.description
                     if self.cli_use_class_docs_for_groups:
-                        subcommand_arg.kwargs['help'] = _get_model_description(sub_model)
+                        subcommand_help = _get_model_description(sub_model)
+                    subcommand_arg.kwargs['help'] = subcommand_help and self._help_escape(subcommand_help)
 
                     subparsers = (
                         self._add_subparsers(
                             parser,
                             title='subcommands',
                             dest=f'{arg_prefix}:subcommand',
-                            description=field_info.description if len(arg.sub_models) > 1 else None,
+                            description=self._description_escape(field_info.description)
+                            if len(arg.sub_models) > 1
+                            else None,
                         )
                         if subparsers is None
                         else subparsers
@@ -1534,7 +1565,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             model_group_kwargs['description'] = _get_model_description(sub_models[0])
 
         if model_default is not PydanticUndefined:
-            if is_model_class(type(model_default)) or is_pydantic_dataclass(type(model_default)):
+            if _is_model_or_dataclass(type(model_default)):
                 model_default = getattr(model_default, field_name)
         else:
             if field_info.default is not PydanticUndefined:
@@ -1552,6 +1583,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         is_model_suppressed = self._is_field_suppressed(field_info) or is_model_suppressed
         if is_model_suppressed:
             model_group_kwargs['description'] = CLI_SUPPRESS
+        model_group_kwargs['description'] = self._description_escape(model_group_kwargs['description'])
         added_args.append(arg_names[0])
         kwargs['required'] = False
         kwargs['nargs'] = '?'
@@ -1559,7 +1591,9 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         kwargs['help'] = (
             CLI_SUPPRESS
             if is_model_suppressed or self.cli_avoid_json
-            else self._help_format_env_vars(f'set {arg_names[0]} from JSON string (default: {{}})', env_var_names)
+            else self._help_escape(
+                self._help_format_env_vars(f'set {arg_names[0]} from JSON string (default: {{}})', env_var_names)
+            )
         )
         self._add_env_var_names(kwargs['dest'], kwargs['help'], env_var_names)
         model_group = self._add_group(parser, **model_group_kwargs)
@@ -1598,21 +1632,23 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             if group is not None:
                 context = self._add_group(parser, **group) if isinstance(group, dict) else group
             for name, index in alias_path_args.items():
+                dest = f'{arg_prefix}{name}'
                 arg_name = (
-                    f'{arg_prefix}{name}'
+                    dest
                     if subcommand_prefix == self.env_prefix
                     else f'{arg_prefix.replace(subcommand_prefix, "", 1)}{name}'
                 )
                 kwargs: dict[str, Any] = {}
+                kwargs['dest'] = dest
                 kwargs['default'] = CLI_SUPPRESS
                 kwargs['help'] = 'pydantic alias path'
                 kwargs['action'] = 'append'
                 kwargs['metavar'] = 'list'
                 if index is None:
                     kwargs['metavar'] = 'dict'
-                    self._cli_dict_args[arg_name] = dict
+                    self._cli_dict_args[dest] = dict
                 args = [f'{self._cli_flag_prefix}{arg_name}']
-                for arg in self._parser_map[arg_name].values():
+                for arg in self._parser_map[dest].values():
                     arg.args, arg.kwargs = args, kwargs
                 self._add_argument(context, *args, **kwargs)
                 added_args.append(arg_name)
@@ -1662,7 +1698,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             )
         if obj is type(None):
             return self.cli_parse_none_str
-        if is_model_class(obj) or is_pydantic_dataclass(obj):
+        if _is_model_or_dataclass(obj):
             return (
                 self._metavar_format_recurse(_get_model_fields(obj)['root'].annotation)
                 if getattr(obj, '__pydantic_root_model__', False)
@@ -1749,7 +1785,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                 _help += f' ({ifdef}required)' if _help else f'({ifdef}required)'
         else:
             default = f'(default: {self.cli_parse_none_str})'
-            if is_model_class(type(model_default)) or is_pydantic_dataclass(type(model_default)):
+            if _is_model_or_dataclass(type(model_default)):
                 default = f'(default: {getattr(model_default, field_name)})'
             elif model_default not in (PydanticUndefined, None) and _is_function(model_default):
                 default = f'(default factory: {self._metavar_format(model_default)})'
@@ -1762,7 +1798,15 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             if _CliToggleFlag not in field_info.metadata:
                 _help += f' {default}' if _help else default
         _help = self._help_format_env_vars(_help, env_var_names)
-        return _help.replace('%', '%%') if issubclass(type(self._root_parser), ArgumentParser) else _help
+        return self._help_escape(_help)
+
+    def _help_escape(self, help_text: str) -> str:
+        return help_text.replace('%', '%%') if issubclass(type(self._root_parser), ArgumentParser) else help_text
+
+    def _description_escape(self, description: str | None) -> str | None:
+        if issubclass(type(self._root_parser), ArgumentParser):
+            return _escape_argparse_description(description)
+        return description
 
     def _is_field_suppressed(self, field_info: FieldInfo) -> bool:
         _help = field_info.description or ''
@@ -1797,15 +1841,34 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         return alias_path_only_defaults[arg_name]
 
     def _serialize_value(self, value: Any) -> str:
-        if value is None:
-            return self.cli_parse_none_str
         # Write enum members by value, and convert container items such as enum members,
         # dates or decimals to JSON-compatible values, so the CLI parser can read them back.
         if isinstance(value, Enum):
             value = value.value
-        if isinstance(value, (dict, list, set, tuple)):
-            return json.dumps(to_jsonable_python(value))
+        if value is None:
+            return self.cli_parse_none_str
+        if isinstance(value, timedelta) and value < timedelta(0):
+            # str() writes a negative duration as a negative day plus a positive time ('-1 day, 23:59:59'), but
+            # pydantic applies a leading sign to the whole duration. Write the sign and the magnitude instead, always
+            # with a day part, so the space keeps argparse from reading a positional value as a flag.
+            magnitude = -value
+            return f'-{magnitude.days} days, {magnitude - timedelta(days=magnitude.days)}'
+        if isinstance(value, bytes):
+            return self._to_jsonable(value)
+        if isinstance(value, (Mapping, Sequence, AbstractSet)) and not isinstance(value, (str, bytes, bytearray)):
+            return json.dumps(self._to_jsonable(value))
         return str(value)
+
+    def _to_jsonable(self, value: Any) -> Any:
+        # Write bytes in the encoding the CLI parser reads them back with (`val_json_bytes`).
+        bytes_mode = self.config.get('val_json_bytes', 'utf8')
+        try:
+            return to_jsonable_python(value, bytes_mode=bytes_mode)
+        except UnicodeDecodeError as e:
+            raise SettingsError(
+                f"cannot serialize bytes that are not valid UTF-8 with val_json_bytes='{bytes_mode}', "
+                "set val_json_bytes to 'base64' or 'hex'"
+            ) from e
 
     def _coerce_value_styles(
         self,
@@ -1820,31 +1883,66 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             if not is_no_decode and isinstance(model_default, (list, dict)) and not model_default:
                 return values
             if isinstance(model_default, list):
+                list_values = json.loads(value)
+                if not is_no_decode and not all(self._is_plain_list_item(item) for item in list_values):
+                    # Keep the whole list as JSON when an item would not survive the requested style, e.g. nested
+                    # lists or dicts (Python reprs, lost grouping) or text the parser would split, strip or decode.
+                    # NoDecode values are passed through undecoded, so they keep the requested style.
+                    return values
                 if list_style == 'lazy':
-                    values = [','.join(f'{v}' for v in json.loads(value))]
+                    values = [','.join(f'{v}' for v in list_values)]
                 elif list_style == 'argparse':
-                    values = [f'{v}' for v in json.loads(value)]
+                    values = [f'{v}' for v in list_values]
             elif isinstance(model_default, dict) and dict_style == 'env':
-                values = [f'{k}={v}' for k, v in json.loads(value).items()]
+                values = [_env_style_dict_item(k, v) for k, v in json.loads(value).items()]
         return values
+
+    def _is_plain_list_item(self, item: Any) -> bool:
+        """Whether the CLI parser reads `item` back unchanged when it is written bare, as the argparse and lazy
+        list styles do.
+
+        The parser splits list values on commas and quotes, strips surrounding whitespace, parses values starting
+        with `[` or `{` as JSON and reads `true`, `false`, `null` and `cli_parse_none_str` as JSON literals.
+        """
+        if isinstance(item, (dict, list)):
+            return False
+        if not isinstance(item, str):
+            return True
+        return (
+            not any(char in item for char in ',"')
+            and item == item.strip()
+            and not item.startswith(('[', '{'))
+            and item not in ('true', 'false', 'null', self.cli_parse_none_str)
+        )
 
     @staticmethod
     def _flatten_serialized_args(
         serialized_args: dict[str, list[str]],
         positionals_first: bool,
     ) -> list[str]:
-        return (
-            (
-                serialized_args['optional'] + serialized_args['positional']
-                if not positionals_first
-                else serialized_args['positional'] + serialized_args['optional']
-            )
-            + serialized_args['subcommand']
-            # Unknown args are emitted last, regardless of positionals_first. They are replayed verbatim and may
-            # contain an end-of-options marker ('--') or an unknown option, either of which would capture known args
-            # that follow it.
-            + serialized_args['unknown']
+        known = (
+            serialized_args['optional'] + serialized_args['positional']
+            if not positionals_first
+            else serialized_args['positional'] + serialized_args['optional']
         )
+        # This level's unknown args are emitted before its subcommand tokens. Everything after a subcommand token
+        # is parsed by that subcommand, so unknowns placed there would come back on the wrong field. That ordering
+        # also keeps them after the known args of this level, so an unknown positional cannot be consumed as a known
+        # one, and an end-of-options marker cannot swallow a known arg that follows it.
+        return known + serialized_args['unknown'] + serialized_args['subcommand']
+
+    def _serialize_optional_arg(
+        self, arg: _CliArg, arg_name: str, value: str | list[Any] | dict[str, Any]
+    ) -> list[str | list[Any] | dict[str, Any]]:
+        if arg.kwargs.get('action') in (BooleanOptionalAction, 'store_true', 'store_false'):
+            return [arg_name]
+        if (
+            arg.kwargs.get('nargs') not in ('*', '+')
+            and isinstance(value, str)
+            and (value == '--' or value.startswith(self.cli_flag_prefix_char))
+        ):
+            return [f'{arg_name}={value}']
+        return [arg_name, value]
 
     def _serialized_args(
         self,
@@ -1867,7 +1965,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                 continue
             if _CliUnknownArgs in field_info.metadata:
                 # Unknown args are registered without option names or positional metadata, so there is no parser map
-                # entry to serialize from. Replay the captured args verbatim in their own trailing segment.
+                # entry to serialize from. Replay the captured args verbatim in their own segment.
                 unknown_args += model_default
                 continue
             arg = next(iter(self._parser_map[field_info].values()))
@@ -1880,13 +1978,12 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     positionals_first=positionals_first,
                     _is_submodel=True,
                 )
-                # Hoist the subcommand's unknown args into this model's trailing segment so that all unknown args,
-                # at any depth, stay at the very end of the serialized output.
-                unknown_args += sub_args['unknown']
-                sub_args['unknown'] = []
+                # Everything after the subcommand token is parsed by the subcommand, so its unknown args stay in its
+                # own segment instead of being lifted into this level's. That keeps each level's unknowns with the
+                # level that captured them, which is what makes the round trip hold (#1048).
                 subcommand_args += self._flatten_serialized_args(sub_args, positionals_first)
                 continue
-            if is_model_class(type(model_default)) or is_pydantic_dataclass(type(model_default)):
+            if _is_model_or_dataclass(type(model_default)):
                 sub_args = self._serialized_args(
                     model_default,
                     list_style=list_style,
@@ -1928,10 +2025,8 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                 )
             ):
                 if index == 0 or arg.kwargs.get('nargs') not in ('*', '+'):
-                    optional_args.append(f'{flag_chars}{arg_name}')
-
-                # If implicit bool flag, do not add a value
-                if arg.kwargs.get('action') not in (BooleanOptionalAction, 'store_true', 'store_false'):
+                    optional_args += self._serialize_optional_arg(arg, f'{flag_chars}{arg_name}', coerced_value)
+                else:
                     optional_args.append(coerced_value)
 
         return {

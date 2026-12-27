@@ -14,12 +14,12 @@ from pydantic import AliasChoices, AliasPath, TypeAdapter
 from pydantic._internal._typing_extra import (  # type: ignore[attr-defined]
     get_origin,
 )
-from pydantic._internal._utils import deep_update, is_model_class
-from pydantic.dataclasses import is_pydantic_dataclass
+from pydantic._internal._utils import is_model_class
 from pydantic.fields import FieldInfo
 from typing_inspection.introspection import is_union_origin
 
 from ..exceptions import SettingsError
+from ..utils import deep_update
 from .types import (
     ConfigFileSourceType,
     EnvNoneType,
@@ -33,10 +33,14 @@ from .utils import (
     InitState,
     _annotation_is_complex,
     _get_alias_names,
+    _get_env_var_key,
     _get_field_annotation_and_metadata,
     _get_field_metadata,
     _get_model_config,
     _get_model_fields,
+    _is_model_or_dataclass,
+    _resolve_setting,
+    _resolve_type_alias,
     _strip_annotated,
     _union_is_complex,
     _validate_by_alias_enabled,
@@ -259,11 +263,6 @@ def _unwrap_optional_annotation(annotation: Any) -> Any:
     return annotation
 
 
-def _is_model_or_dataclass(annotation: Any) -> bool:
-    """Whether the annotation is a pydantic model or a pydantic dataclass, i.e. a type with nested fields."""
-    return is_model_class(annotation) or is_pydantic_dataclass(annotation)
-
-
 def _get_discriminator(field_info: FieldInfo) -> str | Callable[[Any], Hashable] | None:
     """Get the discriminator of a field using a discriminated union (via Annotated or Field(discriminator=...))."""
     from pydantic import Discriminator
@@ -361,7 +360,7 @@ def _key_by_validation_alias(default: Any, dumped: Any) -> Any:
         return dumped
     if isinstance(default, dict):
         return {key: _key_by_validation_alias(default.get(key), value) for key, value in dumped.items()}
-    if not (is_model_class(type(default)) or is_pydantic_dataclass(type(default))):
+    if not _is_model_or_dataclass(type(default)):
         # A stdlib dataclass has no aliases, but `asdict()` also dumps the pydantic dataclasses inside it
         return {key: _key_by_validation_alias(getattr(default, key, None), value) for key, value in dumped.items()}
     fields = _get_model_fields(type(default))
@@ -393,7 +392,7 @@ def _drop_fields_given_under_other_keys(default: Any, dumped: Any, value: Any) -
             key: _drop_fields_given_under_other_keys(default.get(key), sub, value[key]) if key in value else sub
             for key, sub in dumped.items()
         }
-    if not (is_model_class(type(default)) or is_pydantic_dataclass(type(default))):
+    if not _is_model_or_dataclass(type(default)):
         # A stdlib dataclass has no aliases, but the pydantic dataclasses inside it can
         return {
             key: _drop_fields_given_under_other_keys(getattr(default, key, None), sub, value[key])
@@ -439,15 +438,15 @@ class DefaultSettingsSource(PydanticBaseSettingsSource):
     ):
         super().__init__(settings_cls, _init_state)
         self.defaults: dict[str, Any] = {}
+        # Nested model defaults annotated with their own class, by alias: `_settings_build_values` strips their
+        # unset fields
+        self._default_objects: dict[str, Any] = {}
         # Discriminated union fields: per discriminator guarding the default's member, the keys that can hold
         # its value, and the default's value
         self._discriminator_tags: dict[str, list[tuple[tuple[str, ...], Any]]] = {}
-        # The default objects the dumps in `defaults` were made from
-        self._default_objects: dict[str, Any] = {}
-        self.nested_model_default_partial_update = (
-            nested_model_default_partial_update
-            if nested_model_default_partial_update is not None
-            else self.config.get('nested_model_default_partial_update', False)
+        self._alias_defaults: dict[str, Any] = {}
+        self.nested_model_default_partial_update = _resolve_setting(
+            nested_model_default_partial_update, self.config, 'nested_model_default_partial_update', False
         )
         if self.nested_model_default_partial_update:
             validate_by_alias = _validate_by_alias_enabled(self.config)
@@ -471,8 +470,10 @@ class DefaultSettingsSource(PydanticBaseSettingsSource):
                     self.defaults[preferred_alias] = _key_by_validation_alias(
                         field_info.default, field_info.default.model_dump(by_alias=False)
                     )
+                    if _unwrap_optional_annotation(field_info.annotation) is type(field_info.default):
+                        self._default_objects[preferred_alias] = field_info.default
                 if preferred_alias in self.defaults:
-                    self._default_objects[preferred_alias] = field_info.default
+                    self._alias_defaults[preferred_alias] = field_info.default
                 if discriminator is not None and preferred_alias in self.defaults:
                     default_cls = type(field_info.default)
                     self._discriminator_tags[preferred_alias] = [
@@ -495,9 +496,9 @@ class DefaultSettingsSource(PydanticBaseSettingsSource):
             # The default's fields don't apply when any discriminator selects another member.
             if any(value[key] != default_tag for keys, default_tag in discriminators for key in keys if key in value):
                 del defaults[alias]
-        for alias in defaults.keys() & self._default_objects.keys():
+        for alias in defaults.keys() & self.current_state.keys():
             defaults[alias] = _drop_fields_given_under_other_keys(
-                self._default_objects[alias], defaults[alias], self.current_state.get(alias)
+                self._alias_defaults[alias], defaults[alias], self.current_state[alias]
             )
         return defaults
 
@@ -526,7 +527,7 @@ class InitSettingsSource(PydanticBaseSettingsSource):
 
         def normalize(name: str) -> str:
             # When case_sensitive is False, matching is done on lower-cased names.
-            return name if case_sensitive else name.lower()
+            return _get_env_var_key(name, case_sensitive)
 
         self.init_kwargs = {}
         init_kwarg_names = set(init_kwargs.keys())
@@ -554,14 +555,13 @@ class InitSettingsSource(PydanticBaseSettingsSource):
                 if name not in matchable_names:
                     matchable_names.append(name)
             # All provided keys matching this field, in matchable_names preference order
-            # (aliases first, then the field name). Only keys not yet consumed by an
-            # earlier field are considered.
+            # (aliases first, then the field name). A key may populate multiple fields
+            # when they share a validation alias.
             matched_keys = [
                 original
                 for name in matchable_names
                 if name in normalized_provided
                 for original in normalized_provided[name]
-                if original in init_kwarg_names
             ]
             if matched_keys:
                 preferred_alias = canonical_alias_names[0] if canonical_alias_names else field_name
@@ -574,10 +574,8 @@ class InitSettingsSource(PydanticBaseSettingsSource):
         # no alias exists, we keep it as-is so it can be processed as extra if allowed.
         self.init_kwargs.update({key: val for key, val in init_kwargs.items() if key in init_kwarg_names})
 
-        self.nested_model_default_partial_update = (
-            nested_model_default_partial_update
-            if nested_model_default_partial_update is not None
-            else self.config.get('nested_model_default_partial_update', False)
+        self.nested_model_default_partial_update = _resolve_setting(
+            nested_model_default_partial_update, self.config, 'nested_model_default_partial_update', False
         )
 
     def get_field_value(self, field: FieldInfo, field_name: str) -> tuple[Any, str, bool]:
@@ -609,21 +607,15 @@ class PydanticBaseEnvSettingsSource(PydanticBaseSettingsSource):
         _init_state: InitState | None = None,
     ) -> None:
         super().__init__(settings_cls, _init_state)
-        self.case_sensitive = case_sensitive if case_sensitive is not None else self.config.get('case_sensitive', False)
-        self.env_prefix = env_prefix if env_prefix is not None else self.config.get('env_prefix', '')
-        self.env_prefix_target = (
-            env_prefix_target if env_prefix_target is not None else self.config.get('env_prefix_target', 'variable')
-        )
-        self.env_ignore_empty = (
-            env_ignore_empty if env_ignore_empty is not None else self.config.get('env_ignore_empty', False)
-        )
-        self.env_parse_none_str = (
-            env_parse_none_str if env_parse_none_str is not None else self.config.get('env_parse_none_str')
-        )
-        self.env_parse_enums = env_parse_enums if env_parse_enums is not None else self.config.get('env_parse_enums')
+        self.case_sensitive = _resolve_setting(case_sensitive, self.config, 'case_sensitive', False)
+        self.env_prefix = _resolve_setting(env_prefix, self.config, 'env_prefix', '')
+        self.env_prefix_target = _resolve_setting(env_prefix_target, self.config, 'env_prefix_target', 'variable')
+        self.env_ignore_empty = _resolve_setting(env_ignore_empty, self.config, 'env_ignore_empty', False)
+        self.env_parse_none_str = _resolve_setting(env_parse_none_str, self.config, 'env_parse_none_str')
+        self.env_parse_enums = _resolve_setting(env_parse_enums, self.config, 'env_parse_enums')
 
     def _apply_case_sensitive(self, value: str) -> str:
-        return value.lower() if not self.case_sensitive else value
+        return _get_env_var_key(value, self.case_sensitive)
 
     def _extract_field_info(
         self, field: FieldInfo, field_name: str, model_config: Mapping[str, Any] | None = None
@@ -730,7 +722,7 @@ class PydanticBaseEnvSettingsSource(PydanticBaseSettingsSource):
         for name, value in field_values.items():
             sub_model_field: FieldInfo | None = None
 
-            annotation = _strip_annotated(_unwrap_optional_annotation(field.annotation))
+            annotation = _strip_annotated(_unwrap_optional_annotation(_resolve_type_alias(field.annotation)))
 
             if not _is_model_or_dataclass(annotation):
                 values[name] = value
@@ -755,7 +747,9 @@ class PydanticBaseEnvSettingsSource(PydanticBaseSettingsSource):
 
             if (
                 sub_model_field is not None
-                and _is_model_or_dataclass(_strip_annotated(_unwrap_optional_annotation(sub_model_field.annotation)))
+                and _is_model_or_dataclass(
+                    _strip_annotated(_unwrap_optional_annotation(_resolve_type_alias(sub_model_field.annotation)))
+                )
                 and isinstance(value, dict)
             ):
                 values[field_key] = self._replace_field_names_case_insensitively(sub_model_field, value)

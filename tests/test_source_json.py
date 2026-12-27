@@ -8,7 +8,7 @@ from importlib.resources.abc import Traversable
 from pathlib import Path
 
 import pytest
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field
 from pydantic.alias_generators import to_camel
 
 from pydantic_settings import (
@@ -338,3 +338,30 @@ def test_json_file_encoding_overrides_the_utf8_default(tmp_path: Path) -> None:
             return (JsonConfigSettingsSource(settings_cls),)
 
     assert Settings().city == 'café'
+
+
+@pytest.mark.parametrize(
+    'contents,expected',
+    [('{"TIMEOUT": 30}', (30, 30)), ('{"READ_TIMEOUT": 10, "TIMEOUT": 30}', (10, 30))],
+)
+def test_json_shared_alias_choices_fallback(tmp_path: Path, contents: str, expected: tuple[int, int]) -> None:
+    p = tmp_path / 'config.json'
+    p.write_text(contents)
+
+    class Settings(BaseSettings):
+        read_timeout: int = Field(validation_alias=AliasChoices('READ_TIMEOUT', 'TIMEOUT'))
+        write_timeout: int = Field(validation_alias=AliasChoices('WRITE_TIMEOUT', 'TIMEOUT'))
+
+        @classmethod
+        def settings_customise_sources(
+            cls,
+            settings_cls: type[BaseSettings],
+            init_settings: PydanticBaseSettingsSource,
+            env_settings: PydanticBaseSettingsSource,
+            dotenv_settings: PydanticBaseSettingsSource,
+            file_secret_settings: PydanticBaseSettingsSource,
+        ) -> tuple[PydanticBaseSettingsSource, ...]:
+            return (JsonConfigSettingsSource(settings_cls, json_file=p),)
+
+    settings = Settings()
+    assert (settings.read_timeout, settings.write_timeout) == expected
