@@ -5401,6 +5401,34 @@ def test_cli_serialize_plain_list_styles_keep_their_format(list_style, expected)
 
 
 @pytest.mark.parametrize(
+    'list_style,expected',
+    [
+        ('argparse', ['--flags', 'true', '--flags', 'false', '--flags', 'null']),
+        ('lazy', ['--flags', 'true,false,null']),
+    ],
+)
+def test_cli_serialize_boolean_and_null_list_items(list_style, expected):
+    class Settings(BaseSettings):
+        flags: list[bool | str | None]
+
+    settings = Settings(flags=[True, False, None])
+    args = CliApp.serialize(settings, list_style=list_style)
+
+    assert args == expected
+    assert CliApp.run(Settings, cli_args=args) == settings
+
+
+@pytest.mark.parametrize('list_style', ['argparse', 'lazy'])
+@pytest.mark.parametrize('none_str', ['true', 'false'])
+def test_cli_serialize_boolean_list_item_matching_none_str(list_style, none_str):
+    class Settings(BaseSettings, cli_parse_none_str=none_str):
+        flags: list[bool | None]
+
+    settings = Settings(flags=[True, False])
+    assert CliApp.run(Settings, cli_args=CliApp.serialize(settings, list_style=list_style)) == settings
+
+
+@pytest.mark.parametrize(
     'config, expected_none_str',
     [
         ({}, 'null'),
