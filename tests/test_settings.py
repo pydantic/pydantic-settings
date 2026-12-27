@@ -5685,7 +5685,7 @@ def test_case_insensitive_nested_dict_merge_dict_field(env):
     assert s.app.Meta == {'a': 1, 'b': 20}
 
 
-def test_case_insensitive_nested_dict_merge_dotenv(env, tmp_path):
+def test_case_insensitive_nested_dict_merge_dotenv(tmp_path):
     class Database(BaseModel):
         model_config = ConfigDict(alias_generator=to_camel)
 
@@ -5709,7 +5709,7 @@ def test_case_insensitive_nested_dict_merge_dotenv(env, tmp_path):
     assert s.app.db_config == Database(host='prod-db', port=5433)
 
 
-def test_case_insensitive_nested_dict_merge_nested_secrets(env, tmp_path):
+def test_case_insensitive_nested_dict_merge_nested_secrets(tmp_path):
     class Database(BaseModel):
         model_config = ConfigDict(alias_generator=to_camel)
 
