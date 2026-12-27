@@ -252,6 +252,7 @@ Check the [`Field` aliases documentation](fields.md#field-aliases) for more info
     ```py
     import os
     from pathlib import Path
+    from tempfile import TemporaryDirectory
 
     from pydantic import BaseModel, Field
 
@@ -268,14 +269,14 @@ Check the [`Field` aliases documentation](fields.md#field-aliases) for more info
         submodel: SubModel | None = Field(alias='SUB', default=None)
 
 
-    dotenv_file = Path('example.env')
-    dotenv_file.write_text("SUBMODEL_VAR2='var2 from dotenv'")
-    os.environ['SUB_VAR1'] = 'var1 from env'
+    with TemporaryDirectory() as tmpdir:
+        dotenv_file = Path(tmpdir) / 'example.env'
+        dotenv_file.write_text("SUBMODEL_VAR2='var2 from dotenv'")
+        os.environ['SUB_VAR1'] = 'var1 from env'
 
-    print(Settings(_env_file=dotenv_file).model_dump())
-    #> {'submodel': {'var1': 'var1 from env', 'var2': 'var2 from dotenv'}}
-    dotenv_file.unlink(missing_ok=True)
-    del os.environ['SUB_VAR1']
+        print(Settings(_env_file=dotenv_file).model_dump())
+        #> {'submodel': {'var1': 'var1 from env', 'var2': 'var2 from dotenv'}}
+        del os.environ['SUB_VAR1']
     ```
 
     `AliasChoices` is often the better fit when only some fields need both spellings — for example a
@@ -286,6 +287,7 @@ Check the [`Field` aliases documentation](fields.md#field-aliases) for more info
     ```py
     import os
     from pathlib import Path
+    from tempfile import TemporaryDirectory
 
     from pydantic import AliasChoices, BaseModel, Field
 
@@ -304,14 +306,14 @@ Check the [`Field` aliases documentation](fields.md#field-aliases) for more info
         )
 
 
-    dotenv_file = Path('example.env')
-    dotenv_file.write_text("SUBMODEL_VAR2='var2 from dotenv'")
-    os.environ['SUB_VAR1'] = 'var1 from env'
+    with TemporaryDirectory() as tmpdir:
+        dotenv_file = Path(tmpdir) / 'example.env'
+        dotenv_file.write_text("SUBMODEL_VAR2='var2 from dotenv'")
+        os.environ['SUB_VAR1'] = 'var1 from env'
 
-    print(Settings(_env_file=dotenv_file).model_dump())
-    #> {'submodel': {'var1': 'var1 from env', 'var2': 'var2 from dotenv'}}
-    dotenv_file.unlink(missing_ok=True)
-    del os.environ['SUB_VAR1']
+        print(Settings(_env_file=dotenv_file).model_dump())
+        #> {'submodel': {'var1': 'var1 from env', 'var2': 'var2 from dotenv'}}
+        del os.environ['SUB_VAR1']
     ```
 
 ### Unknown environment variables
@@ -3902,28 +3904,26 @@ To load or reload settings from an async context, run the construction in a work
 ```py
 import asyncio
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from pydantic_settings import BaseSettings, SettingsConfigDict
-
-env_path = Path('example.env')
-env_path.write_text('api_key=secret\n', encoding='utf-8')
+from pydantic_settings import BaseSettings
 
 
 class Settings(BaseSettings):
     api_key: str
 
-    model_config = SettingsConfigDict(env_file=env_path)
+
+async def load_settings(env_path: Path) -> Settings:
+    return await asyncio.to_thread(Settings, _env_file=env_path)
 
 
-async def load_settings() -> Settings:
-    return await asyncio.to_thread(Settings)
+with TemporaryDirectory() as tmpdir:
+    env_path = Path(tmpdir) / 'example.env'
+    env_path.write_text('api_key=secret\n', encoding='utf-8')
 
-
-settings = asyncio.run(load_settings())
-print(settings.api_key)
-#> secret
-
-env_path.unlink(missing_ok=True)
+    settings = asyncio.run(load_settings(env_path))
+    print(settings.api_key)
+    #> secret
 ```
 
 To reload a cached settings object, prefer constructing a fresh instance in a worker thread and swapping the cached
@@ -3932,32 +3932,28 @@ reference, rather than mutating a shared instance in place:
 ```py
 import asyncio
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from pydantic_settings import BaseSettings, SettingsConfigDict
-
-env_path = Path('example.env')
-env_path.write_text('api_key=secret\n', encoding='utf-8')
+from pydantic_settings import BaseSettings
 
 
 class Settings(BaseSettings):
     api_key: str
 
-    model_config = SettingsConfigDict(env_file=env_path)
 
-
-cached_settings = Settings()
-
-
-async def reload_settings() -> None:
+async def reload_settings(env_path: Path) -> None:
     global cached_settings
-    cached_settings = await asyncio.to_thread(Settings)
+    cached_settings = await asyncio.to_thread(Settings, _env_file=env_path)
 
 
-asyncio.run(reload_settings())
-print(cached_settings.api_key)
-#> secret
+with TemporaryDirectory() as tmpdir:
+    env_path = Path(tmpdir) / 'example.env'
+    env_path.write_text('api_key=secret\n', encoding='utf-8')
+    cached_settings = Settings(_env_file=env_path)
 
-env_path.unlink(missing_ok=True)
+    asyncio.run(reload_settings(env_path))
+    print(cached_settings.api_key)
+    #> secret
 ```
 
 Rebinding the reference is atomic, so concurrent readers always observe a fully-initialized object. By contrast,
