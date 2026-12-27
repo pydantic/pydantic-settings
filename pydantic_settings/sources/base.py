@@ -668,7 +668,11 @@ class PydanticBaseEnvSettingsSource(PydanticBaseSettingsSource):
                 )
                 and isinstance(value, dict)
             ):
-                values[field_key] = self._replace_field_names_case_insensitively(sub_model_field, value)
+                sub_values = self._replace_field_names_case_insensitively(sub_model_field, value)
+                if field_key in values and isinstance(values[field_key], dict):
+                    values[field_key] = deep_update(values[field_key], sub_values)
+                else:
+                    values[field_key] = sub_values
             else:
                 values[field_key] = value
 

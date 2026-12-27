@@ -54,6 +54,7 @@ from pydantic import (
 from pydantic import (
     dataclasses as pydantic_dataclasses,
 )
+from pydantic.alias_generators import to_camel
 from pydantic.fields import FieldInfo
 from typing_extensions import TypeAliasType, override
 
@@ -5570,6 +5571,32 @@ def test_case_insensitive_nested_alias(env):
     env.set('nested__bar', '123')
     s = Settings()
     assert s.model_dump() == {'nEstEd': {'BaR': 123, 'FOO': 'string'}}
+
+
+def test_case_insensitive_nested_env_override_merges_mixed_case_json(env):
+    class Database(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel)
+
+        host: str
+        port: int = 5432
+
+    class AppConfig(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel)
+
+        db_config: Database
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__', case_sensitive=False)
+
+        app: AppConfig
+
+    env.set('app', '{"dbConfig": {"host": "prod-db", "port": 5432}}')
+    env.set('app__dbconfig__port', '5433')
+
+    settings = Settings()
+
+    assert settings.app.db_config.host == 'prod-db'
+    assert settings.app.db_config.port == 5433
 
 
 def test_case_insensitive_nested_list(env):
