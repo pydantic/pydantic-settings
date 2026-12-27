@@ -419,24 +419,30 @@ def _match_default_keys(default: Any, dumped: Any, value: Any) -> Any:
     validate_by_alias = _validate_by_alias_enabled(config)
     updates: dict[str, Any] = {}
     consumed: set[str] = set()
+    keep: set[str] = set()
     for field_name, field_info in _get_model_fields(type(default)).items():
         names, path_only = _get_alias_names(field_name, field_info, validate_by_alias=validate_by_alias)
-        if path_only:
-            # The first segment belongs to the input path, not to the field itself.
-            continue
-        key = names[0]
         choices: Sequence[str | AliasPath] = names
         if validate_by_alias and isinstance(field_info.validation_alias, AliasChoices):
             choices = field_info.validation_alias.choices
+        elif validate_by_alias and isinstance(field_info.validation_alias, AliasPath):
+            choices = (field_info.validation_alias,)
         if _validate_by_name_enabled(config):
             choices = (*choices, field_name)
         incoming = _find_update(value, choices)
-        if incoming is not None and key in dumped:
-            source_key, item = incoming
-            updates[key] = _match_default_keys(getattr(default, field_name, None), dumped[key], item)
-            consumed.add(source_key)
+        if incoming is None:
+            continue
+        source_key, item = incoming
+        key = names[0]
+        if path_only or key not in dumped:
+            # Pydantic still needs the original input for this field, even if a sibling
+            # has already read another value from the same path root.
+            keep.add(source_key)
+            continue
+        updates[key] = _match_default_keys(getattr(default, field_name, None), dumped[key], item)
+        consumed.add(source_key)
     # Preserve unmatched inputs, including extras, for normal pydantic validation.
-    return {key: item for key, item in value.items() if key not in consumed} | updates
+    return {key: item for key, item in value.items() if key not in consumed or key in keep} | updates
 
 
 class DefaultSettingsSource(PydanticBaseSettingsSource):

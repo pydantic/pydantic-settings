@@ -1435,6 +1435,21 @@ def test_nested_model_default_partial_update_mixed_alias_choices():
     assert Settings(db={'legacy': '9000', 'host': 'db'}).db.port == 8181
 
 
+def test_nested_model_default_partial_update_shared_path():
+    class Database(BaseModel):
+        model_config = ConfigDict(extra='forbid')
+        port: int = Field(80, validation_alias=AliasChoices('PORT', AliasPath('legacy', 'port')))
+        host: str = Field('localhost', validation_alias=AliasPath('legacy', 'host'))
+
+    class Settings(BaseSettings, nested_model_default_partial_update=True):
+        db: Database = Database(PORT=8181)
+
+    data = {'legacy': {'port': 8080, 'host': 'remote'}}
+    assert Settings(db=data).db == Database.model_validate(data)
+    assert Settings(db={'legacy': {'port': 8080}}).db == Database(PORT=8080)
+    assert data == {'legacy': {'port': 8080, 'host': 'remote'}}
+
+
 def test_nested_model_default_partial_update_shared_alias():
     class Options(BaseModel):
         retries: int = 0
