@@ -1392,6 +1392,25 @@ def test_nested_model_default_partial_update_keeps_aliased_subfields(env):
     assert Settings().db.model_dump() == {**expected, 'host': 'env', 'deep': {'retries': 3, 'timeout': 9}}
 
 
+@pytest.mark.parametrize('key', ['deep', 'alternate'])
+def test_nested_model_default_partial_update_under_another_key(key):
+    class Deep(BaseModel):
+        retries: int = 0
+        timeout: int = 0
+        enabled: bool = True
+
+    class Database(BaseModel):
+        model_config = ConfigDict(validate_by_name=True)
+        deep: Deep = Field(validation_alias=AliasChoices('DEEP', 'alternate'))
+
+    class Settings(BaseSettings, nested_model_default_partial_update=True):
+        db: Database = Database(DEEP=Deep(retries=3))
+
+    result = Settings(db={key: {'timeout': 1}})
+    assert result.db.deep == Deep(retries=3, timeout=1)
+    assert result.db.deep.model_fields_set == {'retries', 'timeout'}
+
+
 def test_nested_model_default_partial_update_keeps_subfields_validated_by_name(env):
     class Database(BaseModel):
         model_config = ConfigDict(validate_by_alias=False, validate_by_name=True)

@@ -379,25 +379,23 @@ def _key_by_validation_alias(default: Any, dumped: Any) -> Any:
     return result
 
 
-def _drop_fields_given_under_other_keys(default: Any, dumped: Any, value: Any) -> Any:
-    """Drop the fields of `dumped`, the re-keyed dump of `default`, that `value` gives under another key.
+def _match_default_keys(default: Any, dumped: Any, value: Any) -> Any:
+    """Use the incoming validation key so partial updates merge into the matching default.
 
-    `value` is merged over the dump, so a field given under another alias, or by name, would reach pydantic
-    under two keys and the default's key could win.
+    A nested update can use a secondary alias or the field name. Leaving the default under the first
+    alias would give it priority, while dropping it would lose the other fields of a nested model.
     """
     if not isinstance(dumped, dict) or not isinstance(value, dict):
         return dumped
     if isinstance(default, dict):
         return {
-            key: _drop_fields_given_under_other_keys(default.get(key), sub, value[key]) if key in value else sub
+            key: _match_default_keys(default.get(key), sub, value[key]) if key in value else sub
             for key, sub in dumped.items()
         }
     if not _is_model_or_dataclass(type(default)):
         # A stdlib dataclass has no aliases, but the pydantic dataclasses inside it can
         return {
-            key: _drop_fields_given_under_other_keys(getattr(default, key, None), sub, value[key])
-            if key in value
-            else sub
+            key: _match_default_keys(getattr(default, key, None), sub, value[key]) if key in value else sub
             for key, sub in dumped.items()
         }
     config = _get_model_config(type(default))
@@ -410,13 +408,9 @@ def _drop_fields_given_under_other_keys(default: Any, dumped: Any, value: Any) -
             validate_by_alias=_validate_by_alias_enabled(config),
         )
         key = field_name if is_alias_path_only else names[0]
-        if any(name in value for name in names if name != key):
-            # `pop` because a field with `exclude=True` is not in the dump
-            result.pop(key, None)
-        elif key in value and key in result:
-            result[key] = _drop_fields_given_under_other_keys(
-                getattr(default, field_name, None), result[key], value[key]
-            )
+        incoming = next((name for name in names if name in value), None)
+        if incoming is not None and key in result:
+            result[incoming] = _match_default_keys(getattr(default, field_name, None), result.pop(key), value[incoming])
     return result
 
 
@@ -497,7 +491,7 @@ class DefaultSettingsSource(PydanticBaseSettingsSource):
             if any(value[key] != default_tag for keys, default_tag in discriminators for key in keys if key in value):
                 del defaults[alias]
         for alias in defaults.keys() & self.current_state.keys():
-            defaults[alias] = _drop_fields_given_under_other_keys(
+            defaults[alias] = _match_default_keys(
                 self._alias_defaults[alias], defaults[alias], self.current_state[alias]
             )
         return defaults
