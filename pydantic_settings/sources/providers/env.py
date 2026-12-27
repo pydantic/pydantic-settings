@@ -203,9 +203,16 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
         dict value and any list item that is not a JSON number (e.g. `.5` or `007`) as a string.
         """
 
+        # Reuse each item schema only for this decoded value. Key by identity because
+        # Annotated metadata can be unhashable and equal unions can differ in order.
+        adapters: dict[int, TypeAdapter[Any]] = {}
+
         def lax_validate(annotation: Any, value: str) -> Any:
+            key = id(annotation)
             try:
-                return EnvSettingsSource._type_adapter(annotation).validate_python(value)
+                if key not in adapters:
+                    adapters[key] = EnvSettingsSource._type_adapter(annotation)
+                return adapters[key].validate_python(value)
             except ValidationError:
                 return value
 
