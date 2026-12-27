@@ -176,7 +176,17 @@ def _collect_sub_models(type_: Any, sub_models: list[type[BaseModel]]) -> None:
             _collect_sub_models(arg, sub_models)
 
 
-def _env_style_dict_item(key: str, value: Any) -> str:
+def _dict_values_accept_strings(annotation: Any) -> bool:
+    """Check whether a mapping can keep a bare CLI value as a string instead of coercing it back."""
+    for member in _get_union_members(annotation):
+        if _lenient_issubclass(get_origin(member) or member, Mapping):
+            args = get_args(member)
+            if not args or any(t in (Any, object, str) for t in _get_union_members(args[-1])):
+                return True
+    return False
+
+
+def _env_style_dict_item(key: str, value: Any, preserve_types: bool) -> str:
     """Format one dict item for `dict_style='env'`, as `key=value` when the CLI parser reads it back unchanged.
 
     The parser splits items on commas and quotes, splits each item at its first `=` and strips surrounding whitespace,
@@ -185,7 +195,7 @@ def _env_style_dict_item(key: str, value: Any) -> str:
     """
     item = f'{key}={value}'
     if (
-        isinstance(value, (str, int, float))
+        (isinstance(value, str) or (not preserve_types and isinstance(value, (int, float))))
         and not any(char in item for char in ',"')
         and '=' not in key
         and item == item.strip()
@@ -1872,12 +1882,13 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
 
     def _coerce_value_styles(
         self,
+        arg: _CliArg,
         model_default: Any,
         value: str | list[Any] | dict[str, Any],
         list_style: Literal['json', 'argparse', 'lazy'] = 'json',
         dict_style: Literal['json', 'env'] = 'json',
-        is_no_decode: bool = False,
     ) -> list[str | list[Any] | dict[str, Any]]:
+        is_no_decode = arg.is_no_decode
         values = [value]
         if isinstance(value, str):
             if not is_no_decode and isinstance(model_default, (list, dict)) and not model_default:
@@ -1894,7 +1905,10 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                 elif list_style == 'argparse':
                     values = [f'{v}' for v in list_values]
             elif isinstance(model_default, dict) and dict_style == 'env':
-                values = [_env_style_dict_item(k, v) for k, v in json.loads(value).items()]
+                # key=value always parses as a string. Keep numbers and booleans in JSON when that
+                # string would itself be a valid value for the mapping.
+                preserve_types = not is_no_decode and _dict_values_accept_strings(arg.field_info.annotation)
+                values = [_env_style_dict_item(k, v, preserve_types) for k, v in json.loads(value).items()]
         return values
 
     def _is_plain_list_item(self, item: Any) -> bool:
@@ -2020,9 +2034,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                 flag_chars += 'no-'
 
             for index, coerced_value in enumerate(
-                self._coerce_value_styles(
-                    model_default, value, list_style=list_style, dict_style=dict_style, is_no_decode=arg.is_no_decode
-                )
+                self._coerce_value_styles(arg, model_default, value, list_style=list_style, dict_style=dict_style)
             ):
                 if index == 0 or arg.kwargs.get('nargs') not in ('*', '+'):
                     optional_args += self._serialize_optional_arg(arg, f'{flag_chars}{arg_name}', coerced_value)
