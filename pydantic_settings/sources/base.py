@@ -668,9 +668,15 @@ class PydanticBaseEnvSettingsSource(PydanticBaseSettingsSource):
                 )
                 and isinstance(value, dict)
             ):
-                values[field_key] = self._replace_field_names_case_insensitively(sub_model_field, value)
+                normalized_value: Any = self._replace_field_names_case_insensitively(sub_model_field, value)
             else:
-                values[field_key] = value
+                normalized_value = value
+
+            existing = values.get(field_key)
+            if isinstance(existing, dict) and isinstance(normalized_value, dict):
+                values[field_key] = deep_update(existing, normalized_value)
+            else:
+                values[field_key] = normalized_value
 
         return values
 
