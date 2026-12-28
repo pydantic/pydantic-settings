@@ -822,10 +822,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
     @classmethod
     def _format_cli_list_number(cls, item: str, unquoted_item: str, annotation: Any, index: int) -> str:
         item_ann = cls._extract_list_item_annotation(annotation, index)
-        try:
-            num_val = json.loads(unquoted_item)
-        except Exception:
-            return item
+        num_val = json.loads(unquoted_item)
 
         def _try_validate(candidate: Any) -> tuple[bool, Any]:
             try:
@@ -850,10 +847,8 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             return f'"{unquoted_item}"'
         if num_ok and not str_ok:
             return unquoted_item
-        if num_ok and str_ok:
-            if type(num_res) is type(str_res) and not isinstance(str_res, (str, bytes)):
-                return unquoted_item
-            return item
+        if num_ok and str_ok and type(num_res) is type(str_res) and not isinstance(str_res, (str, bytes)):
+            return unquoted_item
         return item
 
     def _merged_list_to_str(self, merged_list: list[str], field_name: str) -> str:
