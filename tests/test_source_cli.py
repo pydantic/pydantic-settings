@@ -6863,3 +6863,18 @@ def test_cli_allow_leading_dash_custom_prefix_positionals(prefix, case_sensitive
     assert result.flag == ('--' if literal else 'default')
     assert result.left == flag
     assert result.right == value
+
+
+def test_cli_allow_leading_dash_variadic_value_matching_subcommand():
+    class Sub(BaseSettings):
+        value: str = ''
+
+    class Root(BaseSettings, case_sensitive=True):
+        values: CliVariadicArg[list[str]] = Field(default_factory=list)
+        flag: CliAllowLeadingDash[str] = '--root'
+        sub: CliSubCommand[Sub]
+
+    root = CliApp.run(Root, cli_args=['--values', 'alpha', 'sub', 'beta', '--flag', '-bar'])
+    assert root.values == ['alpha', 'sub', 'beta']
+    assert root.flag == '-bar'
+    assert root.sub is None
