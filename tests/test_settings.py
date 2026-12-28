@@ -7007,6 +7007,57 @@ def test_get_env_var_names_nested_under_each_alias_of_the_field(env):
     assert Settings().sub_model.host == 'from env'
 
 
+@pytest.mark.parametrize(
+    'env_prefix_target,expected',
+    [
+        ('variable', [(('sub_model',), ('PAYLOAD', 'APP_SUB_MODEL')), (('sub_model', 'v1'), ('APP_SUB_MODEL__V1',))]),
+        ('all', [(('sub_model',), ('APP_PAYLOAD', 'APP_SUB_MODEL')), (('sub_model', 'v1'), ('APP_SUB_MODEL__V1',))]),
+    ],
+)
+def test_get_env_var_names_not_under_an_alias_path_head(env, env_prefix_target, expected):
+    class SubModel(BaseModel):
+        v1: str = 'default'
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(
+            env_prefix='APP_',
+            env_prefix_target=env_prefix_target,
+            env_nested_delimiter='__',
+            validate_by_name=True,
+            validate_by_alias=True,
+        )
+
+        sub_model: SubModel = Field(default=SubModel(), validation_alias=AliasPath('payload', 0))
+
+    names = EnvSettingsSource(Settings).get_env_var_names()
+
+    assert [(entry.path, entry.env_var_names) for entry in names] == expected
+
+    # The head is read whole and the path followed in the decoded value.
+    env.set(expected[0][1][0], '[{"v1": "from env"}]')
+    assert Settings().sub_model.v1 == 'from env'
+
+
+def test_get_env_var_names_not_under_a_nested_alias_path_head():
+    class SubSubModel(BaseModel):
+        v1: str = 'default'
+
+    class SubModel(BaseModel):
+        sub_sub_model: SubSubModel = Field(default=SubSubModel(), validation_alias=AliasPath('payload', 0))
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__')
+
+        sub_model: SubModel = SubModel()
+
+    names = EnvSettingsSource(Settings).get_env_var_names()
+
+    assert [(entry.path, entry.env_var_names) for entry in names] == [
+        (('sub_model',), ('SUB_MODEL',)),
+        (('sub_model', 'sub_sub_model'), ('SUB_MODEL__PAYLOAD',)),
+    ]
+
+
 def test_get_env_var_names_union_of_models():
     class Cat(BaseModel):
         name: str = 'cat'

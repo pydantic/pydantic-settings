@@ -619,6 +619,7 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
         - down to the depth `env_nested_max_split` allows
         - for a nested field, only the names the delimiter splits back into its path: one whose name or alias holds
           the delimiter is listed without them, unless `env_nested_max_split` stops the split before it
+        - not the fields of a nested model under a name taken from an `AliasPath` of several steps
         - a model nested in itself once
         - not the fields of the models held by a `dict` or a `list`
 
@@ -666,7 +667,14 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
                     for nested_model in self._get_nested_models(field)
                     if nested_model not in nested_model_path
                 )
-                nested_env_prefixes = self._env_prefixes_under(env_var_names)
+                # Under the head of a multi-part `AliasPath`, the path is followed in the decoded value, not in names.
+                nested_env_prefixes = self._env_prefixes_under(
+                    tuple(
+                        env_name
+                        for env_name in env_var_names
+                        if not self._is_alias_path_head_env_var(env_name, field, env_prefixes)
+                    )
+                )
                 if nested_models and nested_env_prefixes:
                     nested_roots = roots or tuple(
                         (self._apply_case_sensitive(env_prefix), field) for env_prefix, _ in nested_env_prefixes
@@ -674,6 +682,17 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
                     yield from self._iter_env_var_names(
                         nested_models, field_path, nested_env_prefixes, nested_model_path, nested_roots
                     )
+
+    def _is_alias_path_head_env_var(
+        self, env_name: str, field: FieldInfo, env_prefixes: tuple[tuple[str, bool], ...]
+    ) -> bool:
+        """Whether the env var name of a field comes from the head of a multi-part `AliasPath`, prefixed or not."""
+        env_name = self._apply_case_sensitive(env_name)
+        return any(
+            self._matches_alias_path_head(field, env_name.removeprefix(prefix))
+            for env_prefix, _ in env_prefixes
+            for prefix in (self._apply_case_sensitive(env_prefix), '')
+        )
 
     def _is_nested_env_var_read(
         self, env_name: str, field: FieldInfo, roots: tuple[tuple[str, FieldInfo], ...]

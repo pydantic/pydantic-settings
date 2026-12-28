@@ -612,6 +612,7 @@ What is listed:
 - down to the depth `env_nested_max_split` allows
 - for a nested field, only the names the delimiter splits back into its path: a field whose name or alias holds
   the delimiter is listed without them, unless `env_nested_max_split` stops the split before it
+- not the fields of a nested model under a name taken from an `AliasPath` of several steps
 - a model nested in itself once
 - not the fields of the models held by a `dict` or a `list`
 
