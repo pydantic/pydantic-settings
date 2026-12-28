@@ -6985,6 +6985,28 @@ def test_get_env_var_names_nested_alias_holding_the_delimiter(env):
     assert Settings().sub_model.token == 'from env'
 
 
+def test_get_env_var_names_nested_under_each_alias_of_the_field(env):
+    class SubModel(BaseModel):
+        api_key: str = 'default'
+        host: str = 'default'
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='_')
+
+        sub_model: SubModel = Field(default=SubModel(), validation_alias=AliasChoices('first', 'second'))
+
+    names = EnvSettingsSource(Settings).get_env_var_names()
+
+    assert [(entry.path, entry.env_var_names) for entry in names] == [
+        (('sub_model',), ('FIRST', 'SECOND')),
+        (('sub_model', 'api_key'), ()),
+        (('sub_model', 'host'), ('FIRST_HOST', 'SECOND_HOST')),
+    ]
+
+    env.set('SECOND_HOST', 'from env')
+    assert Settings().sub_model.host == 'from env'
+
+
 def test_get_env_var_names_union_of_models():
     class Cat(BaseModel):
         name: str = 'cat'
