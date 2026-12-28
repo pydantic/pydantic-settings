@@ -7058,6 +7058,52 @@ def test_get_env_var_names_not_under_a_nested_alias_path_head():
     ]
 
 
+@pytest.mark.parametrize(
+    'env_prefix_target,expected',
+    [
+        ('alias', [(('sub_model',), ('SUB_MODEL',)), (('sub_model', 'v1'), ('SUB_MODEL__V1_ALIAS',))]),
+        ('all', [(('sub_model',), ('APP_SUB_MODEL',)), (('sub_model', 'v1'), ('APP_SUB_MODEL__V1_ALIAS',))]),
+    ],
+)
+def test_get_env_var_names_nested_alias_with_a_prefixed_alias_target(env, env_prefix_target, expected):
+    class SubModel(BaseModel):
+        v1: str = Field(default='default', validation_alias='V1_ALIAS')
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(
+            env_prefix='APP_', env_prefix_target=env_prefix_target, env_nested_delimiter='__'
+        )
+
+        sub_model: SubModel = SubModel()
+
+    names = EnvSettingsSource(Settings).get_env_var_names()
+
+    assert [(entry.path, entry.env_var_names) for entry in names] == expected
+
+    env.set(expected[1][1][0], 'from env')
+    assert Settings().sub_model.v1 == 'from env'
+
+
+def test_get_env_var_names_under_the_name_of_a_disabled_alias_path(env):
+    class SubModel(BaseModel):
+        v1: str = 'default'
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__', validate_by_name=True, validate_by_alias=False)
+
+        sub_model: SubModel = Field(default=SubModel(), validation_alias=AliasPath('sub_model', 0))
+
+    names = EnvSettingsSource(Settings).get_env_var_names()
+
+    assert [(entry.path, entry.env_var_names) for entry in names] == [
+        (('sub_model',), ('SUB_MODEL',)),
+        (('sub_model', 'v1'), ('SUB_MODEL__V1',)),
+    ]
+
+    env.set('SUB_MODEL__V1', 'from env')
+    assert Settings().sub_model.v1 == 'from env'
+
+
 def test_get_env_var_names_union_of_models():
     class Cat(BaseModel):
         name: str = 'cat'
