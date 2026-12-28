@@ -6786,3 +6786,80 @@ def test_cli_allow_leading_dash_case_sensitive_and_subcommand():
     assert root_collision.name == 'sub'
     assert root_collision.flag == '-bar'
     assert root_collision.sub is None
+
+
+@pytest.mark.parametrize('case_sensitive', [False, True])
+@pytest.mark.parametrize(
+    'args',
+    [
+        ['--flag', '--'],
+        ['--flag', '--', '-fmisparsed'],
+        ['-f', '--', '--flag=other'],
+        ['--extra', '--', '--extra=other'],
+    ],
+)
+def test_cli_allow_leading_dash_end_of_options(case_sensitive, args, capsys):
+    class Dash(BaseSettings, cli_parse_args=True, cli_shortcuts={'flag': 'f'}, case_sensitive=case_sensitive):
+        flag: CliAllowLeadingDash[str] = '--features'
+        extra: CliAllowLeadingDash[list[str]] = []
+
+    with pytest.raises(SystemExit):
+        CliApp.run(Dash, cli_args=args)
+    assert 'expected one argument' in capsys.readouterr().err
+
+
+@requires_literal_double_dash_value
+@pytest.mark.parametrize('case_sensitive', [False, True])
+def test_cli_allow_leading_dash_literal_terminator_and_positional(case_sensitive):
+    class Dash(BaseSettings, cli_parse_args=True, cli_shortcuts={'flag': 'f'}, case_sensitive=case_sensitive):
+        flag: CliAllowLeadingDash[str] = '--features'
+        path: CliPositionalArg[str]
+
+    settings = CliApp.run(Dash, cli_args=['--flag=--', '--', '-file'])
+    assert settings.flag == '--'
+    assert settings.path == '-file'
+
+
+@pytest.mark.parametrize('prefix', ['+', '/'])
+@pytest.mark.parametrize('case_sensitive', [False, True])
+def test_cli_allow_leading_dash_custom_prefix(prefix, case_sensitive):
+    class Dash(
+        BaseSettings,
+        cli_parse_args=True,
+        cli_flag_prefix_char=prefix,
+        case_sensitive=case_sensitive,
+        cli_shortcuts={'flag': 'f'},
+    ):
+        flag: CliAllowLeadingDash[str] = 'default'
+        opt: CliAllowLeadingDash[str] | None = None
+        extra: CliAllowLeadingDash[list[str]] = []
+
+    flag = prefix * 2
+    doubled = prefix * 2
+    assert CliApp.run(Dash, cli_args=[flag + 'flag', doubled]).flag == doubled
+    assert CliApp.run(Dash, cli_args=[prefix + 'f', doubled]).flag == doubled
+    assert CliApp.run(Dash, cli_args=[flag + 'opt', doubled]).opt == doubled
+    assert CliApp.run(Dash, cli_args=[flag + 'extra', doubled, flag + 'extra', prefix + 'tail']).extra == [
+        doubled,
+        prefix + 'tail',
+    ]
+    with pytest.raises(SystemExit):
+        CliApp.run(Dash, cli_args=[flag + 'flag', '--'])
+
+
+@pytest.mark.parametrize('prefix', ['-', '+', '/'])
+@pytest.mark.parametrize('case_sensitive', [False, True])
+@pytest.mark.parametrize('literal', [False, pytest.param(True, marks=requires_literal_double_dash_value)])
+def test_cli_allow_leading_dash_custom_prefix_positionals(prefix, case_sensitive, literal):
+    class Dash(BaseSettings, cli_flag_prefix_char=prefix, case_sensitive=case_sensitive, cli_parse_args=True):
+        flag: CliAllowLeadingDash[str] = 'default'
+        left: CliPositionalArg[str]
+        right: CliPositionalArg[str]
+
+    flag = prefix * 2 + 'flag'
+    value = prefix + 'VALUE'
+    args = [flag + '=--'] if literal else []
+    result = CliApp.run(Dash, cli_args=[*args, '--', flag, value])
+    assert result.flag == ('--' if literal else 'default')
+    assert result.left == flag
+    assert result.right == value

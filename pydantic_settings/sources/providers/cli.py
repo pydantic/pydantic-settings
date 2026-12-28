@@ -1086,7 +1086,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         index = 0
         while index < len(args):
             arg = args[index]
-            if arg == prefix * 2:
+            if arg == '--':
                 return bound + args[index:]
             lookup = arg if self.case_sensitive else arg.lower()
             action = option_actions.get(lookup)
@@ -1094,6 +1094,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                 if (
                     action in self._cli_allow_leading_dash_actions
                     and index + 1 < len(args)
+                    and args[index + 1] != '--'
                     and args[index + 1].startswith(prefix)
                 ):
                     next_arg = args[index + 1]
