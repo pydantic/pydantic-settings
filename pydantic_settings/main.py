@@ -7,16 +7,18 @@ import threading
 import warnings
 from argparse import Namespace
 from collections.abc import Mapping
+from functools import partial
 from types import SimpleNamespace
 from typing import Any, ClassVar, Literal, Self, TextIO, TypeVar, cast
 from weakref import WeakKeyDictionary
 
-from pydantic import AliasChoices, AliasPath, ConfigDict
+from pydantic import AliasChoices, AliasPath, ConfigDict, GetCoreSchemaHandler
 from pydantic._internal._config import config_keys
 from pydantic._internal._utils import is_model_class
 from pydantic.dataclasses import is_pydantic_dataclass
 from pydantic.fields import FieldInfo
 from pydantic.main import BaseModel
+from pydantic_core import CoreSchema, core_schema
 
 from .exceptions import SettingsError
 from .sources import (
@@ -51,7 +53,16 @@ from .sources.utils import (
     _validate_by_name_enabled,
     _warn_if_field_info_incomplete,
 )
-from .utils import _debug_logging_enabled, deep_update, logger
+from .utils import (
+    _debug_logging_enabled,
+    _get_validation_options,
+    _settings_json_schema,
+    _use_validation_call,
+    _validate_settings_field,
+    _ValidationCall,
+    deep_update,
+    logger,
+)
 
 T = TypeVar('T')
 
@@ -290,7 +301,34 @@ class BaseSettings(BaseModel):
             )
         )
 
-        super().__init__(**__pydantic_self__.__class__._settings_build_values(sources, init_kwargs))
+        values = __pydantic_self__.__class__._settings_build_values(sources, init_kwargs)
+        options = _get_validation_options(__pydantic_self__.__class__)
+        with _use_validation_call(_ValidationCall(options, in_init=__pydantic_self__.__class__)):
+            if options:
+                __pydantic_self__.__pydantic_validator__.validate_python(
+                    values, self_instance=__pydantic_self__, **options
+                )
+            else:
+                super().__init__(**values)
+
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source: Any, handler: GetCoreSchemaHandler, /) -> CoreSchema:
+        schema = handler(source)
+        if schema['type'] != 'model':
+            return schema
+        ref = schema['ref']
+        return core_schema.with_info_wrap_validator_function(
+            partial(_validate_settings_field, cls),
+            cast(CoreSchema, {key: value for key, value in schema.items() if key != 'ref'}),
+            ref=ref,
+            metadata={'pydantic_js_functions': [partial(_settings_json_schema, ref)]},
+        )
+
+    @classmethod
+    def model_validate(cls, obj: Any, *, strict: bool | None = None, context: Any | None = None, **kwargs: Any) -> Self:
+        options = {key: value for key, value in (('strict', strict), ('context', context)) if value is not None}
+        with _use_validation_call(_ValidationCall(options, target=cls)):
+            return super().model_validate(obj, strict=strict, context=context, **kwargs)
 
     @classmethod
     def settings_cached(cls) -> Self:
