@@ -7104,6 +7104,31 @@ def test_get_env_var_names_under_the_name_of_a_disabled_alias_path(env):
     assert Settings().sub_model.v1 == 'from env'
 
 
+def test_get_env_var_names_keeps_a_name_upper_casing_does_not_lead_back_to(env):
+    class SubModel(BaseModel):
+        straße: str = 'default'
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__')
+
+        straße: str = 'default'
+        sub_model: SubModel = SubModel()
+
+    names = EnvSettingsSource(Settings).get_env_var_names()
+
+    assert [(entry.path, entry.env_var_names) for entry in names] == [
+        (('straße',), ('straße',)),
+        (('sub_model',), ('SUB_MODEL',)),
+        (('sub_model', 'straße'), ('sub_model__straße',)),
+    ]
+
+    env.set('straße', 'from env')
+    env.set('sub_model__straße', 'from env')
+    settings = Settings()
+    assert settings.straße == 'from env'
+    assert settings.sub_model.straße == 'from env'
+
+
 def test_get_env_var_names_union_of_models():
     class Cat(BaseModel):
         name: str = 'cat'

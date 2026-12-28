@@ -754,7 +754,7 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
             model_config: The config of the model owning the field.
 
         Returns:
-            The names, upper-cased unless the source is case-sensitive.
+            The names, upper-cased unless the source is case-sensitive, or lower-casing the result gives another name.
         """
         env_var_names: list[str] = []
         env_settings_source = copy.copy(self)
@@ -766,7 +766,10 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
             for _, env_name, _ in env_settings_source._extract_field_info(field, field_name, model_config):
                 if force_env_prefix:
                     env_name = f'{normalized_env_prefix}{env_name}'
-                display_env_name = env_name if self.case_sensitive else env_name.upper()
+                # The reader lower-cases the names: an upper-cased one is listed only when that leads back to it.
+                display_env_name = env_name.upper()
+                if self.case_sensitive or display_env_name.lower() != env_name:
+                    display_env_name = env_name
                 if display_env_name and display_env_name not in env_var_names:
                     env_var_names.append(display_env_name)
 

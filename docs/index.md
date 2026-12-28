@@ -616,7 +616,8 @@ What is listed:
 - a model nested in itself once
 - not the fields of the models held by a `dict` or a `list`
 
-The names are upper-cased unless `case_sensitive` is set.
+The names are upper-cased unless `case_sensitive` is set. A name that upper-casing would not lead back to, such as
+`straße`, is left as it is read.
 
 ## Parsing environment variable values
 
