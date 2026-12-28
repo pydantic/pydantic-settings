@@ -7104,7 +7104,7 @@ def test_get_env_var_names_under_the_name_of_a_disabled_alias_path(env):
     assert Settings().sub_model.v1 == 'from env'
 
 
-def test_get_env_var_names_keeps_a_name_upper_casing_does_not_lead_back_to(env):
+def test_get_env_var_names_keeps_a_name_upper_casing_does_not_lead_back_to():
     class SubModel(BaseModel):
         straße: str = 'default'
 
@@ -7122,8 +7122,22 @@ def test_get_env_var_names_keeps_a_name_upper_casing_does_not_lead_back_to(env):
         (('sub_model', 'straße'), ('sub_model__straße',)),
     ]
 
-    env.set('straße', 'from env')
-    env.set('sub_model__straße', 'from env')
+
+@pytest.mark.skipif(sys.platform.startswith('win'), reason='windows upper-cases the names, which loses such a name')
+def test_get_env_var_names_reads_a_name_upper_casing_does_not_lead_back_to(env):
+    class SubModel(BaseModel):
+        straße: str = 'default'
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__')
+
+        straße: str = 'default'
+        sub_model: SubModel = SubModel()
+
+    for entry in EnvSettingsSource(Settings).get_env_var_names():
+        if entry.path != ('sub_model',):
+            env.set(entry.env_var_names[0], 'from env')
+
     settings = Settings()
     assert settings.straße == 'from env'
     assert settings.sub_model.straße == 'from env'
