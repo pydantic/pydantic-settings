@@ -6920,6 +6920,71 @@ def test_get_env_var_names_nested_alias_starting_with_the_field_name(env):
     assert Settings().sub_model.v1 == 'from env'
 
 
+@pytest.mark.parametrize(
+    'env_nested_max_split,expected',
+    [
+        (
+            None,
+            [
+                (('sub_model',), ('SUB_MODEL',)),
+                (('sub_model', 'api_key'), ()),
+                (('sub_model', 'host'), ('SUB_MODEL_HOST',)),
+            ],
+        ),
+        (
+            1,
+            [
+                (('sub_model',), ('SUB_MODEL',)),
+                (('sub_model', 'api_key'), ('SUB_MODEL_API_KEY',)),
+                (('sub_model', 'host'), ('SUB_MODEL_HOST',)),
+            ],
+        ),
+    ],
+)
+def test_get_env_var_names_nested_name_holding_the_delimiter(env, env_nested_max_split, expected):
+    class SubModel(BaseModel):
+        api_key: str = 'default'
+        host: str = 'default'
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='_', env_nested_max_split=env_nested_max_split)
+
+        sub_model: SubModel = SubModel()
+
+    names = EnvSettingsSource(Settings).get_env_var_names()
+
+    assert [(entry.path, entry.env_var_names) for entry in names] == expected
+
+    # A name is listed when it is read, and only then.
+    env.set('SUB_MODEL_API_KEY', 'from env')
+    env.set('SUB_MODEL_HOST', 'from env')
+    settings = Settings()
+    assert settings.sub_model.host == 'from env'
+    assert settings.sub_model.api_key == ('from env' if env_nested_max_split else 'default')
+
+
+def test_get_env_var_names_nested_alias_holding_the_delimiter(env):
+    class SubModel(BaseModel):
+        token: str = Field(default='default', validation_alias=AliasChoices('api__token', 'token'))
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__')
+
+        sub_model: SubModel = SubModel()
+
+    names = EnvSettingsSource(Settings).get_env_var_names()
+
+    assert [(entry.path, entry.env_var_names) for entry in names] == [
+        (('sub_model',), ('SUB_MODEL',)),
+        (('sub_model', 'token'), ('SUB_MODEL__TOKEN',)),
+    ]
+
+    env.set('SUB_MODEL__API__TOKEN', 'not read')
+    assert Settings().sub_model.token == 'default'
+    env.set('SUB_MODEL__TOKEN', 'from env')
+    assert Settings().sub_model.token == 'from env'
+
+
 def test_get_env_var_names_union_of_models():
     class Cat(BaseModel):
         name: str = 'cat'

@@ -617,6 +617,8 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
 
         - the fields of a nested model, after the field holding it, when `env_nested_delimiter` is set
         - down to the depth `env_nested_max_split` allows
+        - for a nested field, only the names the delimiter splits back into its path: one whose name or alias holds
+          the delimiter is listed without them, unless `env_nested_max_split` stops the split before it
         - a model nested in itself once
         - not the fields of the models held by a `dict` or a `list`
 
@@ -628,7 +630,7 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
             - the field itself
         """
         root_env_prefixes = ((self.env_prefix, False),)
-        return list(self._iter_env_var_names((self.settings_cls,), (), root_env_prefixes, frozenset()))
+        return list(self._iter_env_var_names((self.settings_cls,), (), root_env_prefixes, frozenset(), ()))
 
     def _iter_env_var_names(
         self,
@@ -636,7 +638,9 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
         path: tuple[str, ...],
         env_prefixes: tuple[tuple[str, bool], ...],
         model_path: frozenset[type[Any]],
+        roots: tuple[tuple[str, FieldInfo], ...],
     ) -> Iterator[FieldEnvVarNames]:
+        # `roots`: under a field of the settings class, each of its env var names followed by the delimiter, and it.
         # The members of a union share their env var names: as in `next_field`, the first one having a field wins.
         listed_field_names: set[str] = set()
         for model in models:
@@ -647,6 +651,10 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
                     continue
                 listed_field_names.add(field_name)
                 env_var_names = self._resolve_field_env_var_names(field_name, field, env_prefixes, model_config)
+                if roots:
+                    env_var_names = tuple(
+                        env_name for env_name in env_var_names if self._is_nested_env_var_read(env_name, field, roots)
+                    )
                 field_path = (*path, field_name)
                 yield FieldEnvVarNames(field_path, env_var_names, field)
 
@@ -660,9 +668,33 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
                 )
                 nested_env_prefixes = self._env_prefixes_under(env_var_names)
                 if nested_models and nested_env_prefixes:
-                    yield from self._iter_env_var_names(
-                        nested_models, field_path, nested_env_prefixes, nested_model_path
+                    nested_roots = roots or tuple(
+                        (self._apply_case_sensitive(env_prefix), field) for env_prefix, _ in nested_env_prefixes
                     )
+                    yield from self._iter_env_var_names(
+                        nested_models, field_path, nested_env_prefixes, nested_model_path, nested_roots
+                    )
+
+    def _is_nested_env_var_read(
+        self, env_name: str, field: FieldInfo, roots: tuple[tuple[str, FieldInfo], ...]
+    ) -> bool:
+        """
+        Whether `explode_env_vars` leads the env var name of a nested field to that field.
+
+        It splits what follows the name of the field of the settings class at each delimiter, so a name or an alias
+        holding the delimiter is read as a path of its own.
+        """
+        assert self.env_nested_delimiter is not None  # `roots` are only built when it is set
+        env_name = self._apply_case_sensitive(env_name)
+        for root_prefix, root_field in roots:
+            if not env_name.startswith(root_prefix):
+                continue
+            target: FieldInfo | Any | None = root_field
+            for key in env_name[len(root_prefix) :].split(self.env_nested_delimiter, self.maxsplit):
+                target = self.next_field(target, key, self.case_sensitive)
+            if target is field:
+                return True
+        return False
 
     def _get_nested_models(self, field: FieldInfo) -> tuple[type[Any], ...]:
         """The models whose fields are read under `field` with `env_nested_delimiter`, a union's members included."""
