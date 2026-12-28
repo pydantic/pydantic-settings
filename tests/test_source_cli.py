@@ -11,7 +11,7 @@ from collections.abc import MutableMapping, MutableSequence
 from copy import deepcopy
 from datetime import date, timedelta
 from decimal import Decimal
-from enum import Enum, IntEnum
+from enum import Enum, IntEnum, StrEnum
 from pathlib import Path, PureWindowsPath
 from string import ascii_letters
 from typing import (  # noqa: UP035
@@ -1927,6 +1927,69 @@ def test_cli_list_numbers_not_written_as_json(arg_spaces):
         'inf',
         '5.',
     ]
+
+
+def test_cli_list_numeric_strings_for_non_plain_str_types():
+    class Code(StrEnum):
+        one = '1'
+        year = '2024'
+        other = 'photos'
+
+    class Year(StrEnum):
+        y2024 = '2024'
+        other = 'photos'
+
+    class LegacyYear(str, Enum):  # noqa: UP042
+        y2024 = '2024'
+        other = 'photos'
+
+    for annotation, cli_value, expected in [
+        (list[Path], '["2024", "photos"]', [Path('2024'), Path('photos')]),
+        (list[Path], '"2024"', [Path('2024')]),
+        (list[Path], '2024', [Path('2024')]),
+        (list[Path] | None, '["2024", "photos"]', [Path('2024'), Path('photos')]),
+        (set[Path], '["2024", "photos"]', {Path('2024'), Path('photos')}),
+        (tuple[Path, ...], '["2024", "photos"]', (Path('2024'), Path('photos'))),
+        (list[bytes], '["2024", "photos"]', [b'2024', b'photos']),
+        (list[bytes], '"2024"', [b'2024']),
+        (list[bytes], '2024', [b'2024']),
+        (list[Code], '["2024", "photos"]', [Code.year, Code.other]),
+        (list[Code], '"2024"', [Code.year]),
+        (list[Code], '2024', [Code.year]),
+        (list[Year], '["2024", "photos"]', [Year.y2024, Year.other]),
+        (list[Year], '"2024"', [Year.y2024]),
+        (list[Year], '2024', [Year.y2024]),
+        (list[LegacyYear], '["2024", "photos"]', [LegacyYear.y2024, LegacyYear.other]),
+        (list[LegacyYear], '"2024"', [LegacyYear.y2024]),
+        (list[Literal['2024', 'photos']], '["2024", "photos"]', ['2024', 'photos']),
+        (list[Annotated[str, Field(min_length=4)]], '["2024", "photos"]', ['2024', 'photos']),
+        (list[Path | str], '["2024", "photos"]', ['2024', 'photos']),
+        (list[str], '[2024, "photos"]', ['2024', 'photos']),
+        (list[str], '2024', ['2024']),
+        (list[int], '["2024", 2]', [2024, 2]),
+        (list[int], '"2024"', [2024]),
+        (list[float], '["1.5", 2]', [1.5, 2.0]),
+        (list[Literal[2024, 2025]], '["2024", 2025]', [2024, 2025]),
+        (list[str | int], '"2024"', ['2024']),
+        (list[int | str], '"2024"', ['2024']),
+    ]:
+
+        class Cfg(BaseSettings):
+            values: annotation  # type: ignore[valid-type]
+
+        assert CliApp.run(Cfg, cli_args=['--values', cli_value]).values == expected
+
+    class SecretCfg(BaseSettings):
+        values: list[SecretStr]
+
+    assert [
+        s.get_secret_value() for s in CliApp.run(SecretCfg, cli_args=['--values', '["2024", "photos"]']).values
+    ] == [
+        '2024',
+        'photos',
+    ]
+    assert [s.get_secret_value() for s in CliApp.run(SecretCfg, cli_args=['--values', '"2024"']).values] == ['2024']
+    assert [s.get_secret_value() for s in CliApp.run(SecretCfg, cli_args=['--values', '2024']).values] == ['2024']
 
 
 @pytest.mark.parametrize('arg_spaces', [no_add_cli_arg_spaces, add_cli_arg_spaces])

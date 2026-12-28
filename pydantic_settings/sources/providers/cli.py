@@ -116,6 +116,20 @@ def _count_option_values(action: Action | None) -> int | None:
     return None
 
 
+def _adapter_expects_str_for_number(list_adapter: Any, value: str) -> bool | None:
+    try:
+        validated = next(iter(list_adapter.validate_python([value])))
+    except Exception:
+        return None
+    if type(validated) is str:
+        return True
+    try:
+        list_adapter.validate_python([json.loads(value)])
+    except Exception:
+        return True
+    return False
+
+
 class CliMutuallyExclusiveGroup(BaseModel):
     pass
 
@@ -802,9 +816,10 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         is_use_decode: bool | None = None
         cli_arg_map = self._parser_map.get(field_name, {})
         try:
-            list_adapter: Any = TypeAdapter(cast('Any', next(iter(cli_arg_map.values())).field_info.annotation))
-            is_num_type_str = type(next(iter(list_adapter.validate_python(['1'])))) is str
+            list_adapter: Any | None = TypeAdapter(cast('Any', next(iter(cli_arg_map.values())).field_info.annotation))
+            is_num_type_str = _adapter_expects_str_for_number(list_adapter, '1')
         except Exception:
+            list_adapter = None
             is_num_type_str = None
         for index, item in enumerate(merged_list):
             cli_arg = cli_arg_map.get(index)
@@ -816,7 +831,12 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             if is_use_decode:
                 unquoted_item = item[1:-1] if item.startswith('"') and item.endswith('"') else item
                 if _JSON_NUMBER.fullmatch(unquoted_item):
-                    item = f'"{unquoted_item}"' if is_num_type_str else unquoted_item
+                    quote_number = (
+                        is_num_type_str
+                        if is_num_type_str is not None
+                        else list_adapter is not None and _adapter_expects_str_for_number(list_adapter, unquoted_item)
+                    )
+                    item = f'"{unquoted_item}"' if quote_number else unquoted_item
             elif item.startswith('"') and item.endswith('"'):
                 item = item[1:-1]
             decode_list.append(item)
