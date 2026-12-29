@@ -633,44 +633,37 @@ class PydanticBaseEnvSettingsSource(PydanticBaseSettingsSource):
             )
             Returns {'VAL1': 'v1', 'SUB_sub': {'Val2': 'v2', 'SUB_sub_SuB': {'VaL3': 'v3'}}}
         """
+        annotation = _strip_annotated(_unwrap_optional_annotation(_resolve_type_alias(field.annotation)))
+        if not field_values or not _is_model_or_dataclass(annotation):
+            return field_values.copy()
+
+        # Resolve each field's aliases once for this mapping. The first declared
+        # match wins, even when aliases from different fields differ only by case.
+        remaining = {name.lower() for name in field_values}
+        matches: dict[str, tuple[str, FieldInfo]] = {}
+        validate_by_alias = _validate_by_alias_enabled(_get_model_config(annotation))
+        for field_name, sub_field in _get_model_fields(annotation).items():
+            _warn_if_field_info_incomplete(sub_field, field_name, self._init_state)
+            aliases, _ = _get_alias_names(field_name, sub_field, validate_by_alias=validate_by_alias)
+            for alias in aliases:
+                key = alias.lower()
+                if alias and key in remaining:
+                    matches[key] = (alias, sub_field)
+                    remaining.remove(key)
+            if not remaining:
+                break
+
         values: dict[str, Any] = {}
-
         for name, value in field_values.items():
-            sub_model_field: FieldInfo | None = None
-
-            annotation = _strip_annotated(_unwrap_optional_annotation(_resolve_type_alias(field.annotation)))
-
-            if not _is_model_or_dataclass(annotation):
-                values[name] = value
-                continue
-            model_fields = _get_model_fields(annotation)
-            validate_by_alias = _validate_by_alias_enabled(_get_model_config(annotation))
-
-            # Find field in sub model by looking in fields case insensitively
-            field_key: str | None = None
-            for sub_model_field_name, sub_model_field in model_fields.items():
-                _warn_if_field_info_incomplete(sub_model_field, sub_model_field_name, self._init_state)
-                aliases, _ = _get_alias_names(
-                    sub_model_field_name, sub_model_field, validate_by_alias=validate_by_alias
-                )
-                _search = (alias for alias in aliases if alias.lower() == name.lower())
-                if field_key := next(_search, None):
-                    break
-
-            if not field_key:
+            match = matches.get(name.lower())
+            if match is None:
                 values[name] = value
                 continue
 
-            if (
-                sub_model_field is not None
-                and _is_model_or_dataclass(
-                    _strip_annotated(_unwrap_optional_annotation(_resolve_type_alias(sub_model_field.annotation)))
-                )
-                and isinstance(value, dict)
-            ):
-                values[field_key] = self._replace_field_names_case_insensitively(sub_model_field, value)
-            else:
-                values[field_key] = value
+            field_key, sub_model_field = match
+            if isinstance(value, dict):
+                value = self._replace_field_names_case_insensitively(sub_model_field, value)
+            values[field_key] = value
 
         return values
 
