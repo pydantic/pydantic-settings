@@ -20,6 +20,7 @@ from argparse import (
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from datetime import timedelta
 from enum import Enum
 from functools import cached_property
 from itertools import chain
@@ -173,6 +174,25 @@ def _collect_sub_models(type_: Any, sub_models: list[type[BaseModel]]) -> None:
     elif is_union_origin(get_origin(stripped)):
         for arg in get_args(stripped):
             _collect_sub_models(arg, sub_models)
+
+
+def _env_style_dict_item(key: str, value: Any) -> str:
+    """Format one dict item for `dict_style='env'`, as `key=value` when the CLI parser reads it back unchanged.
+
+    The parser splits items on commas and quotes, splits each item at its first `=` and strips surrounding whitespace,
+    so containers, `None` and text it would alter are written as a one-item JSON object, which it accepts alongside
+    `key=value` items.
+    """
+    item = f'{key}={value}'
+    if (
+        isinstance(value, (str, int, float))
+        and not any(char in item for char in ',"')
+        and '=' not in key
+        and item == item.strip()
+        and not item.startswith(('[', '{'))
+    ):
+        return item
+    return json.dumps({key: value})
 
 
 def _is_mapping_annotation(annotation: Any) -> bool:
@@ -656,7 +676,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         }
         if selected_subcommands:
             last_selected_subcommand = max(selected_subcommands, key=len)
-            if not any(field_name for field_name in parsed_args if f'{last_selected_subcommand}.' in field_name):
+            if not any(field_name.startswith(f'{last_selected_subcommand}.') for field_name in parsed_args):
                 parsed_args.setdefault(last_selected_subcommand, '{}')
         else:
             last_selected_subcommand = ''
@@ -784,13 +804,16 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         tuple_types: tuple[Any, ...] = ()
         try:
             annotation = next(iter(cli_arg_map.values())).field_info.annotation
-            # A one-item probe cannot tell us which positions of a fixed tuple expect strings.
             members = [t for t in _get_union_members(annotation) if t is not type(None)]
             # Integer keys describe individual AliasPath fields, not the collection itself.
             if cli_arg_map.keys() == {None} and len(members) == 1 and _is_fixed_length_tuple(members[0]):
                 tuple_types = get_args(members[0])
-            list_adapter: Any = TypeAdapter(cast('Any', annotation))
-            is_num_type_str = type(next(iter(list_adapter.validate_python(['1'])))) is str
+            if len(tuple_types) > 1:
+                # A single sample cannot fill a fixed tuple and can run item validators on synthetic data.
+                is_num_type_str = False
+            else:
+                list_adapter: Any = TypeAdapter(cast('Any', annotation))
+                is_num_type_str = type(next(iter(list_adapter.validate_python(['1'])))) is str
         except Exception:
             is_num_type_str = None
         for index, item in enumerate(merged_list):
@@ -803,12 +826,13 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             if is_use_decode:
                 unquoted_item = item[1:-1] if item.startswith('"') and item.endswith('"') else item
                 if _JSON_NUMBER.fullmatch(unquoted_item):
-                    quote = is_num_type_str
-                    if len(tuple_types) > 1 and index < len(tuple_types):
-                        types = [t for t in _get_union_members(tuple_types[index]) if t is not type(None)]
-                        # For a union such as str | int, keep the distinction between "1" and 1.
-                        if str in types:
-                            quote = types == [str] or item.startswith('"')
+                    # Preserve explicit quotes at string positions without converting bare numbers.
+                    quote = is_num_type_str or (
+                        len(tuple_types) > 1
+                        and index < len(tuple_types)
+                        and item.startswith('"')
+                        and str in _get_union_members(tuple_types[index])
+                    )
                     item = f'"{unquoted_item}"' if quote else unquoted_item
             elif item.startswith('"') and item.endswith('"'):
                 item = item[1:-1]
@@ -878,12 +902,18 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
     def _consume_object_or_array(self, item: str, merged_list: list[str]) -> str:
         count = 1
         close_delim = '}' if item.startswith('{') else ']'
-        in_str = False
+        in_str = escaped = False
         for consumed in range(1, len(item)):
-            if item[consumed] == '"' and item[consumed - 1] != '\\':
-                in_str = not in_str
-            elif in_str:
-                continue
+            if in_str:
+                # A backslash escapes only the next character, so the quote in `"a\\"` still ends the string.
+                if escaped:
+                    escaped = False
+                elif item[consumed] == '\\':
+                    escaped = True
+                elif item[consumed] == '"':
+                    in_str = False
+            elif item[consumed] == '"':
+                in_str = True
             elif item[consumed] in ('{', '['):
                 count += 1
             elif item[consumed] in ('}', ']'):
@@ -1834,9 +1864,28 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             value = value.value
         if value is None:
             return self.cli_parse_none_str
+        if isinstance(value, timedelta) and value < timedelta(0):
+            # str() writes a negative duration as a negative day plus a positive time ('-1 day, 23:59:59'), but
+            # pydantic applies a leading sign to the whole duration. Write the sign and the magnitude instead, always
+            # with a day part, so the space keeps argparse from reading a positional value as a flag.
+            magnitude = -value
+            return f'-{magnitude.days} days, {magnitude - timedelta(days=magnitude.days)}'
+        if isinstance(value, bytes):
+            return self._to_jsonable(value)
         if isinstance(value, (Mapping, Sequence, AbstractSet)) and not isinstance(value, (str, bytes, bytearray)):
-            return json.dumps(to_jsonable_python(value))
+            return json.dumps(self._to_jsonable(value))
         return str(value)
+
+    def _to_jsonable(self, value: Any) -> Any:
+        # Write bytes in the encoding the CLI parser reads them back with (`val_json_bytes`).
+        bytes_mode = self.config.get('val_json_bytes', 'utf8')
+        try:
+            return to_jsonable_python(value, bytes_mode=bytes_mode)
+        except UnicodeDecodeError as e:
+            raise SettingsError(
+                f"cannot serialize bytes that are not valid UTF-8 with val_json_bytes='{bytes_mode}', "
+                "set val_json_bytes to 'base64' or 'hex'"
+            ) from e
 
     def _coerce_value_styles(
         self,
@@ -1851,13 +1900,37 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             if not is_no_decode and isinstance(model_default, (list, dict)) and not model_default:
                 return values
             if isinstance(model_default, list):
+                list_values = json.loads(value)
+                if not is_no_decode and not all(self._is_plain_list_item(item) for item in list_values):
+                    # Keep the whole list as JSON when an item would not survive the requested style, e.g. nested
+                    # lists or dicts (Python reprs, lost grouping) or text the parser would split, strip or decode.
+                    # NoDecode values are passed through undecoded, so they keep the requested style.
+                    return values
                 if list_style == 'lazy':
-                    values = [','.join(f'{v}' for v in json.loads(value))]
+                    values = [','.join(f'{v}' for v in list_values)]
                 elif list_style == 'argparse':
-                    values = [f'{v}' for v in json.loads(value)]
+                    values = [f'{v}' for v in list_values]
             elif isinstance(model_default, dict) and dict_style == 'env':
-                values = [f'{k}={v}' for k, v in json.loads(value).items()]
+                values = [_env_style_dict_item(k, v) for k, v in json.loads(value).items()]
         return values
+
+    def _is_plain_list_item(self, item: Any) -> bool:
+        """Whether the CLI parser reads `item` back unchanged when it is written bare, as the argparse and lazy
+        list styles do.
+
+        The parser splits list values on commas and quotes, strips surrounding whitespace, parses values starting
+        with `[` or `{` as JSON and reads `true`, `false`, `null` and `cli_parse_none_str` as JSON literals.
+        """
+        if isinstance(item, (dict, list)):
+            return False
+        if not isinstance(item, str):
+            return True
+        return (
+            not any(char in item for char in ',"')
+            and item == item.strip()
+            and not item.startswith(('[', '{'))
+            and item not in ('true', 'false', 'null', self.cli_parse_none_str)
+        )
 
     @staticmethod
     def _flatten_serialized_args(
