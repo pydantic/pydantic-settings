@@ -5071,6 +5071,14 @@ def test_root_model_as_field(env):
     assert s.model_dump() == {'z': [{'x': 1, 'y': {'foo': 1}}, {'x': 2, 'y': {'foo': 2}}]}
 
 
+def test_json_based_root_model(env):
+    class Settings(BaseSettings):
+        numbers: RootModel[Json[list[int]]]
+
+    env.set('numbers', '[1, 2]')
+    assert Settings().numbers.root == [1, 2]
+
+
 def test_str_based_root_model(env):
     """Testing to pass string directly to root model."""
 
