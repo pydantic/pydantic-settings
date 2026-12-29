@@ -29,6 +29,12 @@ from .types import EnvNoneType
 class InitState(TypedDict, total=False):
     """State shared between settings sources during a single settings resolution."""
 
+    init_keys: AbstractSet[str]
+    """Normalized keys supplied by the configured init source, if used."""
+
+    init_fallbacks: dict[str, str | None]
+    """Winning source alias for each normalized fallback, or None for a winning init fallback."""
+
     field_info_ids: set[int]
     """The `id()`s of the incomplete `FieldInfo` instances that were already warned about."""
 

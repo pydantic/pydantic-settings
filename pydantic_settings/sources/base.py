@@ -447,6 +447,7 @@ class InitSettingsSource(PydanticBaseSettingsSource):
             return _get_env_var_key(name, case_sensitive)
 
         self.init_kwargs = {}
+        self._source_aliases: dict[str, str] = {}
         init_kwarg_names = set(init_kwargs.keys())
         # Map each normalized name to all provided keys sharing it, so field aliases can
         # be matched without losing the original key used to look up the value. A 1-to-many
@@ -486,6 +487,16 @@ class InitSettingsSource(PydanticBaseSettingsSource):
                 # so they are not re-added as extras.
                 init_kwarg_names.difference_update(matched_keys)
                 self.init_kwargs[preferred_alias] = init_kwargs[matched_keys[0]]
+                # Restore exact constructor spellings, including field names. Independent
+                # config sources can also match an alias in a different case.
+                original = matched_keys[0]
+                if original != preferred_alias:
+                    if original not in canonical_alias_names and not (include_name and original == field_name):
+                        original = next(
+                            (name for name in canonical_alias_names if normalize(name) == normalize(original)),
+                            field_name,
+                        )
+                    self._source_aliases[preferred_alias] = original
         # Include any remaining init kwargs (e.g., extras) unchanged
         # Note: If populate_by_name is True and the provided key is the field name, but
         # no alias exists, we keep it as-is so it can be processed as extra if allowed.
@@ -529,6 +540,8 @@ class PydanticBaseEnvSettingsSource(PydanticBaseSettingsSource):
         self.env_ignore_empty = _resolve_setting(env_ignore_empty, self.config, 'env_ignore_empty', False)
         self.env_parse_none_str = _resolve_setting(env_parse_none_str, self.config, 'env_parse_none_str')
         self.env_parse_enums = _resolve_setting(env_parse_enums, self.config, 'env_parse_enums')
+        self._source_alias: str | None = None
+        self._source_aliases: dict[str, str] = {}
 
     def _apply_case_sensitive(self, value: str) -> str:
         return _get_env_var_key(value, self.case_sensitive)
@@ -712,16 +725,20 @@ class PydanticBaseEnvSettingsSource(PydanticBaseSettingsSource):
             # When the preferred key comes from an AliasPath (complex entry), skip normalization
             # to avoid using the AliasPath's first element as the key (see #766).
             if not preferred_is_complex:
+                self._source_alias = field_key
                 return field_value, preferred_key, value_is_complex
         return field_value, field_key, value_is_complex
 
     def __call__(self) -> dict[str, Any]:
         data: dict[str, Any] = {}
+        self._source_aliases.clear()
 
         for field_name, field in self.settings_cls.model_fields.items():
             _warn_if_field_info_incomplete(field, field_name, self._init_state)
             try:
+                self._source_alias = None
                 field_value, field_key, value_is_complex = self._get_resolved_field_value(field, field_name)
+                source_alias = self._source_alias
             except Exception as e:
                 raise SettingsError(
                     f'error getting value for field "{field_name}" from source "{self.__class__.__name__}"'
@@ -735,6 +752,10 @@ class PydanticBaseEnvSettingsSource(PydanticBaseSettingsSource):
                 ) from e
 
             if field_value is not None:
+                if source_alias is not None and source_alias != field_key:
+                    self._source_aliases[field_key] = source_alias
+                else:
+                    self._source_aliases.pop(field_key, None)
                 if self.env_parse_none_str is not None:
                     if isinstance(field_value, dict):
                         field_value = self._replace_env_none_type_values(field_value)

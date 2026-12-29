@@ -1618,6 +1618,184 @@ def test_init_fallback_alias_is_another_fields_primary_alias(env):
     assert (settings.read_timeout, settings.timeout) == (0, 30)
 
 
+@pytest.mark.parametrize('read_first', [True, False])
+def test_init_fallback_does_not_populate_a_sibling_with_the_same_primary_alias(read_first):
+    class ReadFirst(BaseSettings):
+        read_timeout: int = Field(2, validation_alias=AliasChoices('TIMEOUT', 'READ_TIMEOUT'))
+        timeout: int = Field(1, validation_alias='TIMEOUT')
+
+    class TimeoutFirst(BaseSettings):
+        timeout: int = Field(1, validation_alias='TIMEOUT')
+        read_timeout: int = Field(2, validation_alias=AliasChoices('TIMEOUT', 'READ_TIMEOUT'))
+
+    settings_cls = ReadFirst if read_first else TimeoutFirst
+    settings = settings_cls(READ_TIMEOUT=30)
+    assert (settings.timeout, settings.read_timeout) == (1, 30)
+
+    settings = settings_cls(TIMEOUT=5)
+    assert (settings.timeout, settings.read_timeout) == (5, 5)
+
+
+def test_init_fallback_preserves_a_field_name_matching_the_alias_in_a_different_case():
+    class Settings(BaseSettings, populate_by_name=True):
+        timeout: int = Field(1, validation_alias='TIMEOUT')
+        read_timeout: int = Field(2, validation_alias=AliasChoices('TIMEOUT', 'READ_TIMEOUT'))
+
+    settings = Settings(read_timeout=30)
+    assert (settings.timeout, settings.read_timeout) == (1, 30)
+
+
+@pytest.mark.parametrize('source', ['env', 'prefix', 'json', 'mixed'])
+def test_init_fallback_with_shared_primary_alias_and_env_override(env, tmp_path, source):
+    class Settings(BaseSettings):
+        timeout: int = Field(1, validation_alias='TIMEOUT')
+        read_timeout: int = Field(2, validation_alias=AliasChoices('TIMEOUT', 'READ_TIMEOUT'))
+
+        @classmethod
+        def settings_customise_sources(cls, settings_cls, init_settings, env_settings, **kwargs):
+            if source in ('json', 'mixed'):
+                return JsonConfigSettingsSource(settings_cls, tmp_path / 'settings.json'), init_settings
+            if source == 'prefix':
+                return EnvSettingsSource(settings_cls, env_prefix='APP_', env_prefix_target='all'), init_settings
+            return env_settings, init_settings
+
+    env.set('TIMEOUT', '15')
+    env.set('APP_TIMEOUT', '15')
+    (tmp_path / 'settings.json').write_text('{"TIMEOUT": 15}')
+    settings = Settings(READ_TIMEOUT=30)
+    assert (settings.timeout, settings.read_timeout) == (15, 15)
+
+    env.pop('TIMEOUT')
+    env.pop('APP_TIMEOUT')
+    env.set('READ_TIMEOUT', '15')
+    env.set('APP_READ_TIMEOUT', '15')
+    (tmp_path / 'settings.json').write_text('{"Read_Timeout": 15}' if source == 'mixed' else '{"READ_TIMEOUT": 15}')
+    settings = Settings(READ_TIMEOUT=30)
+    assert (settings.timeout, settings.read_timeout) == (1, 15)
+
+
+def test_init_shared_alias_preserves_custom_source_fallback():
+    class Settings(BaseSettings):
+        timeout: int = Field(1, validation_alias=AliasChoices('TIMEOUT', 'OTHER'))
+        read_timeout: int = Field(2, validation_alias=AliasChoices('TIMEOUT', 'READ_TIMEOUT'))
+
+        @classmethod
+        def settings_customise_sources(cls, settings_cls, init_settings, **kwargs):
+            return (lambda: {'OTHER': 9}), init_settings
+
+    settings = Settings(READ_TIMEOUT=30, TimeOut=15)
+    assert (settings.timeout, settings.read_timeout) == (9, 15)
+
+
+def test_shared_primary_alias_keeps_distinct_env_fallbacks(env):
+    class Settings(BaseSettings):
+        read_timeout: int = Field(validation_alias=AliasChoices('TIMEOUT', 'READ_TIMEOUT'))
+        read_limit: int = Field(validation_alias='READ_TIMEOUT')
+        write_timeout: int = Field(validation_alias=AliasChoices('TIMEOUT', 'WRITE_TIMEOUT'))
+
+        @classmethod
+        def settings_customise_sources(cls, settings_cls, init_settings, env_settings, **kwargs):
+            return env_settings, init_settings
+
+    env.set('READ_TIMEOUT', '120')
+    env.set('WRITE_TIMEOUT', '130')
+    settings = Settings(WRITE_TIMEOUT=30)
+    assert (settings.read_timeout, settings.read_limit, settings.write_timeout) == (120, 120, 130)
+
+
+def test_discarded_env_fallback_does_not_replace_an_earlier_alias(env):
+    class Settings(BaseSettings):
+        read: list[int] = Field(validation_alias=AliasChoices('DEFAULT', 'READ'))
+        write: list[int] = Field([2], validation_alias=AliasChoices('DEFAULT', 'WRITE'))
+
+        @classmethod
+        def settings_customise_sources(cls, settings_cls, init_settings, env_settings, **kwargs):
+            return env_settings, init_settings
+
+    env.set('READ', '[120]')
+    env.set('WRITE', 'null')
+    settings = Settings(READ=[20])
+    assert (settings.read, settings.write) == ([120], [2])
+
+
+def test_init_shared_alias_with_case_insensitive_fallback():
+    class Settings(BaseSettings):
+        read: int = Field(1, validation_alias=AliasChoices('READ', 'DEFAULT'))
+        write: int = Field(2, validation_alias=AliasChoices('DEFAULT', 'WRITE'))
+
+    settings = Settings(READ=11, write=10)
+    assert (settings.read, settings.write) == (11, 10)
+
+
+@pytest.mark.parametrize('as_function', [True, False])
+def test_shared_alias_in_raw_source_precedes_init(as_function):
+    class CustomSource(PydanticBaseSettingsSource):
+        def get_field_value(self, field, field_name):
+            raise NotImplementedError
+
+        def __call__(self):
+            return {'READ': 100}
+
+    class Settings(BaseSettings):
+        read: int = Field(1, validation_alias=AliasChoices('READ', 'WRITE'))
+        write: int = Field(2, validation_alias=AliasChoices('WRITE', 'READ'))
+
+        @classmethod
+        def settings_customise_sources(cls, settings_cls, init_settings, **kwargs):
+            source = CustomSource(settings_cls)
+            return (source.__call__ if as_function else source), init_settings
+
+    settings = Settings(WRITE=10)
+    assert (settings.read, settings.write) == (100, 100)
+
+
+@pytest.mark.parametrize('inspect_init', [True, False])
+def test_shared_alias_without_init_source(inspect_init):
+    class Settings(BaseSettings):
+        default: int = Field(1, validation_alias='DEFAULT')
+        read: int = Field(2, validation_alias=AliasChoices('DEFAULT', 'READ'))
+
+        @classmethod
+        def settings_customise_sources(cls, settings_cls, init_settings, **kwargs):
+            if inspect_init:
+                init_settings()
+            return ((lambda: {'READ': 101}),)
+
+    settings = Settings(DEFAULT=10, READ=11)
+    assert (settings.default, settings.read) == (1, 101)
+    assert settings == Settings()
+
+
+def test_shared_alias_with_a_custom_source_between_init_and_env(env):
+    class Settings(BaseSettings):
+        read: int = Field(1, validation_alias=AliasChoices('READ', 'TIMEOUT'))
+        write: int = Field(2, validation_alias=AliasChoices('TIMEOUT', 'WRITE'))
+
+        @classmethod
+        def settings_customise_sources(cls, settings_cls, init_settings, env_settings, **kwargs):
+            return init_settings, (lambda: {'WRITE': 102}), env_settings
+
+    env.set('TIMEOUT', '201')
+    settings = Settings(READ=10)
+    assert (settings.read, settings.write) == (10, 102)
+
+
+def test_init_preserves_unrelated_custom_inputs(env):
+    class Settings(BaseSettings, extra='allow'):
+        port: int = Field(80, validation_alias=AliasChoices('PORT', 'OLD_PORT'))
+        verbose: bool = False
+
+        @classmethod
+        def settings_customise_sources(cls, settings_cls, init_settings, env_settings, **kwargs):
+            return init_settings, (lambda: {'OLD_PORT': 8081}), env_settings
+
+    env.set('PORT', '8080')
+    normal = Settings()
+    verbose = Settings(verbose=True)
+    assert verbose.port == normal.port == 8080
+    assert verbose.model_extra == normal.model_extra == {'OLD_PORT': 8081}
+
+
 def test_init_shared_alias_does_not_leak_another_fields_normalized_key():
     class Settings(BaseSettings):
         read_timeout: int = Field(1, validation_alias=AliasChoices('READ_TIMEOUT', 'TIMEOUT'))
@@ -4354,6 +4532,109 @@ def test_nested_discriminated_union(env):
     s = Settings()
     assert isinstance(s.a_or_b, B)
     assert s.a_or_b.b == 'world'
+
+
+def test_nested_discriminated_union_shared_field_name(env):
+    """A nested env value is decoded for the member the discriminator selects, not the first one with the key."""
+
+    class Redis(BaseModel):
+        kind: Literal['redis'] = 'redis'
+        hosts: str = 'localhost:6379'
+
+    class Cluster(BaseModel):
+        kind: Literal['cluster'] = 'cluster'
+        hosts: list[str] = []
+
+    class App(BaseModel):
+        cache: Cluster | Redis | None = Field(None, discriminator='kind')
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__')
+
+        cache: Redis | Cluster = Field(Redis(), discriminator='kind')
+        app: App = App()
+
+    env.set('cache__kind', 'cluster')
+    env.set('cache__hosts', '["n1:6379", "n2:6379"]')
+    env.set('app__cache__kind', 'redis')
+    env.set('app__cache__hosts', 'n3:6379')
+
+    s = Settings()
+    assert s.cache == Cluster(hosts=['n1:6379', 'n2:6379'])
+    assert s.app.cache == Redis(hosts='n3:6379')
+
+
+def test_nested_discriminated_union_shared_field_name_parse_enums_and_strict(env):
+    """Enum parsing and strict coercion use the field type of the member the discriminator selects."""
+
+    class Color(IntEnum):
+        RED = 1
+
+    class TextColor(BaseModel):
+        kind: Literal['text'] = 'text'
+        color: str = ''
+        port: int = 0
+
+    class EnumColor(BaseModel):
+        kind: Literal['enum'] = 'enum'
+        color: Color = Color.RED
+        port: str = ''
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__', env_parse_enums=True, strict=True)
+
+        m: TextColor | EnumColor = Field(TextColor(), discriminator='kind')
+
+    env.set('m__kind', 'enum')
+    env.set('m__color', 'RED')
+    env.set('m__port', '8080')
+
+    assert Settings().m == EnumColor(color=Color.RED, port='8080')
+
+
+@pytest.mark.parametrize('case_sensitive', [False, True])
+def test_nested_discriminated_union_shared_field_name_annotated_alias_and_prefix(env, case_sensitive):
+    """The discriminator is read from `Discriminator(...)`, by its alias, with the env prefix and case sensitivity."""
+
+    class Redis(BaseModel):
+        kind: Literal['redis'] = Field('redis', alias='Kind')
+        hosts: str = ''
+
+    class Cluster(BaseModel):
+        kind: Literal['cluster'] = Field('cluster', alias='Kind')
+        hosts: list[str] = []
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__', env_prefix='APP_', case_sensitive=case_sensitive)
+
+        cache: Annotated[Redis | Cluster, Discriminator('kind')] = Redis()
+
+    env.set('APP_cache__Kind', 'cluster')
+    env.set('APP_cache__hosts', '["n1"]')
+
+    assert Settings().cache == Cluster(hosts=['n1'])
+
+
+def test_nested_discriminated_union_shared_field_name_dotenv(tmp_path):
+    """The discriminator's value is also read from a dotenv file."""
+
+    class Redis(BaseModel):
+        kind: Literal['redis'] = 'redis'
+        hosts: str = ''
+
+    class Cluster(BaseModel):
+        kind: Literal['cluster'] = 'cluster'
+        hosts: list[str] = []
+
+    p = tmp_path / '.env'
+    p.write_text('CACHE__KIND=cluster\nCACHE__HOSTS=["n1", "n2"]\n')
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__', env_file=p)
+
+        cache: Redis | Cluster = Field(Redis(), discriminator='kind')
+
+    assert Settings().cache == Cluster(hosts=['n1', 'n2'])
 
 
 def test_nested_model_case_insensitive(env):

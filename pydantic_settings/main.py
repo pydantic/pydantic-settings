@@ -33,6 +33,7 @@ from .sources import (
     JsonConfigSettingsSource,
     NestedSecretsSettingsSource,
     PathType,
+    PydanticBaseEnvSettingsSource,
     PydanticBaseSettingsSource,
     PydanticModel,
     PyprojectTomlConfigSettingsSource,
@@ -532,6 +533,12 @@ class BaseSettings(BaseModel):
             defaults: dict[str, Any] = {}
             default_objects: dict[str, Any] = {}
             states: dict[str, dict[str, Any]] = {}
+            # The last source is the `DefaultSettingsSource` instance created in `_settings_init_sources()`,
+            # holding the init state shared by all built-in sources:
+            last_source = sources[-1]
+            init_state = last_source._init_state if isinstance(last_source, PydanticBaseSettingsSource) else InitState()
+            keys_at_source: dict[str, set[str]] = {}
+            winning_aliases: dict[str, str] = {}
             for source in sources:
                 if isinstance(source, PydanticBaseSettingsSource):
                     source._set_current_state(state)
@@ -539,6 +546,25 @@ class BaseSettings(BaseModel):
 
                 source_name = source.__name__ if hasattr(source, '__name__') else type(source).__name__
                 source_state = source()
+                if init_kwargs and isinstance(source, (InitSettingsSource, PydanticBaseEnvSettingsSource)):
+                    # An independently constructed file or environment source has its own init state.
+                    if isinstance(source, InitSettingsSource) and source._init_state is init_state:
+                        init_state['init_keys'] = source_state.keys()
+                        init_state['init_fallbacks'] = {
+                            key: winning_aliases.get(key, key) if key in state else None
+                            for key, alias in source._source_aliases.items()
+                            if alias != key and alias in init_kwargs
+                        }
+                    else:
+                        winning_aliases.update(
+                            {key: alias for key, alias in source._source_aliases.items() if key not in state}
+                        )
+                elif init_kwargs and not isinstance(source, DefaultSettingsSource):
+                    # Custom sources can return aliases unchanged. Remember which keys were
+                    # already available when each raw key was first supplied.
+                    keys_at_source.update(
+                        dict.fromkeys(source_state.keys() - state.keys(), state.keys() | source_state.keys())
+                    )
 
                 if isinstance(source, DefaultSettingsSource):
                     defaults = source_state
@@ -555,11 +581,7 @@ class BaseSettings(BaseModel):
 
             if _debug_logging_enabled():
                 cls._settings_log_debug(states)
-            # The last source is the `DefaultSettingsSource` instance created in `_settings_init_sources()`,
-            # holding the init state shared by all built-in sources:
-            last_source = sources[-1]
-            init_state = last_source._init_state if isinstance(last_source, PydanticBaseSettingsSource) else InitState()
-            cls._settings_restore_init_kwarg_names(cls, init_kwargs, state, init_state)
+            cls._settings_restore_init_kwarg_names(cls, init_kwargs, state, init_state, keys_at_source)
 
             return state
         # no one should mean to do this, but I think returning an empty dict is marginally preferable
@@ -587,6 +609,7 @@ class BaseSettings(BaseModel):
         init_kwargs: dict[str, Any],
         state: dict[str, Any],
         init_state: InitState,
+        keys_at_source: dict[str, set[str]],
     ) -> None:
         """
         Restore the init_kwarg key names to the final merged state dictionary.
@@ -594,9 +617,11 @@ class BaseSettings(BaseModel):
         This function renames keys in state to match the original init_kwargs key names,
         preserving the merged values from the source priority order.
         """
-        if init_kwargs and state:
+        init_keys = init_state.get('init_keys')
+        if init_kwargs and state and init_keys:
             validate_by_alias = _validate_by_alias_enabled(settings_cls.model_config)
             validate_by_name = _validate_by_name_enabled(settings_cls.model_config)
+            fallbacks = init_state.get('init_fallbacks')
             consumed: set[str] = set()
             restored: dict[str, dict[str, Any]] = {}
             fallback_only: set[str] = set()
@@ -610,19 +635,37 @@ class BaseSettings(BaseModel):
                 source_key = next((name for name in names if name in state), None)
                 if source_key is None:
                     continue
-                target_key = next((name for name in names if name in init_kwargs), source_key)
-                if target_key in init_kwargs:
+                # A callable may have supplied a fallback before another source normalized the primary name.
+                if keys_at_source:
+                    source_key = next(
+                        (
+                            key
+                            for key in names
+                            if key in keys_at_source and key in state and source_key not in keys_at_source[key]
+                        ),
+                        source_key,
+                    )
+                target_key = next((key for key in names if key in init_kwargs), source_key)
+                if target_key in init_kwargs or (source_key in keys_at_source and names[0] in init_keys):
                     consumed.update(names)
-                elif source_key != names[0]:
+                elif source_key != names[0] and source_key not in keys_at_source:
                     # A normalized key from another field would supply this fallback even
                     # though the caller never provided it.
                     fallback_only.update(names[1:])
+                    continue
+                elif fallbacks and fallbacks.get(source_key, source_key) not in names:
+                    # Reinstating this normalized key would populate an unrelated sibling.
+                    fallback_only.add(source_key)
                     continue
                 restored.setdefault(target_key, {})[source_key] = state[source_key]
 
             for key in consumed:
                 state.pop(key, None)
+            preserved = restored.keys() - init_kwargs.keys()
             for target_key, values in restored.items():
+                # Skip duplicate inputs that would be left over as extras after validation.
+                if target_key in init_kwargs and values.keys() <= preserved:
+                    continue
                 # A shared kwarg can represent the same input for several fields. If a higher-priority
                 # source overrode just one of them, keep their separate keys instead.
                 value = next(iter(values.values()))
