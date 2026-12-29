@@ -600,9 +600,10 @@ def test_nested_env_paths_override_parent_json(env, tmp_path, source, reverse):
         options: Options
 
     entries = [
-        ('OPTIONS__GROUP', '{"row":{"value":1,"outer":2}}'),
+        ('OPTIONS__GROUP', '{"row":{"value":1,"old":2},"other":{"keep":6},"clear":{"old":7}}'),
         ('OPTIONS__GROUP__ROW', '{"value":3,"inner":4}'),
         ('OPTIONS__GROUP__ROW__VALUE', '5'),
+        ('OPTIONS__GROUP__CLEAR', '{}'),
     ]
     if reverse:
         entries.reverse()
@@ -616,7 +617,7 @@ def test_nested_env_paths_override_parent_json(env, tmp_path, source, reverse):
         env_file.write_text(''.join(f'{key}={value}\n' for key, value in entries))
         settings = Settings(_env_file=env_file)
 
-    assert settings.options.group == {'row': {'value': 5, 'outer': 2, 'inner': 4}}
+    assert settings.options.group == {'row': {'value': 5, 'inner': 4}, 'other': {'keep': 6}, 'clear': {}}
 
 
 @pytest.mark.parametrize('reverse', [False, True])
@@ -639,11 +640,40 @@ def test_nested_env_alias_paths_keep_equal_path_order(env, reverse):
 
 
 @pytest.mark.parametrize('reverse', [False, True])
+def test_nested_env_paths_use_each_alias_for_discriminator(env, reverse):
+    class Single(BaseModel):
+        kind: Literal['single']
+        hosts: str
+
+    class Cluster(BaseModel):
+        kind: Literal['cluster']
+        hosts: list[str]
+        options: dict[str, int]
+
+    class Settings(BaseSettings, env_nested_delimiter='__'):
+        cache: Single | Cluster = Field(validation_alias=AliasChoices('cache', 'service'), discriminator='kind')
+
+    entries = [
+        ('cache__kind', 'cluster'),
+        ('cache__hosts', '["a","b"]'),
+        ('service__options', '{"key":1,"stay":2}'),
+        ('service__options__key', '0'),
+    ]
+    if reverse:
+        entries.reverse()
+    for key, value in entries:
+        env.set(key, value)
+
+    assert Settings().cache == Cluster(kind='cluster', hosts=['a', 'b'], options={'key': 0, 'stay': 2})
+
+
+@pytest.mark.parametrize('reverse', [False, True])
 @pytest.mark.parametrize(('none_text', 'expected_group'), [('null', None), ('None', {'child': 'nested'})])
 def test_nested_env_paths_keep_explicit_scalar_and_null_rules(env, reverse, none_text, expected_group):
     class Options(BaseModel):
         label: str
         group: dict[str, str] | None
+        row: dict[str, str | None]
 
     class Settings(BaseSettings, env_nested_delimiter='__', env_parse_none_str=none_text):
         options: Options
@@ -653,13 +683,20 @@ def test_nested_env_paths_keep_explicit_scalar_and_null_rules(env, reverse, none
         ('OPTIONS__LABEL__CHILD', 'ignored'),
         ('OPTIONS__GROUP', none_text),
         ('OPTIONS__GROUP__CHILD', 'nested'),
+        ('OPTIONS__ROW', '{"key":"keep","name":"plain"}'),
+        ('OPTIONS__ROW__KEY', none_text),
+        ('OPTIONS__ROW__NAME__CHILD', 'ignored'),
     ]
     if reverse:
         entries.reverse()
     for key, value in entries:
         env.set(key, value)
 
-    assert Settings().options.model_dump() == {'label': 'top', 'group': expected_group}
+    assert Settings().options.model_dump() == {
+        'label': 'top',
+        'group': expected_group,
+        'row': {'key': 'keep', 'name': 'plain'},
+    }
 
 
 def test_nested_dotenv_paths_keep_unrelated_key_order(tmp_path):
@@ -1667,6 +1704,59 @@ def test_init_kwargs_alias_resolution_deterministic():
     result = Example(name='john', surname='doe', last_name='smith').model_dump()
 
     assert result == {'name': 'john', 'last_name': 'doe'}
+
+
+@pytest.mark.parametrize('case_sensitive', [False, True])
+@pytest.mark.parametrize(
+    'values,expected',
+    [
+        ({'TIMEOUT': 30}, (30, 30)),
+        ({'READ_TIMEOUT': 10, 'TIMEOUT': 30}, (10, 30)),
+        ({'WRITE_TIMEOUT': 20, 'TIMEOUT': 30}, (30, 20)),
+        ({'READ_TIMEOUT': 10, 'WRITE_TIMEOUT': 20, 'TIMEOUT': 30}, (10, 20)),
+    ],
+)
+def test_init_kwargs_shared_alias_choices(case_sensitive, values, expected):
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(case_sensitive=case_sensitive)
+
+        read_timeout: int = Field(validation_alias=AliasChoices('READ_TIMEOUT', 'TIMEOUT'))
+        write_timeout: int = Field(validation_alias=AliasChoices('WRITE_TIMEOUT', 'TIMEOUT'))
+
+    settings = Settings.model_validate(InitSettingsSource(Settings, values)())
+    assert (settings.read_timeout, settings.write_timeout) == expected
+
+
+@pytest.mark.parametrize('read_first', [True, False])
+def test_init_kwargs_shared_alias_choices_defaults_and_case_insensitive_input(read_first):
+    class ReadFirst(BaseSettings):
+        read_timeout: int = Field(1, validation_alias=AliasChoices('READ_TIMEOUT', 'TIMEOUT'))
+        write_timeout: int = Field(2, validation_alias=AliasChoices('WRITE_TIMEOUT', 'TIMEOUT'))
+
+    class WriteFirst(BaseSettings):
+        write_timeout: int = Field(2, validation_alias=AliasChoices('WRITE_TIMEOUT', 'TIMEOUT'))
+        read_timeout: int = Field(1, validation_alias=AliasChoices('READ_TIMEOUT', 'TIMEOUT'))
+
+    settings_cls = ReadFirst if read_first else WriteFirst
+    values = {'timeout': 30}
+    source = InitSettingsSource(settings_cls, values)
+    assert source() == {'READ_TIMEOUT': 30, 'WRITE_TIMEOUT': 30}
+    assert values == {'timeout': 30}
+    settings = settings_cls.model_validate(source())
+    assert (settings.read_timeout, settings.write_timeout) == (30, 30)
+
+
+def test_init_kwargs_shared_alias_choices_preserves_extras():
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(extra='allow')
+
+        read_timeout: int = Field(validation_alias=AliasChoices('READ_TIMEOUT', 'TIMEOUT'))
+        write_timeout: int = Field(validation_alias=AliasChoices('WRITE_TIMEOUT', 'TIMEOUT'))
+
+    values = {'READ_TIMEOUT': 10, 'TIMEOUT': 30, 'other': 40}
+    source = InitSettingsSource(Settings, values)
+    assert source() == {'READ_TIMEOUT': 10, 'WRITE_TIMEOUT': 30, 'other': 40}
+    assert values == {'READ_TIMEOUT': 10, 'TIMEOUT': 30, 'other': 40}
 
 
 def test_alias_nested_model_default_partial_update():
@@ -4325,6 +4415,109 @@ def test_nested_discriminated_union(env):
     s = Settings()
     assert isinstance(s.a_or_b, B)
     assert s.a_or_b.b == 'world'
+
+
+def test_nested_discriminated_union_shared_field_name(env):
+    """A nested env value is decoded for the member the discriminator selects, not the first one with the key."""
+
+    class Redis(BaseModel):
+        kind: Literal['redis'] = 'redis'
+        hosts: str = 'localhost:6379'
+
+    class Cluster(BaseModel):
+        kind: Literal['cluster'] = 'cluster'
+        hosts: list[str] = []
+
+    class App(BaseModel):
+        cache: Cluster | Redis | None = Field(None, discriminator='kind')
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__')
+
+        cache: Redis | Cluster = Field(Redis(), discriminator='kind')
+        app: App = App()
+
+    env.set('cache__kind', 'cluster')
+    env.set('cache__hosts', '["n1:6379", "n2:6379"]')
+    env.set('app__cache__kind', 'redis')
+    env.set('app__cache__hosts', 'n3:6379')
+
+    s = Settings()
+    assert s.cache == Cluster(hosts=['n1:6379', 'n2:6379'])
+    assert s.app.cache == Redis(hosts='n3:6379')
+
+
+def test_nested_discriminated_union_shared_field_name_parse_enums_and_strict(env):
+    """Enum parsing and strict coercion use the field type of the member the discriminator selects."""
+
+    class Color(IntEnum):
+        RED = 1
+
+    class TextColor(BaseModel):
+        kind: Literal['text'] = 'text'
+        color: str = ''
+        port: int = 0
+
+    class EnumColor(BaseModel):
+        kind: Literal['enum'] = 'enum'
+        color: Color = Color.RED
+        port: str = ''
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__', env_parse_enums=True, strict=True)
+
+        m: TextColor | EnumColor = Field(TextColor(), discriminator='kind')
+
+    env.set('m__kind', 'enum')
+    env.set('m__color', 'RED')
+    env.set('m__port', '8080')
+
+    assert Settings().m == EnumColor(color=Color.RED, port='8080')
+
+
+@pytest.mark.parametrize('case_sensitive', [False, True])
+def test_nested_discriminated_union_shared_field_name_annotated_alias_and_prefix(env, case_sensitive):
+    """The discriminator is read from `Discriminator(...)`, by its alias, with the env prefix and case sensitivity."""
+
+    class Redis(BaseModel):
+        kind: Literal['redis'] = Field('redis', alias='Kind')
+        hosts: str = ''
+
+    class Cluster(BaseModel):
+        kind: Literal['cluster'] = Field('cluster', alias='Kind')
+        hosts: list[str] = []
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__', env_prefix='APP_', case_sensitive=case_sensitive)
+
+        cache: Annotated[Redis | Cluster, Discriminator('kind')] = Redis()
+
+    env.set('APP_cache__Kind', 'cluster')
+    env.set('APP_cache__hosts', '["n1"]')
+
+    assert Settings().cache == Cluster(hosts=['n1'])
+
+
+def test_nested_discriminated_union_shared_field_name_dotenv(tmp_path):
+    """The discriminator's value is also read from a dotenv file."""
+
+    class Redis(BaseModel):
+        kind: Literal['redis'] = 'redis'
+        hosts: str = ''
+
+    class Cluster(BaseModel):
+        kind: Literal['cluster'] = 'cluster'
+        hosts: list[str] = []
+
+    p = tmp_path / '.env'
+    p.write_text('CACHE__KIND=cluster\nCACHE__HOSTS=["n1", "n2"]\n')
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__', env_file=p)
+
+        cache: Redis | Cluster = Field(Redis(), discriminator='kind')
+
+    assert Settings().cache == Cluster(hosts=['n1', 'n2'])
 
 
 def test_nested_model_case_insensitive(env):
