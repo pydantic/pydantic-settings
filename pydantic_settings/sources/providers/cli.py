@@ -279,8 +279,7 @@ class _CliArg(BaseModel):
             field_args[index] = parser_map[alias_path_dest][index]
 
         # A reused model shares its FieldInfo objects. Preserve alias precedence within each prefix.
-        if field_args:
-            parser_map[self.field_info][self.arg_prefix] = next(iter(field_args.values()))
+        parser_map[self.field_info][self.arg_prefix] = next(iter(field_args.values()), self)
 
     @classmethod
     def get_kebab_case(cls, name: str, kebab_case: bool | Literal['all', 'no_enums'] | None) -> str:
