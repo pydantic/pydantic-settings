@@ -1063,7 +1063,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             if arg == '--':
                 # everything after '--' is a positional value, not an option
                 return lowered + args[index:]
-            matched = re.match(rf'^({flag_prefix}[^\s=]+)(.*)', arg)
+            matched = re.match(rf'^({flag_prefix}[^\s=]+)(.*)', arg, flags=re.DOTALL)
             if not matched or _NEGATIVE_NUMBER.match(arg):
                 if values_left != 0:
                     if values_left is not None:

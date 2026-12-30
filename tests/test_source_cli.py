@@ -610,6 +610,18 @@ def test_cli_case_insensitive_preserves_non_option_args():
     assert cfg.sub.port == 1
 
 
+@pytest.mark.parametrize('option', ['--MESSAGE=', '-M'])
+def test_cli_case_insensitive_preserves_multiline_values(option):
+    class Settings(BaseSettings, cli_ignore_unknown_args=True):
+        message: str = Field(validation_alias=AliasChoices('m', 'message'))
+        extra: CliUnknownArgs
+
+    value = 'First line\n  Second line\r\n'
+    cfg = CliApp.run(Settings, cli_args=[f'{option}{value}', f'--Other={value}'])
+    assert cfg.message == value
+    assert cfg.extra == [f'--Other={value}']
+
+
 def test_cli_case_insensitive_short_option_with_attached_value():
     class Settings(BaseSettings, cli_exit_on_error=False, cli_implicit_flags=True, cli_ignore_unknown_args=True):
         name: str = Field('x', validation_alias=AliasChoices('n', 'name'))
