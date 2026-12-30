@@ -463,6 +463,8 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
         ]
         result: dict[str, Any] = {}
         for env_name, env_val in env_vars.items():
+            if env_val is None:
+                continue
             try:
                 prefix = next(prefix for prefix in prefixes if env_name.startswith(prefix))
             except StopIteration:
