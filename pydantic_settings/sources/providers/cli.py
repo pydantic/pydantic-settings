@@ -136,7 +136,7 @@ def _lower_option(flag: str, rest: str, prefix: str, option_actions: Mapping[str
 def _match_option(arg: str, prefix: str) -> re.Match[str] | None:
     if _NEGATIVE_NUMBER.match(arg):
         return None
-    return re.match(rf'^({re.escape(prefix)}{{1,2}}[^\s=]+)(.*)', arg)
+    return re.match(rf'^({re.escape(prefix)}{{1,2}}[^\s=]+)(.*)', arg, flags=re.DOTALL)
 
 
 def _count_option_values(action: Action | None) -> int | None:

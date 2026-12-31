@@ -665,6 +665,21 @@ def test_cli_case_insensitive_options_scoped_to_subcommand():
     assert cfg.check.name is True
 
 
+def test_cli_case_insensitive_subcommand_preserves_attached_multiline_value():
+    class Serve(BaseModel):
+        name: str = Field(validation_alias='n')
+        extra: CliUnknownArgs
+
+    class Commands(BaseSettings, cli_ignore_unknown_args=True):
+        target: CliPositionalArg[str]
+        serve: CliSubCommand[Serve]
+
+    cfg = CliApp.run(Commands, cli_args=['--', '-work', 'serve', '-n\nTail', 'keep'])
+    assert cfg.target == '-work'
+    assert cfg.serve.name == '\nTail'
+    assert cfg.serve.extra == ['keep']
+
+
 @pytest.mark.parametrize('has_default', [False, True])
 def test_cli_case_insensitive_positional_matching_sibling_command(has_default):
     class Serve(BaseModel):
@@ -695,6 +710,7 @@ def test_cli_case_insensitive_positional_matching_sibling_command(has_default):
     ('args', 'normalized'),
     [
         (['--VaLuE', 'MiX'], ['--value', 'MiX']),
+        (['--VaLuE=MiX\r\nTail'], ['--value=MiX\r\nTail']),
         (['--VeRbOsE', 'workspace', 'sub', '--NaMe', 'MiX'], ['--verbose', 'workspace', 'sub', '--name', 'MiX']),
         (['--VaLuEs', 'ONE', 'TWO', '--VaLuE=MiX'], ['--values', 'ONE', 'TWO', '--value=MiX']),
         (
