@@ -2839,6 +2839,8 @@ if not specified. Works in both plain and nested directory modes, like
 
 ## AWS Secrets Manager
 
+Store settings as a JSON object in either `SecretString` or `SecretBinary`.
+
 You must set one parameter:
 
 - `secret_id`: The AWS secret id

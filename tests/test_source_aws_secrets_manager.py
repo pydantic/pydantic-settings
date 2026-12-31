@@ -44,6 +44,17 @@ class TestAWSSecretsManagerSettingsSource:
     """Test AWSSecretsManagerSettingsSource."""
 
     @mock_aws
+    def test_binary_json_secret(self) -> None:
+        class Settings(BaseSettings):
+            username: str
+
+        client = boto3.client('secretsmanager')
+        client.create_secret(Name='test-secret', SecretBinary=b'{"username": "alice"}')
+
+        source = AWSSecretsManagerSettingsSource(Settings, 'test-secret')
+        assert source() == {'username': 'alice'}
+
+    @mock_aws
     def test_repr(self) -> None:
         client = boto3.client('secretsmanager')
         client.create_secret(Name='test-secret', SecretString='{}')
