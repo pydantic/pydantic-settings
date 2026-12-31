@@ -4858,6 +4858,42 @@ def test_env_parse_enums_in_union_of_lists_only_converts_matching_branch(env):
     assert s.words_or_fruits == [FruitsEnum.kiwi, FruitsEnum.lime]
 
 
+class _ListMode(StrEnum):
+    EMPTY = '[]'
+
+
+@pytest.mark.parametrize('nested', [False, True])
+@pytest.mark.parametrize('member', [FruitsEnum.kiwi, _ListMode.EMPTY])
+def test_env_parse_enums_scalar_or_list(env, nested, member):
+    annotation = type(member) | list[int]
+
+    class Child(BaseModel):
+        value: annotation
+
+    class Settings(BaseSettings, env_nested_delimiter='__', env_parse_enums=True):
+        choice: Child if nested else annotation
+
+    key = 'CHOICE__VALUE' if nested else 'CHOICE'
+    env.set(key, member.name)
+    choice = Settings().choice
+    assert (choice.value if nested else choice) is member
+
+    env.set(key, '[1, 2]')
+    choice = Settings().choice
+    assert (choice.value if nested else choice) == [1, 2]
+
+
+def test_env_parse_enums_scalar_or_enum_list(env):
+    class Settings(BaseSettings, env_parse_enums=True):
+        choice: str | list[FruitsEnum]
+
+    env.set('CHOICE', 'kiwi')
+    assert Settings().choice == 'kiwi'
+
+    env.set('CHOICE', '["kiwi"]')
+    assert Settings().choice == [FruitsEnum.kiwi]
+
+
 def test_env_parse_enums_does_not_reparse_str_enum_member(env):
     class Swapped(StrEnum):
         A = 'B'

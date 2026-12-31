@@ -148,7 +148,8 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
             value = value if enum_val is None else enum_val
 
         if is_complex or value_is_complex:
-            if isinstance(value, EnvNoneType):
+            # A scalar enum member of a union is already resolved, even when its value looks like JSON.
+            if isinstance(value, (EnvNoneType, Enum)):
                 return value
             if value is None:
                 # field is complex but no value found so far, try explode_env_vars
@@ -511,7 +512,7 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
                 else:
                     # nested field type is dict
                     is_complex, allow_json_failure = True, True
-                if is_complex:
+                if is_complex and not isinstance(env_val, Enum):
                     try:
                         field_info = target_field if isinstance(target_field, FieldInfo) else None
                         env_val = self.decode_complex_value(last_key, field_info, env_val)  # type: ignore

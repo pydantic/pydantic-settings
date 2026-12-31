@@ -377,7 +377,11 @@ def _annotation_enum_val_to_name(annotation: Any, value: Any) -> str | None:
 
 
 def _annotation_enum_name_to_val(annotation: Any, name: Any) -> Any:
-    for type_ in (annotation, get_origin(annotation)):
+    origin = get_origin(annotation)
+    # In e.g. str | list[Mode], a bare string isn't a list item. Container items are matched after decoding.
+    if origin is not None and _annotation_is_complex_inner(origin):
+        return None
+    for type_ in (annotation, origin):
         if _lenient_issubclass(type_, Enum):
             enum_type = cast('type[Enum]', type_)
             if name in enum_type.__members__:
