@@ -4946,6 +4946,42 @@ def test_cli_app_with_separate_parser(monkeypatch):
     assert parsed_args.str_list == ['abc']
 
 
+@pytest.mark.parametrize('pre_parsed', [False, True])
+def test_cli_external_parser_list_syntax(pre_parsed):
+    class Cfg(BaseSettings):
+        ports: list[int]
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--label', action='append')
+    source = CliSettingsSource(Cfg, root_parser=parser)
+    args = ['--label', 'a 5" screen', '--label', '[wip', '--ports', '80,443']
+    cli_args = parser.parse_args(args) if pre_parsed else args
+
+    assert CliApp.run(Cfg, cli_args=cli_args, cli_settings_source=source).ports == [80, 443]
+    if pre_parsed:
+        assert cli_args.label == ['a 5" screen', '[wip']
+
+
+def test_cli_external_parser_typed_list():
+    class Cfg(BaseSettings):
+        ports: list[int]
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--port', dest='ports', action='append', type=int)
+    source = CliSettingsSource(Cfg, root_parser=parser)
+    parsed_args = parser.parse_args(['--port', '80', '--port', '443'])
+
+    assert CliApp.run(Cfg, cli_args=parsed_args, cli_settings_source=source).ports == [80, 443]
+
+
+def test_cli_pre_parsed_list_alternate_alias():
+    class Cfg(BaseSettings):
+        ports: list[int] = Field(validation_alias=AliasChoices('ports', 'listeners'))
+
+    source = CliSettingsSource(Cfg, case_sensitive=False)
+    assert source(parsed_args={'LISTENERS': ['80,443']})() == {'ports': [80, 443]}
+
+
 def test_cli_serialize_non_default_values():
     class Cfg(BaseSettings):
         default_val: int = 123

@@ -720,6 +720,16 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         selected_subcommands: list[str] = []
         for field_name, val in list(parsed_args.items()):
             if isinstance(val, list):
+                if field_name not in self._parser_map:
+                    # Shared parsers can have their own list syntax. Pre-parsed settings may also use
+                    # an alternate validation alias instead of the destination registered by argparse.
+                    key = self._apply_case_sensitive(field_name)
+                    if not any(
+                        key == env_name or key.startswith(f'{env_name}.')
+                        for name, field in _get_model_fields(self.settings_cls).items()
+                        for _, env_name, _ in self._extract_field_info(field, name)
+                    ):
+                        continue
                 if self._is_nested_alias_path_only_workaround(parsed_args, field_name, val):
                     # Workaround for nested alias path environment variables not being handled.
                     # See https://github.com/pydantic/pydantic-settings/issues/670
@@ -825,14 +835,13 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
 
     def _merge_parsed_list(self, parsed_list: list[str], field_name: str) -> str:
         try:
+            if any(not isinstance(item, str) for item in parsed_list):
+                # A shared parser may have already converted the items with e.g. type=int.
+                return self._serialize_value(parsed_list)
             merged_list: list[str] = []
             is_last_consumed_a_value = False
             merge_type, inferred_type = self._get_merge_parsed_list_types(parsed_list, field_name)
             for val in parsed_list:
-                if not isinstance(val, str):
-                    # If val is not a string, it's from an external parser and we can ignore parsing the rest of the
-                    # list.
-                    break
                 val = val.strip()
                 is_empty_array = False
                 is_json_array = val.startswith('[') and val.endswith(']')
