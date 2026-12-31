@@ -40,6 +40,24 @@ class TestAWSSystemsManagerSettingsSource:
     """Test AWSSystemsManagerSettingsSource."""
 
     @mock_aws
+    def test_page_without_parameters(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        class Settings(BaseSettings):
+            username: str
+
+        from botocore.stub import Stubber
+
+        client = boto3.client('ssm')
+        monkeypatch.setattr(boto3, 'client', lambda *args, **kwargs: client)
+        with Stubber(client) as stubber:
+            stubber.add_response('get_parameters_by_path', {'NextToken': 'next'})
+            stubber.add_response(
+                'get_parameters_by_path', {'Parameters': [{'Name': '/app/username', 'Value': 'alice'}]}
+            )
+            source = AWSSystemsManagerSettingsSource(Settings, '/app')
+            stubber.assert_no_pending_responses()
+        assert source() == {'username': 'alice'}
+
+    @mock_aws
     def test_repr(self) -> None:
         source = AWSSystemsManagerSettingsSource(BaseSettings, '/test-path')
         assert repr(source) == "AWSSystemsManagerSettingsSource(ssm_path='/test-path', env_nested_delimiter='/')"
