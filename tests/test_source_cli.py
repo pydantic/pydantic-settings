@@ -2502,6 +2502,28 @@ def test_cli_subcommand_with_positionals():
         get_subcommand(NotSettingsConfigDict(), cli_exit_on_error=False)
 
 
+@pytest.mark.parametrize('configured', [True, False, None, 'not a bool'])
+@pytest.mark.parametrize('override', [True, False, None])
+def test_get_subcommand_dataclass_exit_on_error(configured, override):
+    @pydantic_dataclasses.dataclass
+    class Start:
+        pass
+
+    @pydantic_dataclasses.dataclass(config=SettingsConfigDict(cli_exit_on_error=configured))
+    class App:
+        start: CliSubCommand[Start]
+
+    app = App(start=None)
+    exit_on_error = override if override is not None else configured if isinstance(configured, bool) else True
+    error = SystemExit if exit_on_error else SettingsError
+    with pytest.raises(error, match=re.escape('Error: CLI subcommand is required {start}')):
+        get_subcommand(app, cli_exit_on_error=override)
+
+    assert get_subcommand(app, is_required=False, cli_exit_on_error=override) is None
+    app.start = Start()
+    assert get_subcommand(app, cli_exit_on_error=override) is app.start
+
+
 def test_cli_union_similar_sub_models():
     class ChildA(BaseModel):
         name: str = 'child a'

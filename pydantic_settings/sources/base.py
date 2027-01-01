@@ -81,8 +81,8 @@ def get_subcommand(
     """
 
     model_cls = type(model)
-    if cli_exit_on_error is None and is_model_class(model_cls):
-        model_default = model_cls.model_config.get('cli_exit_on_error')
+    if cli_exit_on_error is None:
+        model_default = _get_model_config(model_cls).get('cli_exit_on_error')
         if isinstance(model_default, bool):
             cli_exit_on_error = model_default
     if cli_exit_on_error is None:
