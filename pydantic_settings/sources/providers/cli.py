@@ -40,7 +40,7 @@ from typing import (
     overload,
 )
 
-from pydantic import AliasChoices, AliasPath, BaseModel, Field, PrivateAttr, TypeAdapter
+from pydantic import AliasChoices, AliasPath, BaseModel, Field, Json, PrivateAttr, TypeAdapter
 from pydantic._internal._repr import Representation
 from pydantic._internal._utils import is_model_class
 from pydantic.dataclasses import is_pydantic_dataclass
@@ -1840,13 +1840,18 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         alias_default[alias_path_index] = value
         return alias_path_only_defaults[arg_name]
 
-    def _serialize_value(self, value: Any) -> str:
+    def _serialize_value(self, value: Any, field_info: FieldInfo | None = None) -> str:
         # Write enum members by value, and convert container items such as enum members,
         # dates or decimals to JSON-compatible values, so the CLI parser can read them back.
         if isinstance(value, Enum):
             value = value.value
         if value is None:
             return self.cli_parse_none_str
+        # Each Json layer needs its own JSON input, even when validation returned a string or a boolean.
+        if field_info is not None and isinstance(value, (str, bool)):
+            for md in _get_field_metadata(field_info):
+                if isinstance(md, Json):  # type: ignore[misc]
+                    value = json.dumps(value)
         if isinstance(value, timedelta) and value < timedelta(0):
             # str() writes a negative duration as a negative day plus a positive time ('-1 day, 23:59:59'), but
             # pydantic applies a leading sign to the whole duration. Write the sign and the magnitude instead, always
@@ -1999,7 +2004,10 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
 
             matched = re.match(r'(-*)(.+)', arg.preferred_arg_name)
             flag_chars, arg_name = matched.groups() if matched else ('', '')
-            value: str | list[Any] | dict[str, Any] = self._serialize_value(model_default)
+            # CliApp.run validates wrapped models again after parsing. Only encode fields on the settings
+            # instance itself, leaving wrapped and nested models on their existing serialization path.
+            json_field = field_info if not _is_submodel and type(model) is self.settings_cls else None
+            value: str | list[Any] | dict[str, Any] = self._serialize_value(model_default, json_field)
 
             if arg.is_alias_path_only:
                 # For alias path only, we won't know the complete value until we've finished parsing the entire class. In
@@ -2012,7 +2020,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     positional_args += [self._serialize_value(value) for value in model_default]
                 else:
                     # Keep an empty list as '[]' so it is not dropped and replaced by the default when parsed.
-                    positional_args.append(self._serialize_value(model_default))
+                    positional_args.append(self._serialize_value(model_default, json_field))
                 continue
 
             # Note: prepend 'no-' for boolean optional action flag if model_default value is False and flag is not a short option
