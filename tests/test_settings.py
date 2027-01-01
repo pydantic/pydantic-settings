@@ -4986,6 +4986,21 @@ def test_strict_json_coercion_does_not_select_union_branch_for_equal_string_subc
     assert Settings().values == [7]
 
 
+def test_strict_json_coercion_reuses_item_adapters(env: Any) -> None:
+    # Metadata need not be hashable.
+    Duration = Annotated[float, {'unit': 'ms'}]
+
+    class Settings(BaseSettings, strict=True):
+        values: dict[int, list[Duration]] = Field(default_factory=dict)
+
+    env.set('VALUES', '{"1": ["0.5", "1.5"], "2": ["2.5"]}')
+    with mock.patch.object(EnvSettingsSource, '_type_adapter', wraps=EnvSettingsSource._type_adapter) as adapters:
+        assert Settings().values == {1: [0.5, 1.5], 2: [2.5]}
+
+    assert adapters.call_args_list.count(mock.call(int)) == 1
+    assert adapters.call_args_list.count(mock.call(Duration)) == 1
+
+
 def test_env_parse_none_str(env):
     env.set('x', 'null')
     env.set('y', 'y_override')
