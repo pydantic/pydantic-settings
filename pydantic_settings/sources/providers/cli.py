@@ -76,6 +76,7 @@ from ..utils import (
     _get_union_members,
     _is_function,
     _is_model_or_dataclass,
+    _is_subtype_of,
     _resolve_enum_alias,
     _resolve_setting,
     _strip_annotated,
@@ -829,6 +830,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         try:
             merged_list: list[str] = []
             is_last_consumed_a_value = False
+            has_object_array = False
             merge_type, inferred_type = self._get_merge_parsed_list_types(parsed_list, field_name)
             for val in parsed_list:
                 if not isinstance(val, str):
@@ -841,6 +843,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                 if is_json_array:
                     val = val[1:-1].strip()
                     is_empty_array = not val
+                    has_object_array = has_object_array or val.startswith('{')
                 while val:
                     val = val.strip()
                     if val.startswith(','):
@@ -870,7 +873,13 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
 
             if merge_type is str:
                 return merged_list[0]
-            if merge_type is list:
+            if merge_type is list or (
+                has_object_array
+                and any(
+                    _is_subtype_of(get_origin(member) or member, (Sequence,))
+                    for member in _get_union_members(merge_type)
+                )
+            ):
                 return self._merged_list_to_str(merged_list, field_name)
             merged_dict: dict[str, str] = {}
             for item in merged_list:
