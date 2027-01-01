@@ -5029,6 +5029,18 @@ def test_cli_serialize_nested_model_falls_back_to_flags_when_json_does_not_read_
     assert CliApp.run(Cfg, cli_args=serialized_cli_args) == cfg
 
 
+def test_cli_serialize_nested_model_with_unknown_args_keeps_flags():
+    class Nested(BaseModel):
+        x: int = 0
+        extra: CliUnknownArgs = []
+
+    class Cfg(BaseModel):
+        nested: Nested = Nested()
+
+    # Unknown arguments are written on their own, so the nested model is not written as JSON.
+    assert CliApp.serialize(Cfg(nested=Nested(x=1, extra=['--custom']))) == ['--nested.x', '1', '--custom']
+
+
 def test_cli_serialize_non_default_values():
     class Cfg(BaseSettings):
         default_val: int = 123

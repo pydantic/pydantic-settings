@@ -1956,6 +1956,9 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         """
         if field_info.default is PydanticUndefined and field_info.default_factory is None:
             return None
+        if any(_CliUnknownArgs in field.metadata for field in _get_model_fields(type(model)).values()):
+            # Unknown arguments are written separately, and their capture would overwrite them in the JSON.
+            return None
         json_value = to_jsonable_python(model, by_alias=True)
         try:
             return json_value if TypeAdapter(type(model)).validate_python(json_value) == model else None
