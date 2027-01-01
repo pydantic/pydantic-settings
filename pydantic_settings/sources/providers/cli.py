@@ -801,9 +801,19 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         decode_list: list[str] = []
         is_use_decode: bool | None = None
         cli_arg_map = self._parser_map.get(field_name, {})
+        tuple_types: tuple[Any, ...] = ()
         try:
-            list_adapter: Any = TypeAdapter(cast('Any', next(iter(cli_arg_map.values())).field_info.annotation))
-            is_num_type_str = type(next(iter(list_adapter.validate_python(['1'])))) is str
+            annotation = next(iter(cli_arg_map.values())).field_info.annotation
+            members = [t for t in _get_union_members(annotation) if t is not type(None)]
+            # Integer keys describe individual AliasPath fields, not the collection itself.
+            if cli_arg_map.keys() == {None} and len(members) == 1 and _is_fixed_length_tuple(members[0]):
+                tuple_types = get_args(members[0])
+            if len(tuple_types) > 1:
+                # A single sample cannot fill a fixed tuple and can run item validators on synthetic data.
+                is_num_type_str = False
+            else:
+                list_adapter: Any = TypeAdapter(cast('Any', annotation))
+                is_num_type_str = type(next(iter(list_adapter.validate_python(['1'])))) is str
         except Exception:
             is_num_type_str = None
         for index, item in enumerate(merged_list):
@@ -816,7 +826,14 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             if is_use_decode:
                 unquoted_item = item[1:-1] if item.startswith('"') and item.endswith('"') else item
                 if _JSON_NUMBER.fullmatch(unquoted_item):
-                    item = f'"{unquoted_item}"' if is_num_type_str else unquoted_item
+                    # Preserve explicit quotes at string positions without converting bare numbers.
+                    quote = is_num_type_str or (
+                        len(tuple_types) > 1
+                        and index < len(tuple_types)
+                        and item.startswith('"')
+                        and str in _get_union_members(tuple_types[index])
+                    )
+                    item = f'"{unquoted_item}"' if quote else unquoted_item
             elif item.startswith('"') and item.endswith('"'):
                 item = item[1:-1]
             decode_list.append(item)
