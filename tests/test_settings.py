@@ -5993,6 +5993,73 @@ def test_dotenv_match_prefix(tmp_path, prefix, case_sensitive):
         assert s.model_dump() == v
 
 
+def test_dotenv_nested_bare_key_ignored(tmp_path):
+    secrets_dir = tmp_path / 'secrets'
+    secrets_dir.mkdir()
+    (secrets_dir / 'db').write_text('{"password": "from secret file", "host": "secret-host"}')
+    env_file = tmp_path / '.env'
+    env_file.write_text('NAME\nDB__PASSWORD\nDB__HOST\nDB__POOL__SIZE\n')
+
+    class Pool(BaseModel):
+        size: int = 5
+
+    class Db(BaseModel):
+        password: str | None = 'default-password'
+        host: str = 'localhost'
+        pool: Pool = Pool()
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(
+            env_file=env_file,
+            env_nested_delimiter='__',
+            secrets_dir=secrets_dir,
+        )
+
+        name: str = 'default'
+        db: Db = Db()
+
+    s = Settings()
+    assert s.name == 'default'
+    assert s.db.password == 'from secret file'
+    assert s.db.host == 'secret-host'
+    assert s.db.pool.size == 5
+
+
+def test_dotenv_nested_bare_key_preserves_env_parse_none_str(tmp_path):
+    env_file = tmp_path / '.env'
+    env_file.write_text('DB__PASSWORD\nDB__LABEL=null\n')
+
+    class Db(BaseModel):
+        password: str | None = 'default-password'
+        label: str | None = 'default-label'
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(
+            env_file=env_file,
+            env_nested_delimiter='__',
+            env_parse_none_str='null',
+        )
+
+        db: Db = Db()
+
+    s = Settings()
+    assert s.db.password == 'default-password'
+    assert s.db.label is None
+
+
+@pytest.mark.parametrize('prefix', ['APP_', ''])
+def test_dotenv_match_prefix_bare_key_ignored(tmp_path, prefix):
+    p = tmp_path / '.env'
+    p.write_text(f'{prefix}NAME\n{prefix}OTHER\n')
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_file=p, env_prefix=prefix, dotenv_filtering='match_prefix', extra='allow')
+
+        name: str = 'default'
+
+    assert Settings().model_dump() == {'name': 'default'}
+
+
 def test_dotenv_match_prefix_case_normalization_changes_length(tmp_path):
     # `'İ'.lower()` is two code points, so slicing with the raw `env_prefix` length
     # would under-strip and leave a partial prefix behind.
@@ -6750,57 +6817,3 @@ def test_debug_secret_file_resolution(env, caplog, tmp_path):
     messages = [r.getMessage() for r in caplog.records]
     assert any(f'Loading secret file: {(tmp_path / "name").resolve()}' == m for m in messages)
     assert any('Secret file not found, skipping' in m and 'missing' in m for m in messages)
-
-
-def test_dotenv_nested_bare_key_ignored(tmp_path):
-    secrets_dir = tmp_path / 'secrets'
-    secrets_dir.mkdir()
-    (secrets_dir / 'db').write_text('{"password": "from secret file", "host": "secret-host"}')
-    env_file = tmp_path / '.env'
-    env_file.write_text('NAME\nDB__PASSWORD\nDB__HOST\nDB__POOL__SIZE\n')
-
-    class Pool(BaseModel):
-        size: int = 5
-
-    class Db(BaseModel):
-        password: str | None = 'default-password'
-        host: str = 'localhost'
-        pool: Pool = Pool()
-
-    class Settings(BaseSettings):
-        model_config = SettingsConfigDict(
-            env_file=env_file,
-            env_nested_delimiter='__',
-            secrets_dir=secrets_dir,
-        )
-
-        name: str = 'default'
-        db: Db = Db()
-
-    s = Settings()
-    assert s.name == 'default'
-    assert s.db.password == 'from secret file'
-    assert s.db.host == 'secret-host'
-    assert s.db.pool.size == 5
-
-
-def test_dotenv_nested_bare_key_preserves_env_parse_none_str(tmp_path):
-    env_file = tmp_path / '.env'
-    env_file.write_text('DB__PASSWORD\nDB__LABEL=null\n')
-
-    class Db(BaseModel):
-        password: str | None = 'default-password'
-        label: str | None = 'default-label'
-
-    class Settings(BaseSettings):
-        model_config = SettingsConfigDict(
-            env_file=env_file,
-            env_nested_delimiter='__',
-            env_parse_none_str='null',
-        )
-
-        db: Db = Db()
-
-    s = Settings()
-    assert s.db.password == 'default-password'
-    assert s.db.label is None
