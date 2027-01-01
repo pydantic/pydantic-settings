@@ -129,7 +129,7 @@ class AWSSystemsManagerSettingsSource(EnvSettingsSource):
 
         parameters: dict[str, str | None] = {}
         for page in page_iterator:
-            for parameter in page['Parameters']:
+            for parameter in page.get('Parameters', []):
                 key = parameter['Name'].removeprefix(prefix)
                 parameters[key] = parameter.get('Value')
 
