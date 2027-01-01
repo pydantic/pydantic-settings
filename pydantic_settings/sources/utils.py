@@ -363,7 +363,17 @@ def _strip_annotated(annotation: Any) -> Any:
     return annotation
 
 
+def _resolve_enum_alias(annotation: Any) -> Any:
+    """The enum an alias such as `TypeAliasType('Alias', MyEnum)` refers to, otherwise the annotation unchanged.
+
+    Only aliases of an enum are resolved, so recursive aliases are never expanded.
+    """
+    resolved = _strip_annotated(_resolve_type_alias(annotation))
+    return resolved if _lenient_issubclass(resolved, Enum) else annotation
+
+
 def _annotation_enum_val_to_name(annotation: Any, value: Any) -> str | None:
+    annotation = _resolve_enum_alias(annotation)
     for type_ in (annotation, get_origin(annotation)):
         if _lenient_issubclass(type_, Enum):
             enum_type = cast('type[Enum]', type_)
@@ -377,6 +387,7 @@ def _annotation_enum_val_to_name(annotation: Any, value: Any) -> str | None:
 
 
 def _annotation_enum_name_to_val(annotation: Any, name: Any) -> Any:
+    annotation = _resolve_enum_alias(annotation)
     for type_ in (annotation, get_origin(annotation)):
         if _lenient_issubclass(type_, Enum):
             enum_type = cast('type[Enum]', type_)
@@ -523,6 +534,7 @@ __all__ = [
     '_literal_has_numeric_enum',
     '_parse_env_none_str',
     '_resolve_config_file',
+    '_resolve_enum_alias',
     '_resolve_setting',
     '_resolve_type_alias',
     '_strip_annotated',

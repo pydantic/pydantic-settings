@@ -3975,6 +3975,45 @@ def test_cli_enum_default_through_nested_annotation(capsys, monkeypatch):
         assert '(default: kiwi)' in capsys.readouterr().out
 
 
+def test_cli_enum_through_type_alias(capsys, monkeypatch):
+    class Pet(IntEnum):
+        dog = 0
+        cat = 1
+        big_bird = 2
+
+    PetAlias = typing_extensions.TypeAliasType('PetAlias', Pet)
+
+    class Cfg(BaseSettings, cli_prog_name='example.py'):
+        pet: PetAlias = Pet.dog
+        pets: list[PetAlias] = []
+
+    class KebabCfg(BaseSettings, cli_kebab_case='all'):
+        pet: PetAlias
+
+    cfg = CliApp.run(Cfg, cli_args=['--pet', 'cat', '--pets', 'cat,dog'])
+    assert cfg.model_dump() == {'pet': Pet.cat, 'pets': [Pet.cat, Pet.dog]}
+    assert CliApp.run(KebabCfg, cli_args=['--pet', 'big-bird']).pet is Pet.big_bird
+
+    with monkeypatch.context() as m:
+        m.setattr(sys, 'argv', ['example.py', '--help'])
+
+        with pytest.raises(SystemExit):
+            CliApp.run(Cfg)
+        assert (
+            capsys.readouterr().out
+            == f"""usage: example.py [-h] [--pet {{dog,cat,big_bird}}]
+                  [--pets list[{{dog,cat,big_bird}}]]
+
+{ARGPARSE_OPTIONS_TEXT}:
+  -h, --help            show this help message and exit
+  --pet {{dog,cat,big_bird}}
+                        (default: dog)
+  --pets list[{{dog,cat,big_bird}}]
+                        (default: [])
+"""
+        )
+
+
 @pytest.mark.parametrize(
     'value,expected',
     [

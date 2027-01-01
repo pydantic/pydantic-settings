@@ -75,6 +75,7 @@ from ..utils import (
     _get_union_members,
     _is_function,
     _is_model_or_dataclass,
+    _resolve_enum_alias,
     _resolve_setting,
     _strip_annotated,
     _validate_by_alias_enabled,
@@ -284,7 +285,7 @@ class _CliArg(BaseModel):
     @classmethod
     def get_enum_names(cls, annotation: Any, kebab_case: bool | Literal['all', 'no_enums'] | None) -> tuple[str, ...]:
         enum_names: tuple[str, ...] = ()
-        annotation = _strip_annotated(annotation)
+        annotation = _resolve_enum_alias(_strip_annotated(annotation))
         for type_ in get_args(annotation):
             enum_names += cls.get_enum_names(type_, kebab_case)
         if annotation and _lenient_issubclass(annotation, Enum):
@@ -1670,7 +1671,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
 
     def _metavar_format_recurse(self, obj: Any) -> str:
         """Pretty metavar representation of a type. Adapts logic from `pydantic._repr.display_as_type`."""
-        obj = _strip_annotated(obj)
+        obj = _resolve_enum_alias(_strip_annotated(obj))
         if _is_function(obj):
             # If function is locally defined use __name__ instead of __qualname__
             return obj.__name__ if '<locals>' in obj.__qualname__ else obj.__qualname__
