@@ -40,7 +40,7 @@ from typing import (
     overload,
 )
 
-from pydantic import AliasChoices, AliasPath, BaseModel, Field, PrivateAttr, TypeAdapter
+from pydantic import AliasChoices, AliasPath, BaseModel, Field, PrivateAttr, TypeAdapter, ValidationError
 from pydantic._internal._repr import Representation
 from pydantic._internal._utils import is_model_class
 from pydantic.dataclasses import is_pydantic_dataclass
@@ -67,6 +67,7 @@ from ..types import (
 from ..utils import (
     InitState,
     _annotation_contains_types,
+    _annotation_enum_name_to_val,
     _annotation_enum_val_to_name,
     _get_alias_names,
     _get_field_metadata,
@@ -75,6 +76,7 @@ from ..utils import (
     _get_union_members,
     _is_function,
     _is_model_or_dataclass,
+    _resolve_enum_alias,
     _resolve_setting,
     _strip_annotated,
     _validate_by_alias_enabled,
@@ -284,7 +286,7 @@ class _CliArg(BaseModel):
     @classmethod
     def get_enum_names(cls, annotation: Any, kebab_case: bool | Literal['all', 'no_enums'] | None) -> tuple[str, ...]:
         enum_names: tuple[str, ...] = ()
-        annotation = _strip_annotated(annotation)
+        annotation = _resolve_enum_alias(_strip_annotated(annotation))
         for type_ in get_args(annotation):
             enum_names += cls.get_enum_names(type_, kebab_case)
         if annotation and _lenient_issubclass(annotation, Enum):
@@ -814,9 +816,9 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             elif is_use_decode != is_decode:
                 raise SettingsError('Mixing Decode and NoDecode across different AliasPath fields is not allowed')
             if is_use_decode:
-                unquoted_item = item[1:-1] if item.startswith('"') and item.endswith('"') else item
-                if _JSON_NUMBER.fullmatch(unquoted_item):
-                    item = f'"{unquoted_item}"' if is_num_type_str else unquoted_item
+                # Only a bare number is given a type here; a quoted one was written as a string and stays one.
+                if _JSON_NUMBER.fullmatch(item):
+                    item = f'"{item}"' if is_num_type_str else item
             elif item.startswith('"') and item.endswith('"'):
                 item = item[1:-1]
             decode_list.append(item)
@@ -1384,6 +1386,8 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     and not getattr(field_info.annotation, '__pydantic_root_model__', False)
                     and non_recursive_sub_models
                 ):
+                    # The nested model's own option takes its value as JSON (registered in _add_parser_submodels)
+                    arg.args = [f'{flag_prefix}{name}' for name in arg_names]
                     self._add_parser_submodels(
                         parser,
                         model,
@@ -1668,7 +1672,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
 
     def _metavar_format_recurse(self, obj: Any) -> str:
         """Pretty metavar representation of a type. Adapts logic from `pydantic._repr.display_as_type`."""
-        obj = _strip_annotated(obj)
+        obj = _resolve_enum_alias(_strip_annotated(obj))
         if _is_function(obj):
             # If function is locally defined use __name__ instead of __qualname__
             return obj.__name__ if '<locals>' in obj.__qualname__ else obj.__qualname__
@@ -1840,10 +1844,20 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         alias_default[alias_path_index] = value
         return alias_path_only_defaults[arg_name]
 
-    def _serialize_value(self, value: Any) -> str:
+    def _serialize_value(
+        self, value: Any, bytes_mode: Literal['utf8', 'base64', 'hex'], arg: _CliArg | None = None
+    ) -> str:
         # Write enum members by value, and convert container items such as enum members,
         # dates or decimals to JSON-compatible values, so the CLI parser can read them back.
         if isinstance(value, Enum):
+            # The parser resolves enum names before values and, in kebab-case mode,
+            # rejects underscores even when a value matches the member's own name.
+            if arg is not None and not arg.is_alias_path_only and isinstance(value.value, str):
+                kebab = self.cli_kebab_case == 'all'
+                name = value.value.replace('-', '_') if kebab else value.value
+                member = _annotation_enum_name_to_val(arg.field_info.annotation, name)
+                if member is not None and (member is not value or (kebab and '_' in value.value)):
+                    return _CliArg.get_kebab_case(value.name, kebab)
             value = value.value
         if value is None:
             return self.cli_parse_none_str
@@ -1854,14 +1868,13 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             magnitude = -value
             return f'-{magnitude.days} days, {magnitude - timedelta(days=magnitude.days)}'
         if isinstance(value, bytes):
-            return self._to_jsonable(value)
+            return self._to_jsonable(value, bytes_mode)
         if isinstance(value, (Mapping, Sequence, AbstractSet)) and not isinstance(value, (str, bytes, bytearray)):
-            return json.dumps(self._to_jsonable(value))
+            return json.dumps(self._to_jsonable(value, bytes_mode))
         return str(value)
 
-    def _to_jsonable(self, value: Any) -> Any:
-        # Write bytes in the encoding the CLI parser reads them back with (`val_json_bytes`).
-        bytes_mode = self.config.get('val_json_bytes', 'utf8')
+    @staticmethod
+    def _to_jsonable(value: Any, bytes_mode: Literal['utf8', 'base64', 'hex']) -> Any:
         try:
             return to_jsonable_python(value, bytes_mode=bytes_mode)
         except UnicodeDecodeError as e:
@@ -1944,6 +1957,25 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             return [f'{arg_name}={value}']
         return [arg_name, value]
 
+    @staticmethod
+    def _nested_model_json(field_info: FieldInfo, model: Any) -> Any:
+        """The value of a nested model field as JSON, if per-field flags can't represent it.
+
+        Nested values are only written when they differ from the nested class defaults, but parsing starts from the
+        field's own default (`None`, an instance or a factory). In that case the whole value is written as JSON, if it
+        validates back to the same model (e.g. a field set through a validation-only `AliasPath` does not).
+        """
+        if field_info.default is PydanticUndefined and field_info.default_factory is None:
+            return None
+        if any(_CliUnknownArgs in field.metadata for field in _get_model_fields(type(model)).values()):
+            # Unknown arguments are written separately, and their capture would overwrite them in the JSON.
+            return None
+        json_value = to_jsonable_python(model, by_alias=True)
+        try:
+            return json_value if TypeAdapter(type(model)).validate_python(json_value) == model else None
+        except ValidationError:
+            return None
+
     def _serialized_args(
         self,
         model: PydanticModel,
@@ -1957,7 +1989,10 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         positional_args: list[str | list[Any] | dict[str, Any]] = []
         subcommand_args: list[str] = []
         unknown_args: list[str] = []
-        for field_name, field_info in _get_model_fields(type(model) if _is_submodel else self.settings_cls).items():
+        model_cls = type(model) if _is_submodel else self.settings_cls
+        # Each nested model validates its own bytes, independently of the root settings.
+        bytes_mode = _get_model_config(model_cls).get('val_json_bytes', 'utf8')
+        for field_name, field_info in _get_model_fields(model_cls).items():
             model_default = getattr(model, field_name)
             if field_info.default == model_default:
                 continue
@@ -1984,6 +2019,10 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                 subcommand_args += self._flatten_serialized_args(sub_args, positionals_first)
                 continue
             if _is_model_or_dataclass(type(model_default)):
+                json_value = self._nested_model_json(field_info, model_default)
+                if json_value is not None:
+                    optional_args += [arg.preferred_arg_name, json_value]
+                    continue
                 sub_args = self._serialized_args(
                     model_default,
                     list_style=list_style,
@@ -1991,7 +2030,8 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     positionals_first=positionals_first,
                     _is_submodel=True,
                 )
-                optional_args += sub_args['optional']
+                # A required nested model left at its class defaults has no flags, but must still be given.
+                optional_args += sub_args['optional'] if any(sub_args.values()) else [arg.preferred_arg_name, '{}']
                 positional_args += sub_args['positional']
                 subcommand_args += sub_args['subcommand']
                 unknown_args += sub_args['unknown']
@@ -1999,7 +2039,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
 
             matched = re.match(r'(-*)(.+)', arg.preferred_arg_name)
             flag_chars, arg_name = matched.groups() if matched else ('', '')
-            value: str | list[Any] | dict[str, Any] = self._serialize_value(model_default)
+            value: str | list[Any] | dict[str, Any] = self._serialize_value(model_default, bytes_mode, arg)
 
             if arg.is_alias_path_only:
                 # For alias path only, we won't know the complete value until we've finished parsing the entire class. In
@@ -2009,10 +2049,10 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
 
             if _CliPositionalArg in field_info.metadata:
                 if isinstance(model_default, list) and (model_default or arg.is_no_decode):
-                    positional_args += [self._serialize_value(value) for value in model_default]
+                    positional_args += [self._serialize_value(value, bytes_mode) for value in model_default]
                 else:
                     # Keep an empty list as '[]' so it is not dropped and replaced by the default when parsed.
-                    positional_args.append(self._serialize_value(model_default))
+                    positional_args.append(self._serialize_value(model_default, bytes_mode, arg))
                 continue
 
             # Note: prepend 'no-' for boolean optional action flag if model_default value is False and flag is not a short option

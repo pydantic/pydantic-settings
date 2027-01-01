@@ -3473,6 +3473,26 @@ def test_secrets_case_insensitive(tmp_path):
     assert settings == {'secret_var': 'foo_env_value_str'}
 
 
+@pytest.mark.parametrize('names', [['MY_SECRET', 'my_secret'], ['my_secret', 'MY_SECRET']])
+def test_secrets_find_case_path_prefers_exact_name(tmp_path, monkeypatch, names):
+    monkeypatch.setattr(Path, 'iterdir', lambda self: iter([self / n for n in names]))
+
+    found = SecretsSettingsSource.find_case_path(tmp_path, 'my_secret', False)
+    assert found == tmp_path / 'my_secret'
+
+
+def test_secrets_find_case_path_case_insensitive_fallback(tmp_path, monkeypatch):
+    names = ['OTHER', 'My_Secret', 'MY_SECRET']
+    monkeypatch.setattr(Path, 'iterdir', lambda self: iter([self / n for n in names]))
+
+    assert SecretsSettingsSource.find_case_path(tmp_path, 'my_secret', False) == tmp_path / 'My_Secret'
+    assert SecretsSettingsSource.find_case_path(tmp_path, 'my_secret', True) is None
+
+
+def test_secrets_find_case_path_not_found(tmp_path):
+    assert SecretsSettingsSource.find_case_path(tmp_path, 'my_secret', False) is None
+
+
 def test_secrets_path_url(tmp_path):
     (tmp_path / 'foo').write_text('http://www.example.com')
     (tmp_path / 'bar').write_text('snap')
@@ -4664,6 +4684,32 @@ def test_settings_converts_json_items_through_named_type_aliases(env, tmp_path, 
     assert settings.numbers == [4, 5]
     assert settings.fruits[0] is FruitsEnum.kiwi
     assert settings.fruits[1] is FruitsEnum.lime
+
+
+def test_env_parse_enums_through_enum_type_alias(env):
+    T = TypeVar('T')
+    Values = TypeAliasType('Values', list[T], type_params=(T,))
+    FruitAlias = TypeAliasType('FruitAlias', FruitsEnum)
+
+    class NestedEnum(BaseModel):
+        fruit: FruitAlias
+
+    class Settings(BaseSettings, env_parse_enums=True, env_nested_delimiter='__'):
+        fruit: FruitAlias
+        fruits: list[FruitAlias]
+        aliased_fruits: Values[FruitAlias]
+        nested: NestedEnum
+
+    env.set('fruit', 'kiwi')
+    env.set('fruits', '["kiwi", "lime"]')
+    env.set('aliased_fruits', '["lime"]')
+    env.set('nested__fruit', 'lime')
+
+    settings = Settings()
+    assert settings.fruit is FruitsEnum.kiwi
+    assert settings.fruits == [FruitsEnum.kiwi, FruitsEnum.lime]
+    assert settings.aliased_fruits == [FruitsEnum.lime]
+    assert settings.nested.fruit is FruitsEnum.lime
 
 
 def test_env_parse_enums(env):
@@ -5991,6 +6037,73 @@ def test_dotenv_match_prefix(tmp_path, prefix, case_sensitive):
         else:
             v = {'a': 'foo', 'b': 'x', 'test_a': 'bar', 'test_b': 'y'}
         assert s.model_dump() == v
+
+
+def test_dotenv_nested_bare_key_ignored(tmp_path):
+    secrets_dir = tmp_path / 'secrets'
+    secrets_dir.mkdir()
+    (secrets_dir / 'db').write_text('{"password": "from secret file", "host": "secret-host"}')
+    env_file = tmp_path / '.env'
+    env_file.write_text('NAME\nDB__PASSWORD\nDB__HOST\nDB__POOL__SIZE\n')
+
+    class Pool(BaseModel):
+        size: int = 5
+
+    class Db(BaseModel):
+        password: str | None = 'default-password'
+        host: str = 'localhost'
+        pool: Pool = Pool()
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(
+            env_file=env_file,
+            env_nested_delimiter='__',
+            secrets_dir=secrets_dir,
+        )
+
+        name: str = 'default'
+        db: Db = Db()
+
+    s = Settings()
+    assert s.name == 'default'
+    assert s.db.password == 'from secret file'
+    assert s.db.host == 'secret-host'
+    assert s.db.pool.size == 5
+
+
+def test_dotenv_nested_bare_key_preserves_env_parse_none_str(tmp_path):
+    env_file = tmp_path / '.env'
+    env_file.write_text('DB__PASSWORD\nDB__LABEL=null\n')
+
+    class Db(BaseModel):
+        password: str | None = 'default-password'
+        label: str | None = 'default-label'
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(
+            env_file=env_file,
+            env_nested_delimiter='__',
+            env_parse_none_str='null',
+        )
+
+        db: Db = Db()
+
+    s = Settings()
+    assert s.db.password == 'default-password'
+    assert s.db.label is None
+
+
+@pytest.mark.parametrize('prefix', ['APP_', ''])
+def test_dotenv_match_prefix_bare_key_ignored(tmp_path, prefix):
+    p = tmp_path / '.env'
+    p.write_text(f'{prefix}NAME\n{prefix}OTHER\n')
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_file=p, env_prefix=prefix, dotenv_filtering='match_prefix', extra='allow')
+
+        name: str = 'default'
+
+    assert Settings().model_dump() == {'name': 'default'}
 
 
 def test_dotenv_match_prefix_case_normalization_changes_length(tmp_path):
