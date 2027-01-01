@@ -1930,6 +1930,55 @@ def test_cli_list_numbers_not_written_as_json(arg_spaces):
 
 
 @pytest.mark.parametrize('arg_spaces', [no_add_cli_arg_spaces, add_cli_arg_spaces])
+def test_cli_list_quoted_number_like_strings(arg_spaces):
+    class FolderCode(StrEnum):
+        YEAR = '2024'
+        PHOTOS = 'photos'
+
+    class Backup(BaseSettings):
+        folders: list[Path] = []
+        secrets: list[SecretStr] = []
+        blobs: list[bytes] = []
+        codes: list[FolderCode] = []
+        single_folder: list[Path] = []
+        pair: tuple[Path, int] | None = None
+        var_folders: tuple[Path, ...] = ()
+        multi_folders: list[Path] | list[int] = []
+
+    cfg = CliApp.run(
+        Backup,
+        cli_args=[
+            '--folders',
+            arg_spaces('["2024", "photos"]'),
+            '--secrets',
+            arg_spaces('["2024", "token"]'),
+            '--blobs',
+            arg_spaces('["2024", "raw"]'),
+            '--codes',
+            arg_spaces('["2024", "photos"]'),
+            '--single_folder',
+            arg_spaces('"2024"'),
+            '--pair',
+            arg_spaces('["2024", 2]'),
+            '--var_folders',
+            arg_spaces('["2024", "photos"]'),
+            '--multi_folders',
+            arg_spaces('["2024"]'),
+        ],
+    )
+
+    # A quoted number-like item was written as a string, so it stays one.
+    assert cfg.folders == [Path('2024'), Path('photos')]
+    assert [s.get_secret_value() for s in cfg.secrets] == ['2024', 'token']
+    assert cfg.blobs == [b'2024', b'raw']
+    assert cfg.codes == [FolderCode.YEAR, FolderCode.PHOTOS]
+    assert cfg.single_folder == [Path('2024')]
+    assert cfg.pair == (Path('2024'), 2)
+    assert cfg.var_folders == (Path('2024'), Path('photos'))
+    assert cfg.multi_folders == [Path('2024')]
+
+
+@pytest.mark.parametrize('arg_spaces', [no_add_cli_arg_spaces, add_cli_arg_spaces])
 @pytest.mark.parametrize('prefix', ['', 'child.'])
 def test_cli_dict_arg(prefix, arg_spaces):
     class Child(BaseModel):

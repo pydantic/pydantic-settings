@@ -816,9 +816,9 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             elif is_use_decode != is_decode:
                 raise SettingsError('Mixing Decode and NoDecode across different AliasPath fields is not allowed')
             if is_use_decode:
-                unquoted_item = item[1:-1] if item.startswith('"') and item.endswith('"') else item
-                if _JSON_NUMBER.fullmatch(unquoted_item):
-                    item = f'"{unquoted_item}"' if is_num_type_str else unquoted_item
+                # Only a bare number is given a type here; a quoted one was written as a string and stays one.
+                if _JSON_NUMBER.fullmatch(item):
+                    item = f'"{item}"' if is_num_type_str else item
             elif item.startswith('"') and item.endswith('"'):
                 item = item[1:-1]
             decode_list.append(item)
