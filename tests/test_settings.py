@@ -1601,6 +1601,248 @@ def test_init_kwargs_shared_alias_choices(case_sensitive, values, expected):
     settings = Settings.model_validate(InitSettingsSource(Settings, values)())
     assert (settings.read_timeout, settings.write_timeout) == expected
 
+    settings = Settings(**values)
+    assert (settings.read_timeout, settings.write_timeout) == expected
+
+
+def test_init_fallback_alias_is_another_fields_primary_alias(env):
+    class Settings(BaseSettings):
+        read_timeout: int = Field(validation_alias=AliasChoices('READ_TIMEOUT', 'TIMEOUT'))
+        timeout: int = Field(validation_alias='TIMEOUT')
+
+    settings = Settings(READ_TIMEOUT=0, TIMEOUT=30)
+    assert (settings.read_timeout, settings.timeout) == (0, 30)
+
+    env.set('TIMEOUT', '30')
+    settings = Settings(READ_TIMEOUT=0)
+    assert (settings.read_timeout, settings.timeout) == (0, 30)
+
+
+@pytest.mark.parametrize('read_first', [True, False])
+def test_init_fallback_does_not_populate_a_sibling_with_the_same_primary_alias(read_first):
+    class ReadFirst(BaseSettings):
+        read_timeout: int = Field(2, validation_alias=AliasChoices('TIMEOUT', 'READ_TIMEOUT'))
+        timeout: int = Field(1, validation_alias='TIMEOUT')
+
+    class TimeoutFirst(BaseSettings):
+        timeout: int = Field(1, validation_alias='TIMEOUT')
+        read_timeout: int = Field(2, validation_alias=AliasChoices('TIMEOUT', 'READ_TIMEOUT'))
+
+    settings_cls = ReadFirst if read_first else TimeoutFirst
+    settings = settings_cls(READ_TIMEOUT=30)
+    assert (settings.timeout, settings.read_timeout) == (1, 30)
+
+    settings = settings_cls(TIMEOUT=5)
+    assert (settings.timeout, settings.read_timeout) == (5, 5)
+
+
+def test_init_fallback_preserves_a_field_name_matching_the_alias_in_a_different_case():
+    class Settings(BaseSettings, populate_by_name=True):
+        timeout: int = Field(1, validation_alias='TIMEOUT')
+        read_timeout: int = Field(2, validation_alias=AliasChoices('TIMEOUT', 'READ_TIMEOUT'))
+
+    settings = Settings(read_timeout=30)
+    assert (settings.timeout, settings.read_timeout) == (1, 30)
+
+
+@pytest.mark.parametrize('source', ['env', 'prefix', 'json', 'mixed'])
+def test_init_fallback_with_shared_primary_alias_and_env_override(env, tmp_path, source):
+    class Settings(BaseSettings):
+        timeout: int = Field(1, validation_alias='TIMEOUT')
+        read_timeout: int = Field(2, validation_alias=AliasChoices('TIMEOUT', 'READ_TIMEOUT'))
+
+        @classmethod
+        def settings_customise_sources(cls, settings_cls, init_settings, env_settings, **kwargs):
+            if source in ('json', 'mixed'):
+                return JsonConfigSettingsSource(settings_cls, tmp_path / 'settings.json'), init_settings
+            if source == 'prefix':
+                return EnvSettingsSource(settings_cls, env_prefix='APP_', env_prefix_target='all'), init_settings
+            return env_settings, init_settings
+
+    env.set('TIMEOUT', '15')
+    env.set('APP_TIMEOUT', '15')
+    (tmp_path / 'settings.json').write_text('{"TIMEOUT": 15}')
+    settings = Settings(READ_TIMEOUT=30)
+    assert (settings.timeout, settings.read_timeout) == (15, 15)
+
+    env.pop('TIMEOUT')
+    env.pop('APP_TIMEOUT')
+    env.set('READ_TIMEOUT', '15')
+    env.set('APP_READ_TIMEOUT', '15')
+    (tmp_path / 'settings.json').write_text('{"Read_Timeout": 15}' if source == 'mixed' else '{"READ_TIMEOUT": 15}')
+    settings = Settings(READ_TIMEOUT=30)
+    assert (settings.timeout, settings.read_timeout) == (1, 15)
+
+
+def test_init_shared_alias_preserves_custom_source_fallback():
+    class Settings(BaseSettings):
+        timeout: int = Field(1, validation_alias=AliasChoices('TIMEOUT', 'OTHER'))
+        read_timeout: int = Field(2, validation_alias=AliasChoices('TIMEOUT', 'READ_TIMEOUT'))
+
+        @classmethod
+        def settings_customise_sources(cls, settings_cls, init_settings, **kwargs):
+            return (lambda: {'OTHER': 9}), init_settings
+
+    settings = Settings(READ_TIMEOUT=30, TimeOut=15)
+    assert (settings.timeout, settings.read_timeout) == (9, 15)
+
+
+def test_shared_primary_alias_keeps_distinct_env_fallbacks(env):
+    class Settings(BaseSettings):
+        read_timeout: int = Field(validation_alias=AliasChoices('TIMEOUT', 'READ_TIMEOUT'))
+        read_limit: int = Field(validation_alias='READ_TIMEOUT')
+        write_timeout: int = Field(validation_alias=AliasChoices('TIMEOUT', 'WRITE_TIMEOUT'))
+
+        @classmethod
+        def settings_customise_sources(cls, settings_cls, init_settings, env_settings, **kwargs):
+            return env_settings, init_settings
+
+    env.set('READ_TIMEOUT', '120')
+    env.set('WRITE_TIMEOUT', '130')
+    settings = Settings(WRITE_TIMEOUT=30)
+    assert (settings.read_timeout, settings.read_limit, settings.write_timeout) == (120, 120, 130)
+
+
+def test_discarded_env_fallback_does_not_replace_an_earlier_alias(env):
+    class Settings(BaseSettings):
+        read: list[int] = Field(validation_alias=AliasChoices('DEFAULT', 'READ'))
+        write: list[int] = Field([2], validation_alias=AliasChoices('DEFAULT', 'WRITE'))
+
+        @classmethod
+        def settings_customise_sources(cls, settings_cls, init_settings, env_settings, **kwargs):
+            return env_settings, init_settings
+
+    env.set('READ', '[120]')
+    env.set('WRITE', 'null')
+    settings = Settings(READ=[20])
+    assert (settings.read, settings.write) == ([120], [2])
+
+
+def test_init_shared_alias_with_case_insensitive_fallback():
+    class Settings(BaseSettings):
+        read: int = Field(1, validation_alias=AliasChoices('READ', 'DEFAULT'))
+        write: int = Field(2, validation_alias=AliasChoices('DEFAULT', 'WRITE'))
+
+    settings = Settings(READ=11, write=10)
+    assert (settings.read, settings.write) == (11, 10)
+
+
+@pytest.mark.parametrize('as_function', [True, False])
+def test_shared_alias_in_raw_source_precedes_init(as_function):
+    class CustomSource(PydanticBaseSettingsSource):
+        def get_field_value(self, field, field_name):
+            raise NotImplementedError
+
+        def __call__(self):
+            return {'READ': 100}
+
+    class Settings(BaseSettings):
+        read: int = Field(1, validation_alias=AliasChoices('READ', 'WRITE'))
+        write: int = Field(2, validation_alias=AliasChoices('WRITE', 'READ'))
+
+        @classmethod
+        def settings_customise_sources(cls, settings_cls, init_settings, **kwargs):
+            source = CustomSource(settings_cls)
+            return (source.__call__ if as_function else source), init_settings
+
+    settings = Settings(WRITE=10)
+    assert (settings.read, settings.write) == (100, 100)
+
+
+@pytest.mark.parametrize('inspect_init', [True, False])
+def test_shared_alias_without_init_source(inspect_init):
+    class Settings(BaseSettings):
+        default: int = Field(1, validation_alias='DEFAULT')
+        read: int = Field(2, validation_alias=AliasChoices('DEFAULT', 'READ'))
+
+        @classmethod
+        def settings_customise_sources(cls, settings_cls, init_settings, **kwargs):
+            if inspect_init:
+                init_settings()
+            return ((lambda: {'READ': 101}),)
+
+    settings = Settings(DEFAULT=10, READ=11)
+    assert (settings.default, settings.read) == (1, 101)
+    assert settings == Settings()
+
+
+def test_shared_alias_with_a_custom_source_between_init_and_env(env):
+    class Settings(BaseSettings):
+        read: int = Field(1, validation_alias=AliasChoices('READ', 'TIMEOUT'))
+        write: int = Field(2, validation_alias=AliasChoices('TIMEOUT', 'WRITE'))
+
+        @classmethod
+        def settings_customise_sources(cls, settings_cls, init_settings, env_settings, **kwargs):
+            return init_settings, (lambda: {'WRITE': 102}), env_settings
+
+    env.set('TIMEOUT', '201')
+    settings = Settings(READ=10)
+    assert (settings.read, settings.write) == (10, 102)
+
+
+def test_init_preserves_unrelated_custom_inputs(env):
+    class Settings(BaseSettings, extra='allow'):
+        port: int = Field(80, validation_alias=AliasChoices('PORT', 'OLD_PORT'))
+        verbose: bool = False
+
+        @classmethod
+        def settings_customise_sources(cls, settings_cls, init_settings, env_settings, **kwargs):
+            return init_settings, (lambda: {'OLD_PORT': 8081}), env_settings
+
+    env.set('PORT', '8080')
+    normal = Settings()
+    verbose = Settings(verbose=True)
+    assert verbose.port == normal.port == 8080
+    assert verbose.model_extra == normal.model_extra == {'OLD_PORT': 8081}
+
+
+def test_init_shared_alias_does_not_leak_another_fields_normalized_key():
+    class Settings(BaseSettings):
+        read_timeout: int = Field(1, validation_alias=AliasChoices('READ_TIMEOUT', 'TIMEOUT'))
+        timeout: int = Field(validation_alias=AliasChoices('TIMEOUT', 'OLD_TIMEOUT'))
+
+    settings = Settings(OLD_TIMEOUT=30)
+    assert (settings.read_timeout, settings.timeout) == (1, 30)
+
+
+@pytest.mark.parametrize('override', ['0', '30'])
+def test_init_shared_alias_preserves_higher_priority_env_override(env, override):
+    class Settings(BaseSettings):
+        read_timeout: int = Field(validation_alias=AliasChoices('READ_TIMEOUT', 'TIMEOUT'))
+        connect_timeout: int = Field(5, validation_alias=AliasChoices('CONNECT_TIMEOUT', 'READ_TIMEOUT'))
+        write_timeout: int = Field(validation_alias=AliasChoices('WRITE_TIMEOUT', 'TIMEOUT'))
+
+        @classmethod
+        def settings_customise_sources(cls, settings_cls, init_settings, env_settings, **kwargs):
+            return env_settings, init_settings
+
+    env.set('WRITE_TIMEOUT', override)
+    settings = Settings(TIMEOUT=30)
+    assert (settings.read_timeout, settings.connect_timeout, settings.write_timeout) == (30, 5, int(override))
+
+    # The shared name itself may be another field's preferred key.
+    class Extended(Settings):
+        timeout: int = Field(validation_alias=AliasChoices('TIMEOUT', 'OLD_TIMEOUT'))
+
+    env.set('OLD_TIMEOUT', '30')
+    extended = Extended(TIMEOUT=30)
+    assert (extended.read_timeout, extended.connect_timeout, extended.write_timeout, extended.timeout) == (
+        30,
+        5,
+        int(override),
+        30,
+    )
+
+
+def test_init_shared_alias_with_serialized_input():
+    class Settings(BaseSettings, nested_model_default_partial_update=True):
+        read: list[int] = Field(validation_alias=AliasChoices('READ', 'BOTH'))
+        write: list[int] = Field(validation_alias=AliasChoices('WRITE', 'BOTH'))
+        other: list[int] = Field([5], validation_alias=AliasChoices('OTHER', 'READ', 'WRITE'))
+
+    settings = Settings(BOTH=[30])
+    assert (settings.read, settings.write, settings.other) == ([30], [30], [5])
+
 
 @pytest.mark.parametrize('read_first', [True, False])
 def test_init_kwargs_shared_alias_choices_defaults_and_case_insensitive_input(read_first):
