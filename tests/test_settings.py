@@ -5618,6 +5618,26 @@ def test_case_insensitive_nested_alias(env):
     assert s.model_dump() == {'nEstEd': {'BaR': 123, 'FOO': 'string'}}
 
 
+def test_case_insensitive_nested_alias_scan(env):
+    from pydantic_settings.sources import base
+
+    class NestedSettings(BaseModel):
+        first: int = Field(validation_alias=AliasChoices('Value', 'Other'))
+        second: int = Field(0, alias='VALUE')
+        Last: int
+
+    class Settings(BaseSettings):
+        nested: NestedSettings
+
+    env.set('NESTED', '{"last": 3, "value": 1, "extra": 4}')
+    source = EnvSettingsSource(Settings)
+    with mock.patch.object(base, '_get_alias_names', wraps=base._get_alias_names) as aliases:
+        assert source() == {'nested': {'Last': 3, 'Value': 1, 'extra': 4}}
+
+    # Each declared field needs to be inspected at most once, even for unknown keys.
+    assert aliases.call_count <= len(NestedSettings.model_fields)
+
+
 def test_case_insensitive_nested_list(env):
     class NestedSettings(BaseModel):
         FOO: list[str]
