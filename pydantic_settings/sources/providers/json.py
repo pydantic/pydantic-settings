@@ -45,10 +45,14 @@ class JsonConfigSettingsSource(InitSettingsSource, ConfigFileSourceMixin):
         encoding = self.json_file_encoding if self.json_file_encoding is not None else 'utf-8'
         with file_path.open(encoding=encoding) as json_file:
             content = json_file.read()
-        # An empty (or whitespace-only) file is not valid JSON; treat it as an empty
-        # mapping so it falls back to defaults, mirroring `YamlConfigSettingsSource`'s
-        # `yaml.safe_load(...) or {}` (and `tomllib`, which returns `{}` for an empty file).
-        return json.loads(content) if content.strip() else {}
+        if not content.strip():
+            return {}
+        data = json.loads(content)
+        if data is None:
+            return {}
+        if not isinstance(data, dict):
+            raise TypeError(f'JSON config file "{file_path}" must contain a JSON object, got {type(data).__name__}.')
+        return data
 
     def __repr__(self) -> str:
         return f'{self.__class__.__name__}(json_file={self.json_file_path})'
