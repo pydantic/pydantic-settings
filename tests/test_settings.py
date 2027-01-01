@@ -4395,6 +4395,39 @@ def test_nested_discriminated_union_shared_field_name_dotenv(tmp_path):
     assert Settings().cache == Cluster(hosts=['n1', 'n2'])
 
 
+@pytest.mark.parametrize('discriminator', [Discriminator('kind'), Field(discriminator='kind')])
+def test_nested_discriminated_union_shared_field_name_optional(env, discriminator):
+    """The discriminator is also read from an `Annotated` union that is wrapped in `Optional`."""
+
+    class Redis(BaseModel):
+        kind: Literal['redis'] = 'redis'
+        hosts: str = ''
+
+    class Cluster(BaseModel):
+        kind: Literal['cluster'] = 'cluster'
+        hosts: list[str] = []
+
+    class App(BaseModel):
+        cache: Annotated[Cluster | Redis, discriminator] | None = None
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__')
+
+        cache: Annotated[Redis | Cluster, discriminator] | None = None
+        app: App = App()
+
+    assert Settings().cache is None
+
+    env.set('cache__kind', 'cluster')
+    env.set('cache__hosts', '["n1", "n2"]')
+    env.set('app__cache__kind', 'redis')
+    env.set('app__cache__hosts', '["n3"]')
+
+    s = Settings()
+    assert s.cache == Cluster(hosts=['n1', 'n2'])
+    assert s.app.cache == Redis(hosts='["n3"]')
+
+
 def test_nested_model_case_insensitive(env):
     class SubSubSub(BaseModel):
         VaL3: str
