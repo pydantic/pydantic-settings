@@ -67,6 +67,7 @@ from ..types import (
 from ..utils import (
     InitState,
     _annotation_contains_types,
+    _annotation_enum_name_to_val,
     _annotation_enum_val_to_name,
     _get_alias_names,
     _get_field_metadata,
@@ -76,6 +77,7 @@ from ..utils import (
     _is_function,
     _is_model_or_dataclass,
     _resolve_setting,
+    _resolve_type_alias,
     _strip_annotated,
     _validate_by_alias_enabled,
     _validate_by_name_enabled,
@@ -749,6 +751,39 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     parsed_args[field_name] = snake_val
 
         return selected_subcommands
+
+    def _collection_enum_lookup(self, annotation: Any) -> Callable[[Any, str], Enum | None]:
+        # A new spelling must not steal a value from another branch of a union.
+        if self.cli_kebab_case == 'all' and not self._contains_ambiguous_union(annotation):
+            return self._lookup_kebab_enum_member
+        return super()._collection_enum_lookup(annotation)
+
+    @staticmethod
+    def _contains_ambiguous_union(annotation: Any, _seen_aliases: tuple[Any, ...] = ()) -> bool:
+        annotation = _strip_annotated(annotation)
+        resolved = _resolve_type_alias(annotation)
+        if resolved is not annotation:
+            return annotation not in _seen_aliases and CliSettingsSource._contains_ambiguous_union(
+                resolved, (*_seen_aliases, annotation)
+            )
+        args = get_args(annotation)
+        if is_union_origin(get_origin(annotation)) and sum(arg is not type(None) for arg in args) > 1:
+            return True
+        return any(CliSettingsSource._contains_ambiguous_union(arg, _seen_aliases) for arg in args)
+
+    @staticmethod
+    def _lookup_kebab_enum_member(annotation: Any, name: str) -> Enum | None:
+        member = _annotation_enum_name_to_val(annotation, name)
+        if member is not None or '-' not in name:
+            return member
+
+        kebab_member = _annotation_enum_name_to_val(annotation, name.replace('-', '_'))
+        if kebab_member is not None and any(
+            isinstance(item.value, str) and item.value == name for item in type(kebab_member)
+        ):
+            # Keep an existing string enum value round-trippable when a kebab name would shadow it.
+            return None
+        return kebab_member
 
     def _is_nested_alias_path_only_workaround(
         self, parsed_args: dict[str, list[str] | str], field_name: str, val: list[str]
