@@ -31,6 +31,7 @@ from pydantic import (
     AliasGenerator,
     AliasPath,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Discriminator,
     Field,
@@ -2727,6 +2728,81 @@ def test_env_union_without_complex_subfields_does_not_parse_json(env):
     env.set('content', '2020-07-05T00:00:00Z')
     s = Settings()
     assert s.content == '2020-07-05T00:00:00Z'
+
+
+def split_commas(value: Any) -> Any:
+    return value.split(',') if isinstance(value, str) else value
+
+
+@pytest.mark.parametrize('nested', [False, True])
+@pytest.mark.parametrize(
+    'field_type,env_value,expected',
+    [
+        # the number or boolean doesn't fit the union, but the text does
+        (str | list[str], '123', '123'),
+        (str | list[str], '1.50', '1.50'),
+        (list[str] | str, 'true', 'true'),
+        (str | dict[str, str] | None, '123', '123'),
+        (SecretStr | list[SecretStr], '123', SecretStr('123')),
+        (TypeAliasType('Value', list[str] | str), '123', '123'),
+        (Annotated[list[str], NoDecode, BeforeValidator(split_commas)] | None, '3.10', ['3.10']),
+        # the number or boolean fits the union
+        (list[str] | int, '123', 123),
+        (int | str | list[str], '123', 123),
+        (list[str] | bool, 'true', True),
+        # any other JSON value is used as is
+        (str | list[str], '["123"]', ['123']),
+        (str | list[str], '"123"', '123'),
+    ],
+)
+def test_env_union_with_complex_subfields_number_or_bool(env, nested, field_type, env_value, expected):
+    class SubModel(BaseModel):
+        value: field_type
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__')
+        content: SubModel if nested else field_type
+
+    env.set('content__value' if nested else 'content', env_value)
+    assert Settings().model_dump() == {'content': {'value': expected} if nested else expected}
+
+
+def test_env_union_with_complex_subfields_number_before_validator(env):
+    class Settings(BaseSettings):
+        ids: list[int] | str
+        optional_ids: list[int] | None
+
+        # gets the text '1', like it gets '1,2'
+        @field_validator('ids', mode='before')
+        @classmethod
+        def split_ids(cls, v: Any) -> Any:
+            return split_commas(v)
+
+        # gets the number 1, as the text doesn't fit `list[int] | None` either
+        @field_validator('optional_ids', mode='before')
+        @classmethod
+        def wrap_id(cls, v: Any) -> Any:
+            return [v] if isinstance(v, int) else v
+
+    env.set('ids', '1')
+    env.set('optional_ids', '1')
+    assert Settings().model_dump() == {'ids': [1], 'optional_ids': [1]}
+
+
+def test_env_union_with_complex_subfields_number_local_type(env):
+    class Child(BaseModel):
+        n: int
+
+    @dataclasses.dataclass
+    class Parent:
+        # only resolvable in this function, so the value can't be checked against the union on its own
+        child: 'Child | None' = None
+
+    class Settings(BaseSettings):
+        content: Parent | int
+
+    env.set('content', '123')
+    assert Settings().content == 123
 
 
 test_env_file = """\
