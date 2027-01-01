@@ -5,10 +5,11 @@ from __future__ import annotations as _annotations
 from collections.abc import Sequence
 from importlib.resources.abc import Traversable as Traversable  # noqa: PLC0414  (explicit re-export)
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 if TYPE_CHECKING:
     from pydantic._internal._dataclasses import PydanticDataclass
+    from pydantic.fields import FieldInfo
     from pydantic.main import BaseModel
 
     PydanticModel = PydanticDataclass | BaseModel
@@ -18,6 +19,17 @@ else:
 
 class EnvNoneType(str):
     pass
+
+
+class FieldEnvVarNames(NamedTuple):
+    """The environment variable names read for a field, as listed by `EnvSettingsSource.get_env_var_names`."""
+
+    path: tuple[str, ...]
+    """The field names leading to the field, from the settings class down."""
+    env_var_names: tuple[str, ...]
+    """The environment variable names read for the field, in the order they are tried."""
+    field_info: FieldInfo
+    """The field."""
 
 
 class NoDecode:
@@ -93,6 +105,7 @@ __all__ = [
     'DotenvType',
     'EnvNoneType',
     'EnvPrefixTarget',
+    'FieldEnvVarNames',
     'ForceDecode',
     'NoDecode',
     'PathType',

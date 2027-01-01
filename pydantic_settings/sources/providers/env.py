@@ -1,8 +1,9 @@
 from __future__ import annotations as _annotations
 
+import copy
 import json
 import os
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from enum import Enum
 from typing import (
     TYPE_CHECKING,
@@ -19,7 +20,7 @@ from typing_inspection.introspection import is_union_origin
 
 from ...utils import _lenient_issubclass, deep_update
 from ..base import PydanticBaseEnvSettingsSource, _get_discriminator, _get_discriminator_keys
-from ..types import EnvNoneType, EnvPrefixTarget
+from ..types import EnvNoneType, EnvPrefixTarget, FieldEnvVarNames
 from ..utils import (
     InitState,
     _annotation_contains_types,
@@ -37,6 +38,7 @@ from ..utils import (
     _union_has_strict_types,
     _union_is_complex,
     _unwrap_union_member,
+    _validate_by_alias_enabled,
     parse_env_vars,
 )
 
@@ -607,6 +609,171 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
             # for `json.loads` is left as is, like any other value that isn't valid JSON.
             pass
         return value
+
+    def get_env_var_names(self) -> list[FieldEnvVarNames]:
+        """
+        Lists the environment variable names read for each field of the settings class.
+
+        What is listed:
+
+        - the fields of a nested model, after the field holding it, when `env_nested_delimiter` is set
+        - down to the depth `env_nested_max_split` allows
+        - for a nested field, only the names the delimiter splits back into its path: one whose name or alias holds
+          the delimiter is listed without them, unless `env_nested_max_split` stops the split before it
+        - not the fields of a nested model under a name taken from an `AliasPath` of several steps
+        - a model nested in itself once
+        - not the fields of the models held by a `dict` or a `list`
+
+        Returns:
+            For each field:
+
+            - its path from the settings class
+            - the environment variable names read for it, in the order they are tried
+            - the field itself
+        """
+        root_env_prefixes = ((self.env_prefix, False),)
+        return list(self._iter_env_var_names((self.settings_cls,), (), root_env_prefixes, frozenset(), ()))
+
+    def _iter_env_var_names(
+        self,
+        models: tuple[type[Any], ...],
+        path: tuple[str, ...],
+        env_prefixes: tuple[tuple[str, bool], ...],
+        model_path: frozenset[type[Any]],
+        key_paths: tuple[tuple[str, tuple[str, ...]], ...],
+    ) -> Iterator[FieldEnvVarNames]:
+        # `key_paths`: for the fields of a nested model, each env var name of the field holding it followed by the
+        # delimiter, with the keys leading to that field from the field of the settings class.
+        # The members of a union share their env var names: as in `next_field`, the first one having a field wins.
+        listed_field_names: set[str] = set()
+        for model in models:
+            model_config = _get_model_config(model)
+            nested_model_path = model_path | {model}
+            for field_name, field in _get_model_fields(model).items():
+                if field_name in listed_field_names:
+                    continue
+                listed_field_names.add(field_name)
+                keys_by_env_var_name = {
+                    env_name: keys
+                    for env_name in self._resolve_field_env_var_names(field_name, field, env_prefixes, model_config)
+                    if (keys := self._nested_keys(env_name, key_paths)) is not None
+                }
+                env_var_names = tuple(keys_by_env_var_name)
+                field_path = (*path, field_name)
+                yield FieldEnvVarNames(field_path, env_var_names, field)
+
+                # What follows the name of a field of the settings class is split `env_nested_max_split - 1` times.
+                if self.env_nested_max_split and len(field_path) > self.env_nested_max_split:
+                    continue
+                nested_models = tuple(
+                    nested_model
+                    for nested_model in self._get_nested_models(field)
+                    if nested_model not in nested_model_path
+                )
+                # Under the head of a multi-part `AliasPath`, the path is followed in the decoded value, not in names.
+                holding_env_var_names = tuple(
+                    env_name
+                    for env_name in env_var_names
+                    if not self._is_alias_path_head_env_var(env_name, field, env_prefixes, model_config)
+                )
+                nested_env_prefixes = self._env_prefixes_under(holding_env_var_names)
+                if nested_models and nested_env_prefixes:
+                    nested_key_paths = tuple(
+                        (self._apply_case_sensitive(env_prefix), keys_by_env_var_name[env_name])
+                        for (env_prefix, _), env_name in zip(nested_env_prefixes, holding_env_var_names, strict=True)
+                    )
+                    yield from self._iter_env_var_names(
+                        nested_models, field_path, nested_env_prefixes, nested_model_path, nested_key_paths
+                    )
+
+    def _is_alias_path_head_env_var(
+        self,
+        env_name: str,
+        field: FieldInfo,
+        env_prefixes: tuple[tuple[str, bool], ...],
+        model_config: Mapping[str, Any],
+    ) -> bool:
+        """Whether the env var name of a field comes from the head of a multi-part `AliasPath`, prefixed or not."""
+        if not _validate_by_alias_enabled(model_config):
+            return False
+        env_name = self._apply_case_sensitive(env_name)
+        return any(
+            self._matches_alias_path_head(field, env_name.removeprefix(prefix))
+            for env_prefix, _ in env_prefixes
+            for prefix in (self._apply_case_sensitive(env_prefix), '')
+        )
+
+    def _nested_keys(self, env_name: str, key_paths: tuple[tuple[str, tuple[str, ...]], ...]) -> tuple[str, ...] | None:
+        """
+        The keys `explode_env_vars` splits the env var name of a nested field into, under the field of the settings class.
+
+        `None` when it splits the name otherwise: a name or an alias holding the delimiter is read as a path of its
+        own. A field of the settings class has no keys.
+        """
+        if not key_paths:
+            return ()
+        assert self.env_nested_delimiter is not None  # `key_paths` are only built when it is set
+        env_name = self._apply_case_sensitive(env_name)
+        for env_prefix, keys in key_paths:
+            if env_name.startswith(env_prefix):
+                nested_keys = (*keys, env_name[len(env_prefix) :])
+                nested_path = self.env_nested_delimiter.join(nested_keys)
+                if nested_path.split(self.env_nested_delimiter, self.maxsplit) == list(nested_keys):
+                    return nested_keys
+        return None
+
+    def _get_nested_models(self, field: FieldInfo) -> tuple[type[Any], ...]:
+        """The models whose fields are read under `field` with `env_nested_delimiter`, a union's members included."""
+        return tuple(
+            member
+            for member in _get_union_members(field.annotation)
+            if _is_model_or_dataclass(member) and not getattr(member, '__pydantic_root_model__', False)
+        )
+
+    def _env_prefixes_under(self, env_var_names: tuple[str, ...]) -> tuple[tuple[str, bool], ...]:
+        """The prefixes the env var names of a nested model's fields start with, one per name of the field holding it."""
+        if not self.env_nested_delimiter:
+            return ()
+        return tuple((f'{env_name}{self.env_nested_delimiter}', True) for env_name in env_var_names)
+
+    def _resolve_field_env_var_names(
+        self,
+        field_name: str,
+        field: FieldInfo,
+        env_prefixes: tuple[tuple[str, bool], ...],
+        model_config: Mapping[str, Any],
+    ) -> tuple[str, ...]:
+        """
+        The environment variable names read for a field, in the order they are tried.
+
+        Args:
+            field_name: The field name.
+            field: The field.
+            env_prefixes: The prefixes the names start with, each with whether an alias takes it too: the settings
+                `env_prefix` for a field of the settings class, the names of the field holding the model otherwise.
+            model_config: The config of the model owning the field.
+
+        Returns:
+            The names, upper-cased unless the source is case-sensitive, or lower-casing the result gives another name.
+        """
+        env_var_names: list[str] = []
+        env_settings_source = copy.copy(self)
+        for env_prefix, force_env_prefix in env_prefixes:
+            # A forced prefix is added here to every name: left to `_extract_field_info`, it would reach the
+            # names `env_prefix_target` selects only, and an alias starting with it would pass for prefixed.
+            env_settings_source.env_prefix = '' if force_env_prefix else env_prefix
+            normalized_env_prefix = env_settings_source._apply_case_sensitive(env_prefix)
+            for _, env_name, _ in env_settings_source._extract_field_info(field, field_name, model_config):
+                if force_env_prefix:
+                    env_name = f'{normalized_env_prefix}{env_name}'
+                # The reader lower-cases the names: an upper-cased one is listed only when that leads back to it.
+                display_env_name = env_name.upper()
+                if self.case_sensitive or display_env_name.lower() != env_name:
+                    display_env_name = env_name
+                if display_env_name and display_env_name not in env_var_names:
+                    env_var_names.append(display_env_name)
+
+        return tuple(env_var_names)
 
     def __repr__(self) -> str:
         return (
