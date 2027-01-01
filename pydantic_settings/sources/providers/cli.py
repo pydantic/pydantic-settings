@@ -40,7 +40,7 @@ from typing import (
     overload,
 )
 
-from pydantic import AliasChoices, AliasPath, BaseModel, Field, PrivateAttr, TypeAdapter
+from pydantic import AliasChoices, AliasPath, BaseModel, Field, PrivateAttr, TypeAdapter, ValidationError
 from pydantic._internal._repr import Representation
 from pydantic._internal._utils import is_model_class
 from pydantic.dataclasses import is_pydantic_dataclass
@@ -1384,6 +1384,8 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     and not getattr(field_info.annotation, '__pydantic_root_model__', False)
                     and non_recursive_sub_models
                 ):
+                    # The nested model's own option takes its value as JSON (registered in _add_parser_submodels)
+                    arg.args = [f'{flag_prefix}{name}' for name in arg_names]
                     self._add_parser_submodels(
                         parser,
                         model,
@@ -1944,6 +1946,25 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             return [f'{arg_name}={value}']
         return [arg_name, value]
 
+    @staticmethod
+    def _nested_model_json(field_info: FieldInfo, model: Any) -> Any:
+        """The value of a nested model field as JSON, if per-field flags can't represent it.
+
+        Nested values are only written when they differ from the nested class defaults, but parsing starts from the
+        field's own default (`None`, an instance or a factory). In that case the whole value is written as JSON, if it
+        validates back to the same model (e.g. a field set through a validation-only `AliasPath` does not).
+        """
+        if field_info.default is PydanticUndefined and field_info.default_factory is None:
+            return None
+        if any(_CliUnknownArgs in field.metadata for field in _get_model_fields(type(model)).values()):
+            # Unknown arguments are written separately, and their capture would overwrite them in the JSON.
+            return None
+        json_value = to_jsonable_python(model, by_alias=True)
+        try:
+            return json_value if TypeAdapter(type(model)).validate_python(json_value) == model else None
+        except ValidationError:
+            return None
+
     def _serialized_args(
         self,
         model: PydanticModel,
@@ -1984,6 +2005,10 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                 subcommand_args += self._flatten_serialized_args(sub_args, positionals_first)
                 continue
             if _is_model_or_dataclass(type(model_default)):
+                json_value = self._nested_model_json(field_info, model_default)
+                if json_value is not None:
+                    optional_args += [arg.preferred_arg_name, json_value]
+                    continue
                 sub_args = self._serialized_args(
                     model_default,
                     list_style=list_style,
@@ -1991,7 +2016,8 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     positionals_first=positionals_first,
                     _is_submodel=True,
                 )
-                optional_args += sub_args['optional']
+                # A required nested model left at its class defaults has no flags, but must still be given.
+                optional_args += sub_args['optional'] if any(sub_args.values()) else [arg.preferred_arg_name, '{}']
                 positional_args += sub_args['positional']
                 subcommand_args += sub_args['subcommand']
                 unknown_args += sub_args['unknown']

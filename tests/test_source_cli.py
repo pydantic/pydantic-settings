@@ -4946,6 +4946,101 @@ def test_cli_app_with_separate_parser(monkeypatch):
     assert parsed_args.str_list == ['abc']
 
 
+@pytest.mark.parametrize('default_kind', ['optional', 'instance', 'factory'])
+def test_cli_serialize_nested_parent_defaults(default_kind):
+    class Connection(BaseModel):
+        host: str = 'localhost'
+        port: int = 5432
+
+    if default_kind == 'optional':
+
+        class Cfg(BaseModel):
+            db: Connection | None = None
+    elif default_kind == 'instance':
+
+        class Cfg(BaseModel):
+            db: Connection = Connection(host='prod', port=1234)
+    else:
+
+        class Cfg(BaseModel):
+            db: Connection = Field(default_factory=lambda: Connection(host='prod', port=1234))
+
+    for connection in (Connection(), Connection(port=5433), Connection(host='other', port=1234)):
+        cfg = Cfg(db=connection)
+        assert CliApp.run(Cfg, cli_args=CliApp.serialize(cfg)) == cfg
+
+
+def test_cli_serialize_required_nested_model_with_only_defaults():
+    class Connection(BaseModel):
+        host: str = 'localhost'
+
+    class Cfg(BaseSettings, cli_flag_prefix_char='+', cli_kebab_case=True):
+        db: Connection = Field(alias='database_config')
+
+    cfg = Cfg(database_config=Connection())
+    args = CliApp.serialize(cfg)
+    assert args == ['++database-config', '{}']
+    assert CliApp.run(Cfg, cli_args=args) == cfg
+
+
+@pytest.mark.parametrize('implicit', [False, True])
+def test_cli_serialize_default_valued_nested_toggle_flags(implicit):
+    flag = bool if implicit else CliToggleFlag[bool]
+
+    class Connection(BaseModel):
+        tls: flag = Field(False, validation_alias='TLS', serialization_alias='tls_enabled')
+        verify: flag = True
+        metrics: flag = True
+        host: str = 'localhost'
+
+    class Cfg(
+        BaseSettings, cli_implicit_flags='toggle' if implicit else False, nested_model_default_partial_update=True
+    ):
+        db: Connection = Connection(TLS=True, verify=False)
+
+    cfg = Cfg(db=Connection(host='example.net', metrics=False))
+    assert CliApp.run(Cfg, cli_args=CliApp.serialize(cfg)) == cfg
+
+
+def test_cli_serialize_nested_mutually_exclusive_options():
+    class Credentials(CliMutuallyExclusiveGroup):
+        api_token: str | None = Field(None, validation_alias=AliasPath('auth', 0))
+        api_key: str | None = None
+
+    class Cfg(BaseModel):
+        choice: Credentials = Field(default_factory=lambda: Credentials(api_key='previous'))
+
+    cfg = Cfg(choice=Credentials(auth=['example']))
+    assert CliApp.run(Cfg, cli_args=CliApp.serialize(cfg), cli_exit_on_error=False) == cfg
+
+
+def test_cli_serialize_nested_model_falls_back_to_flags_when_json_does_not_read_back():
+    class Creds(BaseModel):
+        token: str = Field(validation_alias=AliasPath('tokens', 0))
+
+    class Cfg(BaseModel):
+        creds: Creds | None = None
+
+    cfg = Cfg(creds=Creds(tokens=['x']))
+    serialized_cli_args = CliApp.serialize(cfg)
+
+    # The JSON of `Creds` is keyed by `token`, which its validation-only alias path doesn't read, so flags are used.
+    assert serialized_cli_args == ['--creds.tokens', '["x"]']
+    assert CliApp.run(Cfg, cli_args=serialized_cli_args) == cfg
+
+
+def test_cli_serialize_nested_model_with_unknown_args_keeps_flags():
+    class Nested(BaseModel):
+        x: int = 0
+        extra: CliUnknownArgs = []
+
+    class Cfg(BaseModel):
+        nested: Nested = Nested()
+
+    # Unknown arguments are written on their own, so the nested model is not written as JSON.
+    assert CliApp.serialize(Cfg(nested=Nested(x=1, extra=['--custom']))) == ['--nested.x', '1', '--custom']
+
+
 def test_cli_serialize_non_default_values():
     class Cfg(BaseSettings):
         default_val: int = 123
