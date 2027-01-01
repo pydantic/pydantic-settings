@@ -98,6 +98,35 @@ class _CliInternalArgParser(ArgumentParser):
         super().error(message)
 
 
+class _CliPrefixedBooleanOptionalAction(Action):
+    """Equivalent to BooleanOptionalAction for CLI prefixes other than '-'."""
+
+    def __init__(self, option_strings: Sequence[str], dest: str, **kwargs: Any) -> None:
+        self._negative_options: set[str] = set()
+        options = []
+        for option in option_strings:
+            options.append(option)
+            if negated := self.negative_option(option):
+                options.append(negated)
+                self._negative_options.add(negated)
+        super().__init__(option_strings=options, dest=dest, nargs=0, **kwargs)
+
+    @staticmethod
+    def negative_option(option: str) -> str | None:
+        # As with argparse's default prefix, short aliases have no negative form.
+        if len(option) > 2 and option[0] == option[1]:
+            return f'{option[:2]}no-{option[2:]}'
+        return None
+
+    def __call__(
+        self, parser: ArgumentParser, namespace: Namespace, values: Any, option_string: str | None = None
+    ) -> None:
+        setattr(namespace, self.dest, option_string not in self._negative_options)
+
+    def format_usage(self) -> str:
+        return ' | '.join(self.option_strings)
+
+
 # argparse reads args like `-1` or `-.5` as values, not options
 _NEGATIVE_NUMBER = re.compile(r'^-\d+$|^-\d*\.\d+$')
 
@@ -1454,7 +1483,9 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     )
                 if bool_flag is _CliDualFlag:
                     del kwargs['metavar']
-                    kwargs['action'] = BooleanOptionalAction
+                    kwargs['action'] = (
+                        BooleanOptionalAction if self.cli_flag_prefix_char == '-' else _CliPrefixedBooleanOptionalAction
+                    )
                 elif bool_flag is _CliToggleFlag:
                     del kwargs['metavar']
                     kwargs['action'] = 'store_false' if field_info.default else 'store_true'
@@ -1932,9 +1963,16 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         return known + serialized_args['unknown'] + serialized_args['subcommand']
 
     def _serialize_optional_arg(
-        self, arg: _CliArg, arg_name: str, value: str | list[Any] | dict[str, Any]
+        self, arg: _CliArg, arg_name: str, value: str | list[Any] | dict[str, Any], *, is_false: bool
     ) -> list[str | list[Any] | dict[str, Any]]:
-        if arg.kwargs.get('action') in (BooleanOptionalAction, 'store_true', 'store_false'):
+        action = arg.kwargs.get('action')
+        if action in (BooleanOptionalAction, _CliPrefixedBooleanOptionalAction):
+            if is_false:
+                # A preferred short alias has no negative spelling, so use the first long alias if present.
+                negative_options = map(_CliPrefixedBooleanOptionalAction.negative_option, arg.args)
+                return [next(filter(None, negative_options), arg_name)]
+            return [arg_name]
+        if action in ('store_true', 'store_false'):
             return [arg_name]
         if (
             arg.kwargs.get('nargs') not in ('*', '+')
@@ -2015,17 +2053,15 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     positional_args.append(self._serialize_value(model_default))
                 continue
 
-            # Note: prepend 'no-' for boolean optional action flag if model_default value is False and flag is not a short option
-            if arg.kwargs.get('action') == BooleanOptionalAction and model_default is False and flag_chars == '--':
-                flag_chars += 'no-'
-
             for index, coerced_value in enumerate(
                 self._coerce_value_styles(
                     model_default, value, list_style=list_style, dict_style=dict_style, is_no_decode=arg.is_no_decode
                 )
             ):
                 if index == 0 or arg.kwargs.get('nargs') not in ('*', '+'):
-                    optional_args += self._serialize_optional_arg(arg, f'{flag_chars}{arg_name}', coerced_value)
+                    optional_args += self._serialize_optional_arg(
+                        arg, f'{flag_chars}{arg_name}', coerced_value, is_false=model_default is False
+                    )
                 else:
                     optional_args.append(coerced_value)
 
