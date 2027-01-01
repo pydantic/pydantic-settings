@@ -5834,6 +5834,37 @@ def test_cli_serialize_container_values(list_style, dict_style):
     assert CliApp.run(Cfg, cli_args=serialized_cli_args).model_dump() == cfg.model_dump()
 
 
+@pytest.mark.parametrize(
+    'annotation', [dict, dict[str, Any], dict[str, object], None | dict[str, str | int | float | bool]]
+)
+def test_cli_serialize_env_dict_preserves_scalar_types(annotation):
+    class Cfg(BaseModel):
+        options: annotation
+
+    cfg = Cfg(options={'label': '3', 'retries': 3, 'timeout': 0.5, 'enabled': False})
+    args = CliApp.serialize(cfg, dict_style='env')
+
+    assert CliApp.run(Cfg, cli_args=args) == cfg
+    assert args == [
+        '--options',
+        'label=3',
+        '--options',
+        '{"retries": 3}',
+        '--options',
+        '{"timeout": 0.5}',
+        '--options',
+        '{"enabled": false}',
+    ]
+
+
+def test_cli_serialize_env_dict_no_decode_keeps_assignments():
+    class Cfg(BaseModel):
+        options: Annotated[dict[str, Any], NoDecode]
+
+    cfg = Cfg(options={'retries': 3, 'enabled': False})
+    assert CliApp.serialize(cfg, dict_style='env') == ['--options', 'retries=3', '--options', 'enabled=False']
+
+
 def test_cli_serialize_env_dict_style_falls_back_to_json():
     class Sub(BaseModel):
         a: int
