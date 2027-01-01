@@ -1335,6 +1335,189 @@ def test_nested_model_default_partial_update_validation_alias_differs_from_alias
     assert Settings().nested == Nested(v0=1, v1=2)
 
 
+def test_nested_model_default_partial_update_keeps_aliased_subfields(env):
+    class Deep(BaseModel):
+        model_config = ConfigDict(alias_generator=lambda s: s.upper())
+
+        retries: int = 0
+        timeout: int = 0
+
+    class Database(BaseModel):
+        model_config = ConfigDict(extra='allow')
+
+        pool_size: int = Field(5, alias='poolSize')
+        port: int = Field(0, alias='portAlias', validation_alias=AliasChoices('PORT', 'p'))
+        user: str = Field(alias='userName')
+        host: str = 'localhost'
+        deep: Deep = Deep()
+        replicas: list[Deep] = []
+        shards: dict[str, Deep] = {}
+
+    class Settings(BaseSettings, env_nested_delimiter='__', nested_model_default_partial_update=True):
+        db: Database = Database(
+            poolSize=20,
+            PORT=5433,
+            userName='admin',
+            deep=Deep(RETRIES=3),
+            replicas=[Deep(TIMEOUT=7)],
+            shards={'eu': Deep(RETRIES=1)},
+            region='eu',
+        )
+
+    expected = {
+        'pool_size': 20,
+        'port': 5433,
+        'user': 'admin',
+        'host': 'localhost',
+        'deep': {'retries': 3, 'timeout': 0},
+        'replicas': [{'retries': 0, 'timeout': 7}],
+        'shards': {'eu': {'retries': 1, 'timeout': 0}},
+        'region': 'eu',
+    }
+    assert Settings().db.model_dump() == expected
+    updated = Settings(db={'host': 'init'})
+    assert updated.db.model_dump() == {**expected, 'host': 'init'}
+    assert updated.db.deep.model_fields_set == {'retries'}
+    # Given under another of its aliases, the update wins over the default
+    assert Settings(db={'p': 6000}).db.model_dump() == {**expected, 'port': 6000}
+    assert Settings(db={'deep': {'TIMEOUT': 1}}).db.model_dump() == {**expected, 'deep': {'retries': 3, 'timeout': 1}}
+    assert Settings(db={'deep': Deep(TIMEOUT=1)}).db.model_dump() == {**expected, 'deep': {'retries': 0, 'timeout': 1}}
+    assert Settings(db={'shards': {'eu': {'TIMEOUT': 2}}}).db.model_dump() == {
+        **expected,
+        'shards': {'eu': {'retries': 1, 'timeout': 2}},
+    }
+    env.set('DB__HOST', 'env')
+    assert Settings().db.model_dump() == {**expected, 'host': 'env'}
+    env.set('DB__DEEP__TIMEOUT', '9')
+    assert Settings().db.model_dump() == {**expected, 'host': 'env', 'deep': {'retries': 3, 'timeout': 9}}
+
+
+@pytest.mark.parametrize('key', ['deep', 'alternate'])
+def test_nested_model_default_partial_update_under_another_key(key):
+    class Deep(BaseModel):
+        retries: int = 0
+        timeout: int = 0
+        enabled: bool = True
+
+    class Database(BaseModel):
+        model_config = ConfigDict(validate_by_name=True)
+        deep: Deep = Field(validation_alias=AliasChoices('DEEP', 'alternate'))
+
+    class Settings(BaseSettings, nested_model_default_partial_update=True):
+        db: Database = Database(DEEP=Deep(retries=3))
+
+    result = Settings(db={key: {'timeout': 1}})
+    assert result.db.deep == Deep(retries=3, timeout=1)
+    assert result.db.deep.model_fields_set == {'retries', 'timeout'}
+
+
+def test_nested_model_default_partial_update_preserves_alias_path():
+    class Child(BaseModel):
+        value: int = Field(10, validation_alias=AliasPath('path', 'value'))
+
+    class Settings(BaseSettings, nested_model_default_partial_update=True):
+        child: Child = Child(path={'value': 20})
+
+    assert Settings(child={'path': {'value': 30}}).child.value == 30
+
+
+def test_nested_model_default_partial_update_mixed_alias_choices():
+    class Database(BaseModel):
+        port: int = Field(validation_alias=AliasChoices('PORT', AliasPath('legacy', 0)))
+        host: str = 'localhost'
+
+    class Settings(BaseSettings, nested_model_default_partial_update=True):
+        db: Database = Database(PORT=8181)
+
+    assert Settings(db={'legacy': [8080]}).db.port == 8080
+    assert Settings(db={'PORT': 80, 'legacy': [8080]}).db.port == 80
+    assert Settings(db={'legacy': [], 'host': 'db'}).db.port == 8181
+    assert Settings(db={'legacy': '9000', 'host': 'db'}).db.port == 8181
+
+
+def test_nested_model_default_partial_update_shared_path():
+    class Database(BaseModel):
+        model_config = ConfigDict(extra='forbid')
+        port: int = Field(80, validation_alias=AliasChoices('PORT', AliasPath('legacy', 'port')))
+        host: str = Field('localhost', validation_alias=AliasPath('legacy', 'host'))
+
+    class Settings(BaseSettings, nested_model_default_partial_update=True):
+        db: Database = Database(PORT=8181)
+
+    data = {'legacy': {'port': 8080, 'host': 'remote'}}
+    assert Settings(db=data).db == Database.model_validate(data)
+    assert Settings(db={'legacy': {'port': 8080}}).db == Database(PORT=8080)
+    assert data == {'legacy': {'port': 8080, 'host': 'remote'}}
+
+
+def test_nested_model_default_partial_update_shared_alias():
+    class Options(BaseModel):
+        retries: int = 0
+        timeout: int = 0
+        enabled: bool = True
+
+    class Database(BaseModel):
+        model_config = ConfigDict(extra='forbid')
+        read: Options = Field(validation_alias=AliasChoices('READ', 'BOTH'))
+        write: Options = Field(validation_alias=AliasChoices('WRITE', 'BOTH'))
+
+    class Settings(BaseSettings, nested_model_default_partial_update=True):
+        db: Database = Database(READ=Options(retries=3), WRITE=Options(retries=5))
+
+    update = {'BOTH': {'timeout': 1}}
+    result = Settings(db=update)
+    assert result.db.read == Options(retries=3, timeout=1)
+    assert result.db.write == Options(retries=5, timeout=1)
+    assert result.db.read.model_fields_set == result.db.write.model_fields_set == {'retries', 'timeout'}
+    assert update == {'BOTH': {'timeout': 1}}
+
+    result = Settings(db={'READ': {'timeout': 9}, **update})
+    assert result.db.read == Options(retries=3, timeout=9)
+    assert result.db.write == Options(retries=5, timeout=1)
+
+
+def test_nested_model_default_partial_update_keeps_subfields_validated_by_name(env):
+    class Database(BaseModel):
+        model_config = ConfigDict(validate_by_alias=False, validate_by_name=True)
+
+        pool_size: int = Field(5, alias='poolSize')
+        host: str = 'localhost'
+
+    class Queue(BaseModel):
+        model_config = ConfigDict(validate_by_name=True)
+
+        size: int = Field(1, alias='queueSize')
+        name: str = 'jobs'
+
+    @pydantic_dataclasses.dataclass
+    class Cache:
+        ttl: int = Field(60, alias='TTL')
+        backend: str = 'memory'
+
+    @dataclasses.dataclass
+    class Storage:
+        cache: Cache
+        name: str = 'local'
+
+    class Settings(BaseSettings, env_nested_delimiter='__', nested_model_default_partial_update=True):
+        db: Database = Database(pool_size=20)
+        cache: Cache = Cache(TTL=300)
+        storage: Storage = Storage(cache=Cache(TTL=30))
+        queue: Queue = Queue(queueSize=10, name='tasks')
+
+    env.set('DB__HOST', 'env')
+    env.set('CACHE__BACKEND', 'redis')
+    env.set('STORAGE__NAME', 's3')
+    s = Settings()
+    assert s.db == Database(pool_size=20, host='env')
+    assert s.cache == Cache(TTL=300, backend='redis')
+    assert s.storage == Storage(cache=Cache(TTL=30), name='s3')
+    assert Settings(queue={'name': 'emails'}).queue == Queue(queueSize=10, name='emails')
+    assert Settings(queue={'size': 3}).queue == Queue(queueSize=3, name='tasks')
+    env.set('STORAGE__CACHE__BACKEND', 'disk')
+    assert Settings().storage == Storage(cache=Cache(TTL=30, backend='disk'), name='s3')
+
+
 def test_init_kwargs_nested_model_default_partial_update(env):
     class DeepSubModel(BaseModel):
         v4: str
@@ -2574,6 +2757,21 @@ def test_init_and_default_sources_get_field_value_stubs():
 
     assert InitSettingsSource(Settings, {}).get_field_value(field, 'foo') == (None, '', False)
     assert DefaultSettingsSource(Settings).get_field_value(field, 'foo') == (None, '', False)
+
+
+def test_custom_default_source_without_model_defaults():
+    class ExternalDefaults(DefaultSettingsSource):
+        def __call__(self):
+            return {'host': 'default'}
+
+    class Settings(BaseSettings):
+        host: str
+
+        @classmethod
+        def settings_customise_sources(cls, settings_cls, init_settings, **kwargs):
+            return init_settings, ExternalDefaults(settings_cls)
+
+    assert Settings(host='custom').host == 'custom'
 
 
 def test_settings_customise_sources_returning_no_sources():

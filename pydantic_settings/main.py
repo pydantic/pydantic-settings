@@ -41,7 +41,7 @@ from .sources import (
     YamlConfigSettingsSource,
     get_subcommand,
 )
-from .sources.base import _unwrap_optional_annotation
+from .sources.base import _match_default_keys, _unwrap_optional_annotation
 from .sources.utils import (
     InitState,
     _get_alias_names,
@@ -543,6 +543,8 @@ class BaseSettings(BaseModel):
                 if isinstance(source, DefaultSettingsSource):
                     defaults = source_state
                     default_objects = source._default_objects
+                    for key in source._alias_defaults.keys() & defaults.keys() & state.keys():
+                        state[key] = _match_default_keys(source._alias_defaults[key], defaults[key], state[key])
 
                 states[source_name] = source_state
                 state = deep_update(source_state, state)
@@ -731,14 +733,21 @@ def _strip_unset_defaults(value: Any, default: Any, default_obj: BaseModel) -> A
     if not isinstance(value, dict) or not isinstance(default, dict) or default_obj.__pydantic_root_model__:
         # Not a dumped model, or a root model, whose keys are not its fields
         return value
+    # The dumped default uses validation aliases, but model_fields_set uses field names.
+    field_names = {}
+    validate_by_alias = _validate_by_alias_enabled(type(default_obj).model_config)
+    for name, info in type(default_obj).model_fields.items():
+        aliases, path_only = _get_alias_names(name, info, validate_by_alias=validate_by_alias)
+        field_names[name if path_only else aliases[0]] = name
     result: dict[str, Any] = {}
     for key, val in value.items():
-        field = type(default_obj).model_fields.get(key)
-        if field is not None and key in default:
-            sub_obj = getattr(default_obj, key)
+        if key in field_names and key in default:
+            name = field_names[key]
+            field = type(default_obj).model_fields[name]
+            sub_obj = getattr(default_obj, name)
             # A `default_factory` field has no class default (`field.default` is `PydanticUndefined`), so it is kept
             if (
-                key not in default_obj.model_fields_set
+                name not in default_obj.model_fields_set
                 and _is_unchanged(val, default[key])
                 and _is_unchanged(sub_obj, field.default)
             ):
