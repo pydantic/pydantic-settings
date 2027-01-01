@@ -234,6 +234,35 @@ class TestGoogleSecretManagerSettingsSource:
         # A value resolved by a previous source takes precedence over google.auth.default.
         assert source._project_id == 'project-from-previous-source'
 
+    @pytest.mark.parametrize('empty_project_id', ['', '   '])
+    def test_settings_source_empty_project_id_from_previous_source_falls_back_to_auth_default(
+        self, mocker, test_settings, empty_project_id
+    ):
+        mocker.patch(
+            'pydantic_settings.sources.providers.gcp.google_auth_default',
+            return_value=(mocker.Mock(), 'project-from-auth-default'),
+        )
+        source = GoogleSecretManagerSettingsSource(test_settings)
+        source._set_current_state({'project_id': empty_project_id})
+
+        source._resolve_gcp_project()
+
+        assert source._project_id == 'project-from-auth-default'
+
+    @pytest.mark.parametrize('empty_project_id', ['', '   '])
+    def test_settings_source_empty_project_id_from_auth_default_raises_error(
+        self, mocker, test_settings, empty_project_id
+    ):
+        credentials = mocker.Mock()
+        mocker.patch(
+            'pydantic_settings.sources.providers.gcp.google_auth_default',
+            return_value=(mocker.Mock(), empty_project_id),
+        )
+        source = GoogleSecretManagerSettingsSource(test_settings, credentials=credentials)
+
+        with pytest.raises(AttributeError):
+            source._resolve_gcp_project()
+
     def test_settings_source_explicit_project_id_overrides_previous_source(self, mocker, test_settings):
         source = GoogleSecretManagerSettingsSource(test_settings, project_id='explicit-project')
         source._set_current_state({'project_id': 'project-from-previous-source'})
@@ -297,6 +326,42 @@ class TestGoogleSecretManagerSettingsSource:
         # Also prove the optimisation: when secret_client is supplied and project_id
         # is resolvable from a previous source, google.auth.default is not called.
         auth_default.assert_not_called()
+
+    def test_pydantic_base_settings_empty_project_id_from_env_source_falls_back_to_auth_default(
+        self, mock_secret_client_factory, monkeypatch, mocker
+    ):
+        """End-to-end: an empty env project_id falls back to google.auth.default instead of using ''."""
+        secret_client = mock_secret_client_factory(
+            [{'project': 'project-from-auth-default', 'name': 'test-secret', 'value': 'test-value'}]
+        )
+        auth_default = mocker.patch(
+            'pydantic_settings.sources.providers.gcp.google_auth_default',
+            return_value=(mocker.Mock(), 'project-from-auth-default'),
+        )
+        monkeypatch.setenv('GCP_PROJECT', '')
+
+        class Settings(BaseSettings):
+            gcp_project: str = Field(alias='GCP_PROJECT')
+            test_secret: str = Field(..., alias='test-secret')
+
+            @classmethod
+            def settings_customise_sources(
+                cls,
+                settings_cls: type[BaseSettings],
+                init_settings: PydanticBaseSettingsSource,
+                env_settings: PydanticBaseSettingsSource,
+                dotenv_settings: PydanticBaseSettingsSource,
+                file_secret_settings: PydanticBaseSettingsSource,
+            ) -> tuple[PydanticBaseSettingsSource, ...]:
+                gcp = GoogleSecretManagerSettingsSource(
+                    settings_cls, secret_client=secret_client, project_id_field='GCP_PROJECT'
+                )
+                return (init_settings, env_settings, dotenv_settings, file_secret_settings, gcp)
+
+        settings = Settings()  # type: ignore
+        assert settings.gcp_project == ''
+        assert settings.test_secret == 'test-value'
+        auth_default.assert_called_once()
 
     def test_pydantic_base_settings(self, mock_secret_client, monkeypatch, mocker):
         monkeypatch.setenv('ANOTHER_SECRET', 'yep_this_one')

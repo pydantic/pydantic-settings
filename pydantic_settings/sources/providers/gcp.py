@@ -382,7 +382,7 @@ class GoogleSecretManagerSettingsSource(EnvSettingsSource):
         sources (``current_state``), and finally ``google.auth.default()``.
         """
         state_value = self.current_state.get(self._project_id_field)
-        state_project_id = state_value if isinstance(state_value, str) else None
+        state_project_id = state_value if isinstance(state_value, str) and state_value.strip() else None
         if self._project_id is not None and (
             self._explicit_project_id is not None or state_project_id == self._project_id_state
         ):
@@ -405,7 +405,7 @@ class GoogleSecretManagerSettingsSource(EnvSettingsSource):
             _creds, _project_id = google_auth_default()
             if need_credentials:
                 credentials = _creds
-            if need_project and isinstance(_project_id, str):
+            if need_project and isinstance(_project_id, str) and _project_id.strip():
                 project_id = _project_id
 
         if project_id is None:
