@@ -54,6 +54,7 @@ from pydantic import (
 from pydantic import (
     dataclasses as pydantic_dataclasses,
 )
+from pydantic.alias_generators import to_camel
 from pydantic.fields import FieldInfo
 from typing_extensions import TypeAliasType, override
 
@@ -5630,6 +5631,200 @@ def test_case_insensitive_nested_list(env):
     env.set('nested__FOO', '["string1", "string2"]')
     s = Settings()
     assert s.model_dump() == {'nested': {'FOO': ['string1', 'string2']}}
+
+
+def test_case_insensitive_nested_dict_merge_env_defaulted_sibling(env):
+    class Database(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel)
+
+        host: str = 'localhost'
+        port: int = 5432
+
+    class App(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel)
+
+        db_config: Database
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__', case_sensitive=False)
+
+        app: App
+
+    env.set('APP', '{"dbConfig": {"host": "prod-db", "port": 5432}}')
+    env.set('APP__DBCONFIG__PORT', '5433')
+
+    s = Settings()
+    assert s.app.db_config == Database(host='prod-db', port=5433)
+
+
+def test_case_insensitive_nested_dict_merge_env_required_sibling(env):
+    class Database(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel)
+
+        host: str
+        port: int = 5432
+
+    class App(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel)
+
+        db_config: Database
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__', case_sensitive=False)
+
+        app: App
+
+    env.set('APP', '{"dbConfig": {"host": "prod-db", "port": 5432}}')
+    env.set('APP__DBCONFIG__PORT', '5433')
+
+    s = Settings()
+    assert s.app.db_config == Database(host='prod-db', port=5433)
+
+
+def test_case_insensitive_nested_dict_merge_two_levels(env):
+    class Database(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel)
+
+        host: str
+        port: int = 5432
+
+    class Mid(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel)
+
+        db_config: Database
+        tag: str = 'default'
+
+    class Outer(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel)
+
+        mid: Mid | None = None
+        mid_config: Mid | None = None
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__', case_sensitive=False)
+
+        outer: Outer
+
+    env.set('OUTER__MID', '{"dbConfig": {"host": "prod-db", "port": 5432}}')
+    env.set('OUTER__MID__DBCONFIG__PORT', '5433')
+    env.set('OUTER', '{"midConfig": {"dbConfig": {"host": "prod-db", "port": 5432}, "tag": "v1"}}')
+    env.set('OUTER__MIDCONFIG__DBCONFIG__PORT', '5433')
+
+    s = Settings()
+    assert s.outer.mid == Mid(dbConfig=Database(host='prod-db', port=5433))
+    assert s.outer.mid_config == Mid(dbConfig=Database(host='prod-db', port=5433), tag='v1')
+
+
+def test_case_insensitive_nested_dict_merge_dict_field(env):
+    class AppWithDict(BaseModel):
+        Meta: dict[str, int]
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__', case_sensitive=False)
+
+        app: AppWithDict
+
+    env.set('APP', '{"Meta": {"a": 1, "b": 2}}')
+    env.set('APP__META__B', '20')
+
+    s = Settings()
+    assert s.app.Meta == {'a': 1, 'b': 20}
+
+
+def test_case_insensitive_nested_dict_merge_dotenv(tmp_path):
+    class Database(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel)
+
+        host: str
+        port: int = 5432
+
+    class App(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel)
+
+        db_config: Database
+
+    env_file = tmp_path / '.env'
+    env_file.write_text('APP={"dbConfig": {"host": "prod-db", "port": 5432}}\nAPP__DBCONFIG__PORT=5433\n')
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_file=env_file, env_nested_delimiter='__', case_sensitive=False)
+
+        app: App
+
+    s = Settings()
+    assert s.app.db_config == Database(host='prod-db', port=5433)
+
+
+def test_case_insensitive_nested_dict_merge_nested_secrets(tmp_path):
+    class Database(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel)
+
+        host: str
+        port: int = 5432
+
+    class App(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel)
+
+        db_config: Database
+
+    secrets_dir = tmp_path / 'secrets'
+    secrets_dir.mkdir()
+    (secrets_dir / 'app').write_text('{"dbConfig": {"host": "prod-db", "port": 5432}}')
+    (secrets_dir / 'app__dbconfig__port').write_text('5433')
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(
+            secrets_dir=secrets_dir,
+            secrets_nested_delimiter='__',
+            case_sensitive=False,
+        )
+
+        app: App
+
+        @classmethod
+        def settings_customise_sources(
+            cls,
+            settings_cls,
+            init_settings,
+            env_settings,
+            dotenv_settings,
+            file_secret_settings,
+        ):
+            return (NestedSecretsSettingsSource(file_secret_settings),)
+
+    s = Settings()
+    assert s.app.db_config == Database(host='prod-db', port=5433)
+
+
+def test_case_insensitive_nested_dict_merge_none_override(env):
+    class Database(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel)
+
+        host: str = 'localhost'
+        port: int = 5432
+
+    class App(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel)
+
+        db_config: Database | None = None
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(
+            env_nested_delimiter='__',
+            case_sensitive=False,
+            env_parse_none_str='null',
+        )
+
+        app: App
+
+    env.set('APP', '{"dbConfig": {"host": "prod-db", "port": 5432}}')
+    env.set('APP__DBCONFIG', 'null')
+    assert Settings().app.db_config is None
+
+    env.pop('APP__DBCONFIG')
+    env.set('APP', '{"dbConfig": null}')
+    env.set('APP__DBCONFIG__PORT', '5433')
+    assert Settings().app.db_config == Database(host='localhost', port=5433)
 
 
 def test_settings_source_current_state(env):

@@ -52,6 +52,7 @@ from pydantic import (
     dataclasses as pydantic_dataclasses,
 )
 from pydantic._internal._repr import Representation
+from pydantic.alias_generators import to_camel
 from pydantic_core import CoreSchema, core_schema
 
 from pydantic_settings import (
@@ -6983,3 +6984,31 @@ def test_serialize_cli_unknown_args_subcommand_end_of_options():
         serialized = CliApp.serialize(root, positionals_first=positionals_first)
         assert serialized == ['--flag', 'world', 'sub_cmd', '--v0', '2', '--', '--unk=3']
         assert CliApp.run(Root, cli_args=serialized) == root
+
+
+def test_cli_case_insensitive_nested_dict_merge():
+    class Database(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel)
+
+        host: str
+        port: int = 5432
+
+    class App(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel)
+
+        db_config: Database
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(case_sensitive=False, cli_exit_on_error=False)
+
+        app: App
+
+    s = Settings(
+        _cli_parse_args=[
+            '--app',
+            '{"dbConfig": {"host": "prod-db", "port": 5432}}',
+            '--app.dbConfig.port',
+            '5433',
+        ]
+    )
+    assert s.app.db_config == Database(host='prod-db', port=5433)
