@@ -67,6 +67,7 @@ from ..types import (
 from ..utils import (
     InitState,
     _annotation_contains_types,
+    _annotation_enum_name_to_val,
     _annotation_enum_val_to_name,
     _get_alias_names,
     _get_field_metadata,
@@ -1790,8 +1791,19 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             elif model_default not in (PydanticUndefined, None) and _is_function(model_default):
                 default = f'(default factory: {self._metavar_format(model_default)})'
             elif field_info.default not in (PydanticUndefined, None):
-                enum_name = _annotation_enum_val_to_name(field_info.annotation, field_info.default)
-                default = f'(default: {field_info.default if enum_name is None else enum_name})'
+                value, annotation = field_info.default, field_info.annotation
+                enum_name: str | None
+                # Different IntEnums can compare equal. Prefer the default's name only if it selects that member.
+                if (
+                    isinstance(value, Enum)
+                    and is_union_origin(get_origin(annotation))
+                    and type(value) in _get_union_members(annotation)
+                    and _annotation_enum_name_to_val(annotation, value.name) is value
+                ):
+                    enum_name = _CliArg.get_kebab_case(value.name, self.cli_kebab_case == 'all')
+                else:
+                    enum_name = _annotation_enum_val_to_name(annotation, value)
+                default = f'(default: {value if enum_name is None else enum_name})'
             elif field_info.default_factory is not None:
                 default = f'(default factory: {self._metavar_format(field_info.default_factory)})'
 
