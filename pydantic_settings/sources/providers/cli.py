@@ -1901,13 +1901,22 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     # lists or dicts (Python reprs, lost grouping) or text the parser would split, strip or decode.
                     # NoDecode values are passed through undecoded, so they keep the requested style.
                     return values
-                if list_style == 'lazy':
-                    values = [','.join(f'{v}' for v in list_values)]
-                elif list_style == 'argparse':
-                    values = [f'{v}' for v in list_values]
+                if list_style in ('lazy', 'argparse'):
+                    items = map(str if is_no_decode else self._serialize_list_item, list_values)
+                    values = [','.join(items)] if list_style == 'lazy' else list(items)
             elif isinstance(model_default, dict) and dict_style == 'env':
                 values = [_env_style_dict_item(k, v) for k, v in json.loads(value).items()]
         return values
+
+    def _serialize_list_item(self, item: Any) -> str:
+        if item is None:
+            return 'null'
+        if isinstance(item, bool):
+            # Keep the old spelling if the parser would interpret the JSON boolean as None.
+            literal = 'true' if item else 'false'
+            if literal != self.cli_parse_none_str:
+                return literal
+        return str(item)
 
     def _is_plain_list_item(self, item: Any) -> bool:
         """Whether the CLI parser reads `item` back unchanged when it is written bare, as the argparse and lazy
