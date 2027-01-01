@@ -6983,3 +6983,23 @@ def test_serialize_cli_unknown_args_subcommand_end_of_options():
         serialized = CliApp.serialize(root, positionals_first=positionals_first)
         assert serialized == ['--flag', 'world', 'sub_cmd', '--v0', '2', '--', '--unk=3']
         assert CliApp.run(Root, cli_args=serialized) == root
+
+
+@pytest.mark.parametrize('cli_kebab_case', [False, True])
+def test_serialize_submodel_set_to_none(cli_kebab_case):
+    class Inner(BaseModel):
+        value: int = 0
+
+    class Outer(BaseModel):
+        inner_model: Inner | None = Inner()
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(cli_kebab_case=cli_kebab_case)
+
+        sub_model: Inner | None = Inner()
+        outer: Outer = Outer()
+
+    settings = Settings(sub_model=None, outer=Outer(inner_model=None))
+    serialized = CliApp.serialize(settings)
+
+    assert CliApp.run(Settings, cli_args=serialized) == settings
