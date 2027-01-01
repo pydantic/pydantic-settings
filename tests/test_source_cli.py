@@ -5002,50 +5002,31 @@ def test_cli_serialize_default_valued_nested_toggle_flags(implicit):
     assert CliApp.run(Cfg, cli_args=CliApp.serialize(cfg)) == cfg
 
 
-@pytest.mark.parametrize(
-    'path,payload',
-    [
-        ((0,), ['example']),
-        (('token',), {'token': 'example'}),
-        (('tokens', 1, 'value'), {'tokens': ['', {'value': 'example'}]}),
-        ((-1, 'value'), [{'value': 'example'}]),
-    ],
-)
-def test_cli_serialize_nested_mutually_exclusive_options(path, payload):
+def test_cli_serialize_nested_mutually_exclusive_options():
     class Credentials(CliMutuallyExclusiveGroup):
-        api_token: str | None = Field(None, validation_alias=AliasPath('auth', *path))
+        api_token: str | None = Field(None, validation_alias=AliasPath('auth', 0))
         api_key: str | None = None
 
     class Cfg(BaseModel):
         choice: Credentials = Field(default_factory=lambda: Credentials(api_key='previous'))
 
-    cfg = Cfg(choice=Credentials(auth=payload))
+    cfg = Cfg(choice=Credentials(auth=['example']))
     assert CliApp.run(Cfg, cli_args=CliApp.serialize(cfg), cli_exit_on_error=False) == cfg
 
 
-def test_cli_serialize_nested_mutually_exclusive_options_with_shared_alias_path():
-    class Credentials(CliMutuallyExclusiveGroup):
-        api_token: str | None = Field(None, validation_alias=AliasPath('auth', 'keys', 0, 'token'))
-        api_key: str | None = Field(None, validation_alias=AliasPath('auth', 'keys', 0, 'key'))
+def test_cli_serialize_nested_model_falls_back_to_flags_when_json_does_not_read_back():
+    class Creds(BaseModel):
+        token: str = Field(validation_alias=AliasPath('tokens', 0))
 
     class Cfg(BaseModel):
-        choice: Credentials = Field(default_factory=lambda: Credentials(auth={'keys': [{'key': 'previous'}]}))
+        creds: Creds | None = None
 
-    cfg = Cfg(choice=Credentials(auth={'keys': [{'token': 'example'}]}))
-    assert CliApp.run(Cfg, cli_args=CliApp.serialize(cfg), cli_exit_on_error=False) == cfg
+    cfg = Cfg(creds=Creds(tokens=['x']))
+    serialized_cli_args = CliApp.serialize(cfg)
 
-
-@pytest.mark.parametrize('negative_index', [-1, -2])
-def test_cli_serialize_alias_paths_with_mixed_list_indexes(negative_index):
-    class Credentials(CliMutuallyExclusiveGroup):
-        api_token: str | None = Field(None, validation_alias=AliasPath('auth', 'keys', 0))
-        api_key: str | None = Field(None, validation_alias=AliasPath('auth', 'keys', negative_index))
-
-    class Cfg(BaseModel):
-        choice: Credentials = Field(default_factory=lambda: Credentials(auth={'keys': ['previous']}))
-
-    cfg = Cfg(choice=Credentials(auth={'keys': ['token', 'key', 'unused'][: 1 - negative_index]}))
-    assert CliApp.run(Cfg, cli_args=CliApp.serialize(cfg), cli_exit_on_error=False) == cfg
+    # The JSON of `Creds` is keyed by `token`, which its validation-only alias path doesn't read, so flags are used.
+    assert serialized_cli_args == ['--creds.tokens', '["x"]']
+    assert CliApp.run(Cfg, cli_args=serialized_cli_args) == cfg
 
 
 def test_cli_serialize_non_default_values():

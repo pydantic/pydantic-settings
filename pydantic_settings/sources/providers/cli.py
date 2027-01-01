@@ -40,7 +40,7 @@ from typing import (
     overload,
 )
 
-from pydantic import AliasChoices, AliasPath, BaseModel, Field, PrivateAttr, TypeAdapter
+from pydantic import AliasChoices, AliasPath, BaseModel, Field, PrivateAttr, TypeAdapter, ValidationError
 from pydantic._internal._repr import Representation
 from pydantic._internal._utils import is_model_class
 from pydantic.dataclasses import is_pydantic_dataclass
@@ -85,42 +85,6 @@ from .env import EnvSettingsSource
 
 if TYPE_CHECKING:
     from pydantic_settings.main import BaseSettings
-
-
-class _CliAliasPathValue:
-    """Collect a CLI option's alias paths before choosing the sizes of its lists."""
-
-    def __init__(self) -> None:
-        self.values: dict[tuple[str | int, ...], Any] = {}
-
-    @staticmethod
-    def _build(values: dict[tuple[str | int, ...], Any]) -> Any:
-        if () in values:
-            return values[()]
-
-        children: dict[str | int, dict[tuple[str | int, ...], Any]] = defaultdict(dict)
-        for (key, *suffix), value in values.items():
-            children[key][tuple(suffix)] = value
-
-        if isinstance(next(iter(children)), str):
-            return {key: _CliAliasPathValue._build(child) for key, child in children.items()}
-
-        indexed_children = cast(dict[int, dict[tuple[str | int, ...], Any]], children)
-        # Reserve separate space for the two kinds of index so a later value
-        # cannot move or overwrite a value at the opposite end.
-        positive_size = max(-1, *indexed_children) + 1
-        negative_size = -min(0, *indexed_children)
-        result: list[Any] = [''] * (positive_size + negative_size)
-        for index, child in indexed_children.items():
-            result[index] = _CliAliasPathValue._build(child)
-        return result
-
-    @staticmethod
-    def json_default(value: _CliAliasPathValue) -> Any:
-        return _CliAliasPathValue._build(value.values)
-
-
-_CliSerializedValue = str | dict[str, Any] | _CliAliasPathValue
 
 
 class _CliInternalArgParser(ArgumentParser):
@@ -1420,6 +1384,8 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     and not getattr(field_info.annotation, '__pydantic_root_model__', False)
                     and non_recursive_sub_models
                 ):
+                    # The nested model's own option takes its value as JSON (registered in _add_parser_submodels)
+                    arg.args = [f'{flag_prefix}{name}' for name in arg_names]
                     self._add_parser_submodels(
                         parser,
                         model,
@@ -1429,7 +1395,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                         subcommand_prefix,
                         flag_prefix,
                         arg_names,
-                        arg,
+                        arg.kwargs,
                         field_name,
                         field_info,
                         arg.alias_names,
@@ -1572,7 +1538,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         subcommand_prefix: str,
         flag_prefix: str,
         arg_names: list[str],
-        arg: _CliArg,
+        kwargs: dict[str, Any],
         field_name: str,
         field_info: FieldInfo,
         alias_names: tuple[str, ...],
@@ -1588,7 +1554,6 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             # exclusive group.
             raise SettingsError('cannot have nested models in a CliMutuallyExclusiveGroup')
 
-        kwargs = arg.kwargs
         model_group_kwargs: dict[str, Any] = {}
         model_group_kwargs['title'] = f'{arg_names[0]} options'
         model_group_kwargs['description'] = field_info.description
@@ -1634,8 +1599,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         )
         self._add_env_var_names(kwargs['dest'], kwargs['help'], env_var_names)
         model_group = self._add_group(parser, **model_group_kwargs)
-        arg.args = [f'{flag_prefix}{name}' for name in arg_names]
-        self._add_argument(model_group, *arg.args, **kwargs)
+        self._add_argument(model_group, *(f'{flag_prefix}{name}' for name in arg_names), **kwargs)
         discriminator_vals: dict[str, set[Any]] = (
             {f'{arg_prefix}{preferred_alias}.{field_info.discriminator}': set()} if field_info.discriminator else {}
         )
@@ -1852,16 +1816,31 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
 
     def _update_alias_path_only_default(
         self, arg_name: str, value: Any, field_info: FieldInfo, alias_path_only_defaults: dict[str, Any]
-    ) -> _CliAliasPathValue:
+    ) -> list[Any] | dict[str, Any]:
         alias_path: AliasPath = next(
             alias if isinstance(alias, AliasPath) else cast(AliasPath, alias.choices[0])
-            for alias in (field_info.validation_alias, field_info.alias)
+            for alias in (field_info.alias, field_info.validation_alias)
             if isinstance(alias, (AliasPath, AliasChoices))
         )
 
-        default: _CliAliasPathValue = alias_path_only_defaults.setdefault(arg_name, _CliAliasPathValue())
-        default.values[tuple(alias_path.path[1:])] = value
-        return default
+        alias_nested_paths: list[str] = alias_path.path[1:-1]  # type: ignore
+        if not alias_nested_paths:
+            alias_path_only_defaults.setdefault(arg_name, [])
+            alias_default = alias_path_only_defaults[arg_name]
+        else:
+            alias_path_only_defaults.setdefault(arg_name, {})
+            current_path = alias_path_only_defaults[arg_name]
+
+            for nested_path in alias_nested_paths[:-1]:
+                current_path.setdefault(nested_path, {})
+                current_path = current_path[nested_path]
+            current_path.setdefault(alias_nested_paths[-1], [])
+            alias_default = current_path[alias_nested_paths[-1]]
+
+        alias_path_index = cast(int, alias_path.path[-1])
+        alias_default.extend([''] * max(alias_path_index + 1 - len(alias_default), 0))
+        alias_default[alias_path_index] = value
+        return alias_path_only_defaults[arg_name]
 
     def _serialize_value(self, value: Any) -> str:
         # Write enum members by value, and convert container items such as enum members,
@@ -1896,11 +1875,11 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
     def _coerce_value_styles(
         self,
         model_default: Any,
-        value: _CliSerializedValue,
+        value: str | list[Any] | dict[str, Any],
         list_style: Literal['json', 'argparse', 'lazy'] = 'json',
         dict_style: Literal['json', 'env'] = 'json',
         is_no_decode: bool = False,
-    ) -> list[_CliSerializedValue]:
+    ) -> list[str | list[Any] | dict[str, Any]]:
         values = [value]
         if isinstance(value, str):
             if not is_no_decode and isinstance(model_default, (list, dict)) and not model_default:
@@ -1955,8 +1934,8 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         return known + serialized_args['unknown'] + serialized_args['subcommand']
 
     def _serialize_optional_arg(
-        self, arg: _CliArg, arg_name: str, value: _CliSerializedValue
-    ) -> list[_CliSerializedValue]:
+        self, arg: _CliArg, arg_name: str, value: str | list[Any] | dict[str, Any]
+    ) -> list[str | list[Any] | dict[str, Any]]:
         if arg.kwargs.get('action') in (BooleanOptionalAction, 'store_true', 'store_false'):
             return [arg_name]
         if (
@@ -1967,28 +1946,21 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             return [f'{arg_name}={value}']
         return [arg_name, value]
 
-    def _serialize_optional_args(
-        self,
-        arg: _CliArg,
-        flag_chars: str,
-        arg_name: str,
-        model_value: Any,
-        value: _CliSerializedValue,
-        list_style: Literal['json', 'argparse', 'lazy'],
-        dict_style: Literal['json', 'env'],
-    ) -> list[_CliSerializedValue]:
-        if arg.kwargs.get('action') == BooleanOptionalAction and model_value is False and flag_chars == '--':
-            flag_chars += 'no-'
-        values = self._coerce_value_styles(
-            model_value, value, list_style=list_style, dict_style=dict_style, is_no_decode=arg.is_no_decode
-        )
-        options: list[_CliSerializedValue] = []
-        for index, coerced_value in enumerate(values):
-            if index == 0 or arg.kwargs.get('nargs') not in ('*', '+'):
-                options += self._serialize_optional_arg(arg, f'{flag_chars}{arg_name}', coerced_value)
-            else:
-                options.append(coerced_value)
-        return options
+    @staticmethod
+    def _nested_model_json(field_info: FieldInfo, model: Any) -> Any:
+        """The value of a nested model field as JSON, if per-field flags can't represent it.
+
+        Nested values are only written when they differ from the nested class defaults, but parsing starts from the
+        field's own default (`None`, an instance or a factory). In that case the whole value is written as JSON, if it
+        validates back to the same model (e.g. a field set through a validation-only `AliasPath` does not).
+        """
+        if field_info.default is PydanticUndefined and field_info.default_factory is None:
+            return None
+        json_value = to_jsonable_python(model, by_alias=True)
+        try:
+            return json_value if TypeAdapter(type(model)).validate_python(json_value) == model else None
+        except ValidationError:
+            return None
 
     def _serialized_args(
         self,
@@ -1997,17 +1969,15 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         dict_style: Literal['json', 'env'] = 'json',
         positionals_first: bool = False,
         _is_submodel: bool = False,
-        _defaults_arg: _CliArg | None = None,
     ) -> dict[str, list[str]]:
-        json_defaults: dict[str, Any] = {}
         alias_path_only_defaults: dict[str, Any] = {}
-        optional_args: list[_CliSerializedValue] = []
-        positional_args: list[str] = []
+        optional_args: list[str | list[Any] | dict[str, Any]] = []
+        positional_args: list[str | list[Any] | dict[str, Any]] = []
         subcommand_args: list[str] = []
         unknown_args: list[str] = []
         for field_name, field_info in _get_model_fields(type(model) if _is_submodel else self.settings_cls).items():
             model_default = getattr(model, field_name)
-            if _defaults_arg is None and field_info.default == model_default:
+            if field_info.default == model_default:
                 continue
             if _CliSubCommand in field_info.metadata and model_default is None:
                 continue
@@ -2032,47 +2002,27 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                 subcommand_args += self._flatten_serialized_args(sub_args, positionals_first)
                 continue
             if _is_model_or_dataclass(type(model_default)):
-                # A nested model can inherit defaults from its containing field
-                # or be absent entirely. Include its values without calling
-                # a user-provided default factory.
-                include_defaults = (
-                    _defaults_arg is not None
-                    or field_info.default is not PydanticUndefined
-                    or field_info.default_factory is not None
-                )
+                json_value = self._nested_model_json(field_info, model_default)
+                if json_value is not None:
+                    optional_args += [arg.preferred_arg_name, json_value]
+                    continue
                 sub_args = self._serialized_args(
                     model_default,
                     list_style=list_style,
                     dict_style=dict_style,
                     positionals_first=positionals_first,
                     _is_submodel=True,
-                    _defaults_arg=arg if include_defaults else None,
                 )
-                if not any(sub_args.values()):
-                    optional_args += [arg.preferred_arg_name, '{}']
-                optional_args += sub_args['optional']
+                # A required nested model left at its class defaults has no flags, but must still be given.
+                optional_args += sub_args['optional'] if any(sub_args.values()) else [arg.preferred_arg_name, '{}']
                 positional_args += sub_args['positional']
                 subcommand_args += sub_args['subcommand']
                 unknown_args += sub_args['unknown']
                 continue
 
-            if _defaults_arg is not None and (
-                isinstance(model, CliMutuallyExclusiveGroup)
-                or (arg.kwargs.get('action') in ('store_true', 'store_false') and model_default == field_info.default)
-            ):
-                # A toggle can only express one value. An exclusive group can only accept one option.
-                # Use the parent JSON option to supply values those individual flags cannot represent.
-                alias = arg.case_sensitive_alias
-                json_value = to_jsonable_python(model_default)
-                if arg.is_alias_path_only:
-                    self._update_alias_path_only_default(alias, json_value, field_info, json_defaults)
-                else:
-                    json_defaults[alias] = json_value
-                continue
-
             matched = re.match(r'(-*)(.+)', arg.preferred_arg_name)
             flag_chars, arg_name = matched.groups() if matched else ('', '')
-            value: _CliSerializedValue = self._serialize_value(model_default)
+            value: str | list[Any] | dict[str, Any] = self._serialize_value(model_default)
 
             if arg.is_alias_path_only:
                 # For alias path only, we won't know the complete value until we've finished parsing the entire class. In
@@ -2088,19 +2038,23 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     positional_args.append(self._serialize_value(model_default))
                 continue
 
-            optional_args += self._serialize_optional_args(
-                arg, flag_chars, arg_name, model_default, value, list_style, dict_style
-            )
+            # Note: prepend 'no-' for boolean optional action flag if model_default value is False and flag is not a short option
+            if arg.kwargs.get('action') == BooleanOptionalAction and model_default is False and flag_chars == '--':
+                flag_chars += 'no-'
 
-        if _defaults_arg is not None and json_defaults:
-            optional_args[:0] = [_defaults_arg.preferred_arg_name, json_defaults]
+            for index, coerced_value in enumerate(
+                self._coerce_value_styles(
+                    model_default, value, list_style=list_style, dict_style=dict_style, is_no_decode=arg.is_no_decode
+                )
+            ):
+                if index == 0 or arg.kwargs.get('nargs') not in ('*', '+'):
+                    optional_args += self._serialize_optional_arg(arg, f'{flag_chars}{arg_name}', coerced_value)
+                else:
+                    optional_args.append(coerced_value)
 
         return {
-            'optional': [
-                value if isinstance(value, str) else json.dumps(value, default=_CliAliasPathValue.json_default)
-                for value in optional_args
-            ],
-            'positional': positional_args,
+            'optional': [json.dumps(value) if not isinstance(value, str) else value for value in optional_args],
+            'positional': [json.dumps(value) if not isinstance(value, str) else value for value in positional_args],
             'subcommand': subcommand_args,
             'unknown': unknown_args,
         }
