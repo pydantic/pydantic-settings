@@ -147,6 +147,32 @@ class TestAWSSecretsManagerSettingsSource:
         assert settings.sql_server.password == 'test-password'
 
     @mock_aws
+    def test_aws_secrets_manager_nested_null(self) -> None:
+        """An explicit JSON `null` in the secret still sets a nested field to `None`."""
+
+        class SqlServer(BaseModel):
+            password: str | None = Field('default', alias='Password')
+
+        class AWSSecretsManagerSettings(BaseSettings):
+            sql_server: SqlServer = Field(SqlServer(), alias='SqlServer')
+
+            @classmethod
+            def settings_customise_sources(
+                cls,
+                settings_cls: type[BaseSettings],
+                init_settings: PydanticBaseSettingsSource,
+                env_settings: PydanticBaseSettingsSource,
+                dotenv_settings: PydanticBaseSettingsSource,
+                file_secret_settings: PydanticBaseSettingsSource,
+            ) -> tuple[PydanticBaseSettingsSource, ...]:
+                return (AWSSecretsManagerSettingsSource(settings_cls, 'test-secret'),)
+
+        client = boto3.client('secretsmanager')
+        client.create_secret(Name='test-secret', SecretString=json.dumps({'SqlServer--Password': None}))
+
+        assert AWSSecretsManagerSettings().sql_server.password is None
+
+    @mock_aws
     def test_aws_secrets_manager_settings_source(self) -> None:
         """Test AWSSecretsManagerSettingsSource."""
 
