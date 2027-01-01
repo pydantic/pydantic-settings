@@ -901,6 +901,42 @@ print(Settings().model_dump())
 1. The `numbers1` field is not annotated with `ForceDecode`, so it will not be parsed as JSON.
    and we have to provide a custom validator to parse the value.
 
+
+### Validators with strict mode
+
+With `strict=True`, environment variable values are converted to the field type before the settings model is
+validated. If a field's [validator](https://docs.pydantic.dev/latest/concepts/validators/) sits inside a union member
+(e.g. `Annotated[int, AfterValidator(...)] | None`) or a [`type` statement alias](https://docs.python.org/3/reference/simple_stmts.html#type),
+it is part of that conversion, so it can run twice for values from environment variables and dotenv files. Put the
+validator on the field instead, outside the union, or use a `field_validator`:
+
+```py
+import os
+from typing import Annotated
+
+from pydantic import AfterValidator
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def add_one(value: int | None) -> int | None:
+    return None if value is None else value + 1
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(strict=True)
+
+    value: Annotated[int | None, AfterValidator(add_one)] = None  # (1)!
+
+
+os.environ['VALUE'] = '1'
+print(Settings().model_dump())
+#> {'value': 2}
+```
+
+1. The validator wraps the whole `int | None` annotation, so it also receives `None` and runs once.
+   Writing it as `Annotated[int, AfterValidator(add_one)] | None` could apply it twice to `VALUE=1`.
+
 ## Nested model default partial updates
 
 By default, Pydantic settings does not allow partial updates to nested model default objects. This behavior can be
@@ -2396,6 +2432,50 @@ error when connecting to the root parser if a parser method is necessary but set
     external parser settings to avoid breaking changes. Since subcommands reside on their own internal parser trees, we
     can safely apply the `formatter_class` settings without breaking the external parser logic.
 
+#### Option values starting with a dash
+
+`argparse` reads any argument that starts with a dash as a new option, so `--flag -qfeatures` fails with
+`expected one argument`. `--flag=-qfeatures` always works. If callers pass the value as a separate argument, a custom
+`parse_args_method` can join the chosen options with their values before `argparse` parses them:
+
+```py
+from argparse import ArgumentParser
+
+from pydantic_settings import BaseSettings, CliApp, CliSettingsSource
+
+DASH_VALUE_OPTIONS = {'--flag'}  # (1)!
+
+
+def parse_args(parser: ArgumentParser, args=None, namespace=None):
+    bound_args, args_iter = [], iter(args or [])
+    for arg in args_iter:
+        if arg == '--':
+            bound_args += [arg, *args_iter]
+            break
+        if arg in DASH_VALUE_OPTIONS:
+            value = next(args_iter, None)
+            arg = arg if value is None else f'{arg}={value}'
+        bound_args.append(arg)
+    return parser.parse_args(bound_args, namespace)
+
+
+class Settings(BaseSettings):
+    flag: str = '--features'
+
+
+cli_settings = CliSettingsSource(
+    Settings, root_parser=ArgumentParser(), parse_args_method=parse_args
+)
+s = CliApp.run(
+    Settings, cli_args=['--flag', '-qfeatures'], cli_settings_source=cli_settings
+)
+print(s.model_dump())
+#> {'flag': '-qfeatures'}
+```
+
+1. Only these options take the next argument as their value, even when it starts with a dash. Other options keep the
+   default `argparse` behavior.
+
 ## Secrets
 
 Placing secret values in files is a common pattern to provide sensitive configuration to an application.
@@ -2758,6 +2838,8 @@ if not specified. Works in both plain and nested directory modes, like
 
 
 ## AWS Secrets Manager
+
+Store settings as a JSON object in either `SecretString` or `SecretBinary`.
 
 You must set one parameter:
 

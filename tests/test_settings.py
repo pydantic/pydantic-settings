@@ -3473,6 +3473,26 @@ def test_secrets_case_insensitive(tmp_path):
     assert settings == {'secret_var': 'foo_env_value_str'}
 
 
+@pytest.mark.parametrize('names', [['MY_SECRET', 'my_secret'], ['my_secret', 'MY_SECRET']])
+def test_secrets_find_case_path_prefers_exact_name(tmp_path, monkeypatch, names):
+    monkeypatch.setattr(Path, 'iterdir', lambda self: iter([self / n for n in names]))
+
+    found = SecretsSettingsSource.find_case_path(tmp_path, 'my_secret', False)
+    assert found == tmp_path / 'my_secret'
+
+
+def test_secrets_find_case_path_case_insensitive_fallback(tmp_path, monkeypatch):
+    names = ['OTHER', 'My_Secret', 'MY_SECRET']
+    monkeypatch.setattr(Path, 'iterdir', lambda self: iter([self / n for n in names]))
+
+    assert SecretsSettingsSource.find_case_path(tmp_path, 'my_secret', False) == tmp_path / 'My_Secret'
+    assert SecretsSettingsSource.find_case_path(tmp_path, 'my_secret', True) is None
+
+
+def test_secrets_find_case_path_not_found(tmp_path):
+    assert SecretsSettingsSource.find_case_path(tmp_path, 'my_secret', False) is None
+
+
 def test_secrets_path_url(tmp_path):
     (tmp_path / 'foo').write_text('http://www.example.com')
     (tmp_path / 'bar').write_text('snap')
@@ -4292,6 +4312,109 @@ def test_nested_discriminated_union(env):
     assert s.a_or_b.b == 'world'
 
 
+def test_nested_discriminated_union_shared_field_name(env):
+    """A nested env value is decoded for the member the discriminator selects, not the first one with the key."""
+
+    class Redis(BaseModel):
+        kind: Literal['redis'] = 'redis'
+        hosts: str = 'localhost:6379'
+
+    class Cluster(BaseModel):
+        kind: Literal['cluster'] = 'cluster'
+        hosts: list[str] = []
+
+    class App(BaseModel):
+        cache: Cluster | Redis | None = Field(None, discriminator='kind')
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__')
+
+        cache: Redis | Cluster = Field(Redis(), discriminator='kind')
+        app: App = App()
+
+    env.set('cache__kind', 'cluster')
+    env.set('cache__hosts', '["n1:6379", "n2:6379"]')
+    env.set('app__cache__kind', 'redis')
+    env.set('app__cache__hosts', 'n3:6379')
+
+    s = Settings()
+    assert s.cache == Cluster(hosts=['n1:6379', 'n2:6379'])
+    assert s.app.cache == Redis(hosts='n3:6379')
+
+
+def test_nested_discriminated_union_shared_field_name_parse_enums_and_strict(env):
+    """Enum parsing and strict coercion use the field type of the member the discriminator selects."""
+
+    class Color(IntEnum):
+        RED = 1
+
+    class TextColor(BaseModel):
+        kind: Literal['text'] = 'text'
+        color: str = ''
+        port: int = 0
+
+    class EnumColor(BaseModel):
+        kind: Literal['enum'] = 'enum'
+        color: Color = Color.RED
+        port: str = ''
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__', env_parse_enums=True, strict=True)
+
+        m: TextColor | EnumColor = Field(TextColor(), discriminator='kind')
+
+    env.set('m__kind', 'enum')
+    env.set('m__color', 'RED')
+    env.set('m__port', '8080')
+
+    assert Settings().m == EnumColor(color=Color.RED, port='8080')
+
+
+@pytest.mark.parametrize('case_sensitive', [False, True])
+def test_nested_discriminated_union_shared_field_name_annotated_alias_and_prefix(env, case_sensitive):
+    """The discriminator is read from `Discriminator(...)`, by its alias, with the env prefix and case sensitivity."""
+
+    class Redis(BaseModel):
+        kind: Literal['redis'] = Field('redis', alias='Kind')
+        hosts: str = ''
+
+    class Cluster(BaseModel):
+        kind: Literal['cluster'] = Field('cluster', alias='Kind')
+        hosts: list[str] = []
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__', env_prefix='APP_', case_sensitive=case_sensitive)
+
+        cache: Annotated[Redis | Cluster, Discriminator('kind')] = Redis()
+
+    env.set('APP_cache__Kind', 'cluster')
+    env.set('APP_cache__hosts', '["n1"]')
+
+    assert Settings().cache == Cluster(hosts=['n1'])
+
+
+def test_nested_discriminated_union_shared_field_name_dotenv(tmp_path):
+    """The discriminator's value is also read from a dotenv file."""
+
+    class Redis(BaseModel):
+        kind: Literal['redis'] = 'redis'
+        hosts: str = ''
+
+    class Cluster(BaseModel):
+        kind: Literal['cluster'] = 'cluster'
+        hosts: list[str] = []
+
+    p = tmp_path / '.env'
+    p.write_text('CACHE__KIND=cluster\nCACHE__HOSTS=["n1", "n2"]\n')
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__', env_file=p)
+
+        cache: Redis | Cluster = Field(Redis(), discriminator='kind')
+
+    assert Settings().cache == Cluster(hosts=['n1', 'n2'])
+
+
 def test_nested_model_case_insensitive(env):
     class SubSubSub(BaseModel):
         VaL3: str
@@ -4561,6 +4684,32 @@ def test_settings_converts_json_items_through_named_type_aliases(env, tmp_path, 
     assert settings.numbers == [4, 5]
     assert settings.fruits[0] is FruitsEnum.kiwi
     assert settings.fruits[1] is FruitsEnum.lime
+
+
+def test_env_parse_enums_through_enum_type_alias(env):
+    T = TypeVar('T')
+    Values = TypeAliasType('Values', list[T], type_params=(T,))
+    FruitAlias = TypeAliasType('FruitAlias', FruitsEnum)
+
+    class NestedEnum(BaseModel):
+        fruit: FruitAlias
+
+    class Settings(BaseSettings, env_parse_enums=True, env_nested_delimiter='__'):
+        fruit: FruitAlias
+        fruits: list[FruitAlias]
+        aliased_fruits: Values[FruitAlias]
+        nested: NestedEnum
+
+    env.set('fruit', 'kiwi')
+    env.set('fruits', '["kiwi", "lime"]')
+    env.set('aliased_fruits', '["lime"]')
+    env.set('nested__fruit', 'lime')
+
+    settings = Settings()
+    assert settings.fruit is FruitsEnum.kiwi
+    assert settings.fruits == [FruitsEnum.kiwi, FruitsEnum.lime]
+    assert settings.aliased_fruits == [FruitsEnum.lime]
+    assert settings.nested.fruit is FruitsEnum.lime
 
 
 def test_env_parse_enums(env):
@@ -5888,6 +6037,73 @@ def test_dotenv_match_prefix(tmp_path, prefix, case_sensitive):
         else:
             v = {'a': 'foo', 'b': 'x', 'test_a': 'bar', 'test_b': 'y'}
         assert s.model_dump() == v
+
+
+def test_dotenv_nested_bare_key_ignored(tmp_path):
+    secrets_dir = tmp_path / 'secrets'
+    secrets_dir.mkdir()
+    (secrets_dir / 'db').write_text('{"password": "from secret file", "host": "secret-host"}')
+    env_file = tmp_path / '.env'
+    env_file.write_text('NAME\nDB__PASSWORD\nDB__HOST\nDB__POOL__SIZE\n')
+
+    class Pool(BaseModel):
+        size: int = 5
+
+    class Db(BaseModel):
+        password: str | None = 'default-password'
+        host: str = 'localhost'
+        pool: Pool = Pool()
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(
+            env_file=env_file,
+            env_nested_delimiter='__',
+            secrets_dir=secrets_dir,
+        )
+
+        name: str = 'default'
+        db: Db = Db()
+
+    s = Settings()
+    assert s.name == 'default'
+    assert s.db.password == 'from secret file'
+    assert s.db.host == 'secret-host'
+    assert s.db.pool.size == 5
+
+
+def test_dotenv_nested_bare_key_preserves_env_parse_none_str(tmp_path):
+    env_file = tmp_path / '.env'
+    env_file.write_text('DB__PASSWORD\nDB__LABEL=null\n')
+
+    class Db(BaseModel):
+        password: str | None = 'default-password'
+        label: str | None = 'default-label'
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(
+            env_file=env_file,
+            env_nested_delimiter='__',
+            env_parse_none_str='null',
+        )
+
+        db: Db = Db()
+
+    s = Settings()
+    assert s.db.password == 'default-password'
+    assert s.db.label is None
+
+
+@pytest.mark.parametrize('prefix', ['APP_', ''])
+def test_dotenv_match_prefix_bare_key_ignored(tmp_path, prefix):
+    p = tmp_path / '.env'
+    p.write_text(f'{prefix}NAME\n{prefix}OTHER\n')
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_file=p, env_prefix=prefix, dotenv_filtering='match_prefix', extra='allow')
+
+        name: str = 'default'
+
+    assert Settings().model_dump() == {'name': 'default'}
 
 
 def test_dotenv_match_prefix_case_normalization_changes_length(tmp_path):
