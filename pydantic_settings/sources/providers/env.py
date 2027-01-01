@@ -158,10 +158,12 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
             else:
                 # field is complex and there's a value, decode that as JSON, then add explode_env_vars
                 try:
-                    value = self.decode_complex_value(field_name, field, value)
+                    decoded = self.decode_complex_value(field_name, field, value)
                 except ValueError:
                     if not allow_parse_failure:
                         raise
+                else:
+                    value = self._text_or_decoded(field, value, decoded) if allow_parse_failure else decoded
 
                 if self.env_parse_enums:
                     value = self._parse_enum_names(field.annotation, value)
@@ -368,6 +370,22 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
             return value
         return decoded if isinstance(decoded, (list, dict)) else value
 
+    def _text_or_decoded(self, field: FieldInfo | None, text: Any, decoded: Any) -> Any:
+        """
+        Use the original text of a union field instead of a decoded number or boolean if only the text fits.
+
+        `123` and `true` are valid JSON, but a union such as `str | list[str]` only accepts them as text.
+        """
+        if field is None or not isinstance(decoded, (int, float)):
+            return decoded
+        try:
+            if self._matches_annotation(field.annotation, decoded):
+                return decoded
+            return text if self._matches_annotation(field.annotation, text) else decoded
+        except (PydanticUserError, NameError):
+            # The field's type can't be checked here, e.g. a dataclass with a field type from a local scope.
+            return decoded
+
     # Default value of `case_sensitive` is `None`, because we don't want to break existing behavior.
     # We have to change the method to a non-static method and use
     # `self.case_sensitive` instead in V3.
@@ -515,10 +533,12 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
                 if is_complex:
                     try:
                         field_info = target_field if isinstance(target_field, FieldInfo) else None
-                        env_val = self.decode_complex_value(last_key, field_info, env_val)  # type: ignore
+                        decoded = self.decode_complex_value(last_key, field_info, env_val)  # type: ignore
                     except ValueError:
                         if not allow_json_failure:
                             raise
+                    else:
+                        env_val = self._text_or_decoded(field_info, env_val, decoded) if allow_json_failure else decoded
                 if self.env_parse_enums:
                     target_annotation = target_field.annotation if isinstance(target_field, FieldInfo) else target_field
                     env_val = self._parse_enum_names(target_annotation, env_val)
