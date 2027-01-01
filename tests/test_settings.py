@@ -46,6 +46,7 @@ from pydantic import (
     StrictInt,
     Tag,
     ValidationError,
+    ValidationInfo,
     computed_field,
     field_serializer,
     field_validator,
@@ -6411,6 +6412,105 @@ def test_env_strict_coercion(env):
             'my_int': 1,
         },
     }
+
+
+def test_model_validate_strict_argument(env):
+    class Settings(BaseSettings):
+        my_bool: bool
+        my_int: int = 0
+
+    env.set('MY_INT', '1')
+    with pytest.raises(ValidationError, match='bool_type'):
+        Settings.model_validate({'my_bool': 0}, strict=True)
+    assert Settings.model_validate({'my_bool': True}, strict=True).model_dump() == {'my_bool': True, 'my_int': 1}
+
+
+def test_model_validate_context_argument():
+    class Settings(BaseSettings):
+        name: str
+
+        @field_validator('name')
+        @classmethod
+        def add_suffix(cls, value: str, info: ValidationInfo) -> str:
+            return value + info.context['suffix']
+
+    assert Settings.model_validate({'name': 'a'}, context={'suffix': '!'}).name == 'a!'
+
+
+def test_model_validate_options_reach_nested_settings_fields():
+    contexts = []
+
+    class InnerSettings(BaseSettings):
+        count: int
+
+        @field_validator('count')
+        @classmethod
+        def record_context(cls, value: int, info: ValidationInfo) -> int:
+            contexts.append(info.context)
+            return value
+
+    class Group(BaseModel):
+        members: list[InnerSettings]
+
+    class OuterSettings(BaseSettings):
+        inner: InnerSettings
+        group: Group
+
+    with pytest.raises(ValidationError) as exc_info:
+        OuterSettings.model_validate({'inner': {'count': '1'}, 'group': {'members': [{'count': '2'}]}}, strict=True)
+    assert [(error['type'], error['loc']) for error in exc_info.value.errors()] == [
+        ('int_type', ('inner', 'count')),
+        ('int_type', ('group', 'members', 0, 'count')),
+    ]
+    OuterSettings.model_validate({'inner': {'count': 1}, 'group': {'members': [{'count': 2}]}}, context='ctx')
+    assert contexts == ['ctx', 'ctx']
+
+
+def test_model_validate_options_not_leaked_to_settings_created_in_validator():
+    class InnerSettings(BaseSettings):
+        count: int
+
+    class OuterSettings(BaseSettings):
+        marker: str
+        flag: bool = True
+
+        @field_validator('marker')
+        @classmethod
+        def check_marker(cls, v: str) -> str:
+            assert InnerSettings(count='1').count == 1
+            assert InnerSettings.model_validate({'count': '1'}).count == 1
+            assert InnerSettings.model_validate_json('{"count": "1"}').count == 1
+            return v
+
+    assert OuterSettings.model_validate({'marker': 'ok'}, strict=True).marker == 'ok'
+    with pytest.raises(ValidationError, match='bool_type'):
+        OuterSettings.model_validate({'marker': 'ok', 'flag': 0}, strict=True)
+
+
+def test_model_validate_strict_argument_recursive_settings():
+    class Node(BaseSettings):
+        num: int
+        child: 'Node | None' = None
+
+    class Tree(BaseModel):
+        root: Node
+
+    with pytest.raises(ValidationError, match='int_type'):
+        Node.model_validate({'num': 1, 'child': {'num': '2'}}, strict=True)
+    assert list(Node.model_json_schema()['$defs']) == ['Node']
+    assert Tree.model_json_schema()['properties'] == {'root': {'$ref': '#/$defs/Node'}}
+
+
+def test_nested_settings_json_schema_uses_definition():
+    class InnerSettings(BaseSettings):
+        count: int
+
+    class OuterSettings(BaseSettings):
+        inner: InnerSettings
+
+    schema = OuterSettings.model_json_schema()
+    assert schema['properties'] == {'inner': {'$ref': '#/$defs/InnerSettings'}}
+    assert list(schema['$defs']) == ['InnerSettings']
 
 
 def test_env_strict_coercion_json_string_items(env):

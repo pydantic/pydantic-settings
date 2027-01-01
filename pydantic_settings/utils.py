@@ -1,14 +1,63 @@
 import logging
 import os
 import types
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, TypeVar, _Final, _GenericAlias  # type: ignore [attr-defined]
+from typing import Any, NamedTuple, TypeVar, _Final, _GenericAlias  # type: ignore [attr-defined]
+
+from pydantic import ValidationInfo
 
 logger = logging.getLogger('pydantic_settings')
 
 _DEBUG_ENV_VAR = 'PYDANTIC_SETTINGS_DEBUG'
 
 KeyType = TypeVar('KeyType')
+
+
+class _ValidationCall(NamedTuple):
+    options: dict[str, Any]
+    target: type[Any] | None = None
+    in_init: type[Any] | None = None
+
+
+_NO_VALIDATION_CALL = _ValidationCall({})
+
+_validation_call: ContextVar[_ValidationCall] = ContextVar('_validation_call', default=_NO_VALIDATION_CALL)
+
+
+@contextmanager
+def _use_validation_call(call: _ValidationCall) -> Iterator[None]:
+    token = _validation_call.set(call)
+    try:
+        yield
+    finally:
+        _validation_call.reset(token)
+
+
+def _get_validation_options(settings_cls: type[Any]) -> dict[str, Any]:
+    call = _validation_call.get()
+    return call.options if call.target is settings_cls else {}
+
+
+def _validate_settings_field(
+    settings_cls: type[Any], value: Any, handler: Callable[[Any], Any], info: ValidationInfo
+) -> Any:
+    call = _validation_call.get()
+    if info.mode != 'python':
+        call = _NO_VALIDATION_CALL
+    target = None if call.in_init is settings_cls else settings_cls
+    with _use_validation_call(_ValidationCall(call.options, target=target)):
+        return handler(value)
+
+
+def _settings_json_schema(ref: str, schema: Any, handler: Callable[[Any], Any]) -> Any:
+    return handler(schema if 'ref' in schema else {**schema['schema'], 'ref': ref})
+
+
+def _effective_strict(settings_cls: type[Any], config: Mapping[str, Any]) -> bool | None:
+    return _get_validation_options(settings_cls).get('strict', config.get('strict'))
 
 
 def _settings_debug_enabled() -> bool:
