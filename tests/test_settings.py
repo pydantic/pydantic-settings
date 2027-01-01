@@ -1471,6 +1471,38 @@ def test_nested_model_default_partial_update_fields_set_keeps_default_values(env
     assert Settings(middle={'deep': None}).middle.deep is None
 
 
+@pytest.mark.parametrize('override_sibling', [False, True])
+def test_nested_model_default_partial_update_distinguishes_equal_values(env, override_sibling):
+    class Pool(BaseModel):
+        limit: int | bool = 0
+        retries: list[int | bool] = [False]
+        timeout: int = 30
+
+    class Settings(BaseSettings, nested_model_default_partial_update=True):
+        pool: Pool = Pool()
+
+    env.set(
+        'POOL',
+        '{"limit": false, "retries": [0], "timeout": 60}' if override_sibling else '{"limit": false, "retries": [0]}',
+    )
+    pool = Settings().pool
+    assert pool.limit is False
+    assert type(pool.retries[0]) is int
+    assert pool.model_fields_set == ({'limit', 'retries', 'timeout'} if override_sibling else {'limit', 'retries'})
+
+
+def test_nested_model_default_partial_update_validates_equal_values():
+    class Pool(BaseModel):
+        workers: StrictInt = 0
+
+    class Settings(BaseSettings, nested_model_default_partial_update=True):
+        pool: Pool = Pool()
+
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(pool={'workers': False})
+    assert exc_info.value.errors()[0]['loc'] == ('pool', 'workers')
+
+
 def test_nested_model_default_partial_update_uncomparable_default(env):
     class Ambiguous:
         def __bool__(self):
