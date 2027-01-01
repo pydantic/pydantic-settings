@@ -775,7 +775,16 @@ try:
 except SettingsError as e:
     print(e)
     #> error parsing value for field "numbers" from source "EnvSettingsSource"
+    print(e.field_name, e.source_name)
+    #> numbers EnvSettingsSource
 ```
+
+The error carries the field and the source as attributes:
+
+- `field_name`: the name of the field the value was read for
+- `source_name`: the class name of the source that read it
+
+Both are `None` on a `SettingsError` that is about no field.
 
 If you want to disable this behavior for a field and parse the value in your own validator, you can annotate the
 field with [`NoDecode`](../api/pydantic_settings.md#pydantic_settings.NoDecode):

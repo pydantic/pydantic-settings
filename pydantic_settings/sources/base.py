@@ -724,14 +724,18 @@ class PydanticBaseEnvSettingsSource(PydanticBaseSettingsSource):
                 field_value, field_key, value_is_complex = self._get_resolved_field_value(field, field_name)
             except Exception as e:
                 raise SettingsError(
-                    f'error getting value for field "{field_name}" from source "{self.__class__.__name__}"'
+                    f'error getting value for field "{field_name}" from source "{self.__class__.__name__}"',
+                    field_name=field_name,
+                    source_name=self.__class__.__name__,
                 ) from e
 
             try:
                 field_value = self.prepare_field_value(field_name, field, field_value, value_is_complex)
             except ValueError as e:
                 raise SettingsError(
-                    f'error parsing value for field "{field_name}" from source "{self.__class__.__name__}"'
+                    f'error parsing value for field "{field_name}" from source "{self.__class__.__name__}"',
+                    field_name=field_name,
+                    source_name=self.__class__.__name__,
                 ) from e
 
             if field_value is not None:
