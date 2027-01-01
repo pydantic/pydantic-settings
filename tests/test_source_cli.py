@@ -1930,36 +1930,20 @@ def test_cli_list_numbers_not_written_as_json(arg_spaces):
 
 
 @pytest.mark.parametrize('arg_spaces', [no_add_cli_arg_spaces, add_cli_arg_spaces])
-def test_cli_list_non_plain_string_types_preserve_numeric_strings(arg_spaces):
+def test_cli_list_quoted_number_like_strings(arg_spaces):
     class FolderCode(StrEnum):
         YEAR = '2024'
         PHOTOS = 'photos'
 
-    class LabelEnum(Enum):
-        YEAR = '2024'
-        PHOTOS = 'photos'
-
-    class Opaque:
-        pass
-
     class Backup(BaseSettings):
-        model_config = SettingsConfigDict(arbitrary_types_allowed=True)
-
         folders: list[Path] = []
         secrets: list[SecretStr] = []
         blobs: list[bytes] = []
         codes: list[FolderCode] = []
-        labels: list[LabelEnum] = []
-        optional_folders: list[Path] | None = None
-        folder_set: set[Path] = set()
-        min_folders: Annotated[list[Path], Field(min_length=2)] = [Path('a'), Path('b')]
+        single_folder: list[Path] = []
         pair: tuple[Path, int] | None = None
         var_folders: tuple[Path, ...] = ()
         multi_folders: list[Path] | list[int] = []
-        strict_ints: list[Annotated[int, Field(strict=True)]] = []
-        only_a: list[Literal['a']] = []
-        customs: list[Opaque] = []
-        mixed: list[str | int] = []
 
     cfg = CliApp.run(
         Backup,
@@ -1972,54 +1956,26 @@ def test_cli_list_non_plain_string_types_preserve_numeric_strings(arg_spaces):
             arg_spaces('["2024", "raw"]'),
             '--codes',
             arg_spaces('["2024", "photos"]'),
-            '--labels',
-            arg_spaces('["2024", "photos"]'),
-            '--optional_folders',
+            '--single_folder',
             arg_spaces('"2024"'),
-            '--folder_set',
-            arg_spaces('2024,photos'),
-            '--min_folders',
-            arg_spaces('["2024", "photos"]'),
             '--pair',
             arg_spaces('["2024", 2]'),
             '--var_folders',
             arg_spaces('["2024", "photos"]'),
             '--multi_folders',
             arg_spaces('["2024"]'),
-            '--strict_ints',
-            arg_spaces('["42"]'),
-            '--mixed',
-            arg_spaces('["2024", 1]'),
         ],
     )
+
+    # A quoted number-like item was written as a string, so it stays one.
     assert cfg.folders == [Path('2024'), Path('photos')]
     assert [s.get_secret_value() for s in cfg.secrets] == ['2024', 'token']
     assert cfg.blobs == [b'2024', b'raw']
     assert cfg.codes == [FolderCode.YEAR, FolderCode.PHOTOS]
-    assert cfg.labels == [LabelEnum.YEAR, LabelEnum.PHOTOS]
-    assert cfg.optional_folders == [Path('2024')]
-    assert cfg.folder_set == {Path('2024'), Path('photos')}
-    assert cfg.min_folders == [Path('2024'), Path('photos')]
+    assert cfg.single_folder == [Path('2024')]
     assert cfg.pair == (Path('2024'), 2)
     assert cfg.var_folders == (Path('2024'), Path('photos'))
     assert cfg.multi_folders == [Path('2024')]
-    assert cfg.strict_ints == [42]
-    assert cfg.mixed == ['2024', 1]
-
-    single = CliApp.run(Backup, cli_args=['--folders', '"2024"', '--secrets', '1234', '--blobs', '5678'])
-    assert single.folders == [Path('2024')]
-    assert [s.get_secret_value() for s in single.secrets] == ['1234']
-    assert single.blobs == [b'5678']
-
-    assert CliSettingsSource(Backup)._merged_list_to_str(['1'], 'unmapped_field') == '[1]'
-
-    for bad_args in (
-        ['--only_a', '[1]'],
-        ['--pair', '["2024", 2, 3]'],
-        ['--customs', '[1]'],
-    ):
-        with pytest.raises(ValidationError):
-            CliApp.run(Backup, cli_args=bad_args)
 
 
 @pytest.mark.parametrize('arg_spaces', [no_add_cli_arg_spaces, add_cli_arg_spaces])

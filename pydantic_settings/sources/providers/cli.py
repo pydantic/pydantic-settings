@@ -17,7 +17,7 @@ from argparse import (
     RawDescriptionHelpFormatter,
     _SubParsersAction,
 )
-from collections import defaultdict, deque
+from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from datetime import timedelta
@@ -34,7 +34,6 @@ from typing import (
     Literal,
     NoReturn,
     TypeVar,
-    Union,
     cast,
     get_args,
     get_origin,
@@ -796,61 +795,6 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
 
         return merge_type, inferred_type
 
-    @staticmethod
-    def _extract_list_item_annotation(annotation: Any, index: int) -> Any:
-        item_types: list[Any] = []
-        for member in _get_union_members(annotation):
-            member = _strip_annotated(member)
-            if member is None or member is type(None):
-                continue
-            origin = get_origin(member)
-            args = get_args(member)
-            if origin is tuple:
-                if len(args) == 2 and args[1] is Ellipsis:
-                    item_types.append(args[0])
-                elif args and args != ((),) and 0 <= index < len(args):
-                    item_types.append(args[index])
-            elif (
-                origin in (list, set, frozenset, deque, Sequence, AbstractSet)
-                or _lenient_issubclass(origin, (Sequence, AbstractSet))
-            ) and not _lenient_issubclass(origin, (str, bytes, bytearray)):
-                item_types.append(args[0] if args else Any)
-        if not item_types:
-            return None
-        return item_types[0] if len(item_types) == 1 else Union[tuple(item_types)]  # noqa: UP007
-
-    @classmethod
-    def _format_cli_list_number(cls, item: str, unquoted_item: str, annotation: Any, index: int) -> str:
-        item_ann = cls._extract_list_item_annotation(annotation, index)
-        num_val = json.loads(unquoted_item)
-
-        def _try_validate(candidate: Any) -> tuple[bool, Any]:
-            try:
-                res = adapter.validate_python([candidate] if probe_as_list else candidate)
-                return True, (next(iter(res)) if probe_as_list else res)
-            except Exception:
-                return False, None
-
-        target_ann = item_ann if item_ann is not None else annotation
-        origin_or_ann = get_origin(_strip_annotated(annotation)) or _strip_annotated(annotation)
-        probe_as_list = item_ann is None and _lenient_issubclass(
-            origin_or_ann, (list, set, frozenset, tuple, deque, Sequence, AbstractSet)
-        )
-        try:
-            adapter: Any = TypeAdapter(cast('Any', target_ann))
-        except Exception:
-            return item
-
-        num_ok, num_res = _try_validate(num_val)
-        str_ok, str_res = _try_validate(unquoted_item)
-        if str_ok and not num_ok:
-            return f'"{unquoted_item}"'
-        if num_ok and not str_ok:
-            return unquoted_item
-        if num_ok and str_ok and type(num_res) is type(str_res) and not isinstance(str_res, (str, bytes)):
-            return unquoted_item
-        return item
-
     def _merged_list_to_str(self, merged_list: list[str], field_name: str) -> str:
         if not merged_list:
             # `nargs='*'` accepts the option with no values, which consumes nothing.
@@ -859,7 +803,11 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         decode_list: list[str] = []
         is_use_decode: bool | None = None
         cli_arg_map = self._parser_map.get(field_name, {})
-        default_cli_arg = next(iter(cli_arg_map.values()), None)
+        try:
+            list_adapter: Any = TypeAdapter(cast('Any', next(iter(cli_arg_map.values())).field_info.annotation))
+            is_num_type_str = type(next(iter(list_adapter.validate_python(['1'])))) is str
+        except Exception:
+            is_num_type_str = None
         for index, item in enumerate(merged_list):
             cli_arg = cli_arg_map.get(index)
             is_decode = cli_arg is None or not cli_arg.is_no_decode
@@ -868,13 +816,9 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             elif is_use_decode != is_decode:
                 raise SettingsError('Mixing Decode and NoDecode across different AliasPath fields is not allowed')
             if is_use_decode:
-                unquoted_item = item[1:-1] if item.startswith('"') and item.endswith('"') else item
-                if _JSON_NUMBER.fullmatch(unquoted_item):
-                    target_arg = cli_arg or default_cli_arg
-                    if target_arg is not None:
-                        item = self._format_cli_list_number(
-                            item, unquoted_item, target_arg.field_info.annotation, index
-                        )
+                # Only a bare number is given a type here; a quoted one was written as a string and stays one.
+                if _JSON_NUMBER.fullmatch(item):
+                    item = f'"{item}"' if is_num_type_str else item
             elif item.startswith('"') and item.endswith('"'):
                 item = item[1:-1]
             decode_list.append(item)
