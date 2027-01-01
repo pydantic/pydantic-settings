@@ -902,6 +902,68 @@ print(Settings().model_dump())
    and we have to provide a custom validator to parse the value.
 
 
+### Parsing `None` values
+
+By default, an environment variable is parsed verbatim, so a value such as `none` stays the string `'none'`.
+If you want that string to become `None`, set `env_parse_none_str` to it. Values that match it exactly are
+parsed as `None` before validation:
+
+```py
+import os
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_parse_none_str='none')
+
+    value: str | None = 'default'
+
+
+os.environ['value'] = 'none'
+print(Settings().model_dump())
+#> {'value': None}
+```
+
+The field must accept `None` (for example `str | None`); otherwise validation fails with a
+[`ValidationError`](https://docs.pydantic.dev/latest/errors/validation_errors/).
+
+This applies to values from environment variables and dotenv files. When `cli_parse_args` is enabled and
+`cli_parse_none_str` is not set, the CLI uses `env_parse_none_str` as well.
+
+
+### Parsing enum values
+
+By default, an enum field is populated from its value, so an `IntEnum` member declared as `kiwi = 1` is set with
+`fruit=1`. Set `env_parse_enums=True` to also accept the enum member name:
+
+```py
+import os
+from enum import IntEnum
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Fruit(IntEnum):
+    pear = 0
+    kiwi = 1
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_parse_enums=True)
+
+    fruit: Fruit
+
+
+os.environ['fruit'] = 'kiwi'
+print(Settings().model_dump())
+#> {'fruit': <Fruit.kiwi: 1>}
+```
+
+With the default `env_parse_enums=None`, the example above raises a `ValidationError`, because `kiwi` is not a valid
+enum value.
+
+
 ### Validators with strict mode
 
 With `strict=True`, environment variable values are converted to the field type before the settings model is
