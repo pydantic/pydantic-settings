@@ -5645,6 +5645,30 @@ def test_cli_serialize_bytes_uses_val_json_bytes(bytes_mode, value, expected_arg
     assert CliApp.run(Settings, cli_args=args) == original
 
 
+def test_cli_serialize_nested_bytes_uses_own_model_config():
+    class HexPayload(BaseModel):
+        model_config = ConfigDict(val_json_bytes='hex')
+
+        blob: bytes
+        blobs: list[bytes]
+
+    class TextPayload(BaseModel):
+        blob: bytes
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(val_json_bytes='base64')
+
+        nested: HexPayload
+        text: TextPayload
+        blob: bytes
+
+    original = Settings(nested=HexPayload(blob=b'beef', blobs=[b'\xff']), text=TextPayload(blob=b'beef'), blob=b'\xff')
+    args = CliApp.serialize(original)
+
+    assert args == ['--nested.blob', '62656566', '--nested.blobs', '["ff"]', '--text.blob', 'beef', '--blob', '_w==']
+    assert CliApp.run(Settings, cli_args=args) == original
+
+
 @pytest.mark.parametrize('bytes_mode,expected', [('hex', 'ff'), ('base64', '_w==')])
 def test_cli_serialize_positional_bytes_uses_val_json_bytes(bytes_mode, expected):
     class Settings(BaseSettings):

@@ -1844,7 +1844,9 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         alias_default[alias_path_index] = value
         return alias_path_only_defaults[arg_name]
 
-    def _serialize_value(self, value: Any, arg: _CliArg | None = None) -> str:
+    def _serialize_value(
+        self, value: Any, bytes_mode: Literal['utf8', 'base64', 'hex'], arg: _CliArg | None = None
+    ) -> str:
         # Write enum members by value, and convert container items such as enum members,
         # dates or decimals to JSON-compatible values, so the CLI parser can read them back.
         if isinstance(value, Enum):
@@ -1866,14 +1868,13 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             magnitude = -value
             return f'-{magnitude.days} days, {magnitude - timedelta(days=magnitude.days)}'
         if isinstance(value, bytes):
-            return self._to_jsonable(value)
+            return self._to_jsonable(value, bytes_mode)
         if isinstance(value, (Mapping, Sequence, AbstractSet)) and not isinstance(value, (str, bytes, bytearray)):
-            return json.dumps(self._to_jsonable(value))
+            return json.dumps(self._to_jsonable(value, bytes_mode))
         return str(value)
 
-    def _to_jsonable(self, value: Any) -> Any:
-        # Write bytes in the encoding the CLI parser reads them back with (`val_json_bytes`).
-        bytes_mode = self.config.get('val_json_bytes', 'utf8')
+    @staticmethod
+    def _to_jsonable(value: Any, bytes_mode: Literal['utf8', 'base64', 'hex']) -> Any:
         try:
             return to_jsonable_python(value, bytes_mode=bytes_mode)
         except UnicodeDecodeError as e:
@@ -1988,7 +1989,10 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         positional_args: list[str | list[Any] | dict[str, Any]] = []
         subcommand_args: list[str] = []
         unknown_args: list[str] = []
-        for field_name, field_info in _get_model_fields(type(model) if _is_submodel else self.settings_cls).items():
+        model_cls = type(model) if _is_submodel else self.settings_cls
+        # Each nested model validates its own bytes, independently of the root settings.
+        bytes_mode = _get_model_config(model_cls).get('val_json_bytes', 'utf8')
+        for field_name, field_info in _get_model_fields(model_cls).items():
             model_default = getattr(model, field_name)
             if field_info.default == model_default:
                 continue
@@ -2035,7 +2039,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
 
             matched = re.match(r'(-*)(.+)', arg.preferred_arg_name)
             flag_chars, arg_name = matched.groups() if matched else ('', '')
-            value: str | list[Any] | dict[str, Any] = self._serialize_value(model_default, arg)
+            value: str | list[Any] | dict[str, Any] = self._serialize_value(model_default, bytes_mode, arg)
 
             if arg.is_alias_path_only:
                 # For alias path only, we won't know the complete value until we've finished parsing the entire class. In
@@ -2045,10 +2049,10 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
 
             if _CliPositionalArg in field_info.metadata:
                 if isinstance(model_default, list) and (model_default or arg.is_no_decode):
-                    positional_args += [self._serialize_value(value) for value in model_default]
+                    positional_args += [self._serialize_value(value, bytes_mode) for value in model_default]
                 else:
                     # Keep an empty list as '[]' so it is not dropped and replaced by the default when parsed.
-                    positional_args.append(self._serialize_value(model_default, arg))
+                    positional_args.append(self._serialize_value(model_default, bytes_mode, arg))
                 continue
 
             # Note: prepend 'no-' for boolean optional action flag if model_default value is False and flag is not a short option
