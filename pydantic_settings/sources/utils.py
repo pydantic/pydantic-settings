@@ -363,41 +363,38 @@ def _strip_annotated(annotation: Any) -> Any:
     return annotation
 
 
-def _annotation_enum_val_to_name(annotation: Any, value: Any, _seen_aliases: tuple[Any, ...] = ()) -> str | None:
-    resolved = _resolve_type_alias(annotation)
-    if resolved is not annotation:
-        # An alias already on the current path is recursive, so stop there.
-        if annotation in _seen_aliases:
-            return None
-        _seen_aliases = (*_seen_aliases, annotation)
-        annotation = resolved
+def _resolve_enum_alias(annotation: Any) -> Any:
+    """The enum an alias such as `TypeAliasType('Alias', MyEnum)` refers to, otherwise the annotation unchanged.
+
+    Only aliases of an enum are resolved, so recursive aliases are never expanded.
+    """
+    resolved = _strip_annotated(_resolve_type_alias(annotation))
+    return resolved if _lenient_issubclass(resolved, Enum) else annotation
+
+
+def _annotation_enum_val_to_name(annotation: Any, value: Any) -> str | None:
+    annotation = _resolve_enum_alias(annotation)
     for type_ in (annotation, get_origin(annotation)):
         if _lenient_issubclass(type_, Enum):
             enum_type = cast('type[Enum]', type_)
             if value in enum_type.__members__.values():
                 return enum_type(value).name
     for arg in get_args(annotation):
-        enum_name = _annotation_enum_val_to_name(arg, value, _seen_aliases)
+        enum_name = _annotation_enum_val_to_name(arg, value)
         if enum_name is not None:
             return enum_name
     return None
 
 
-def _annotation_enum_name_to_val(annotation: Any, name: Any, _seen_aliases: tuple[Any, ...] = ()) -> Any:
-    resolved = _resolve_type_alias(annotation)
-    if resolved is not annotation:
-        # An alias already on the current path is recursive, so stop there.
-        if annotation in _seen_aliases:
-            return None
-        _seen_aliases = (*_seen_aliases, annotation)
-        annotation = resolved
+def _annotation_enum_name_to_val(annotation: Any, name: Any) -> Any:
+    annotation = _resolve_enum_alias(annotation)
     for type_ in (annotation, get_origin(annotation)):
         if _lenient_issubclass(type_, Enum):
             enum_type = cast('type[Enum]', type_)
             if name in enum_type.__members__:
                 return enum_type[name]
     for arg in get_args(annotation):
-        enum_val = _annotation_enum_name_to_val(arg, name, _seen_aliases)
+        enum_val = _annotation_enum_name_to_val(arg, name)
         if enum_val is not None:
             return enum_val
     return None
@@ -537,6 +534,7 @@ __all__ = [
     '_literal_has_numeric_enum',
     '_parse_env_none_str',
     '_resolve_config_file',
+    '_resolve_enum_alias',
     '_resolve_setting',
     '_resolve_type_alias',
     '_strip_annotated',

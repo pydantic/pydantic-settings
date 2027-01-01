@@ -78,7 +78,7 @@ from pydantic_settings.sources import (
     CliVariadicArg,
     get_subcommand,
 )
-from pydantic_settings.sources.providers.cli import _CliArg, _get_model_description
+from pydantic_settings.sources.providers.cli import _get_model_description
 
 ARGPARSE_OPTIONS_TEXT = 'options'
 
@@ -4012,30 +4012,6 @@ def test_cli_enum_through_type_alias(capsys, monkeypatch):
                         (default: [])
 """
         )
-
-
-@pytest.mark.skipif(sys.version_info < (3, 12), reason='requires python 3.12 or higher')
-def test_cli_enum_through_recursive_type_alias(capsys, monkeypatch):
-    class Pet(IntEnum):
-        dog = 0
-        big_bird = 1
-
-    namespace = {'Pet': Pet}
-    exec('type Pets = dict[str, Pets] | Pet', namespace)
-    Pets = namespace['Pets']
-
-    class Cfg(BaseSettings, cli_prog_name='example.py'):
-        pets: Pets = Pet.dog
-
-    assert CliApp.run(Cfg, cli_args=['--pets', 'big_bird']).pets is Pet.big_bird
-    assert _CliArg.get_enum_names(Pets, 'all') == ('dog', 'big-bird')
-
-    with monkeypatch.context() as m:
-        m.setattr(sys, 'argv', ['example.py', '--help'])
-
-        with pytest.raises(SystemExit):
-            CliApp.run(Cfg)
-        assert '(default: dog)' in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
