@@ -557,6 +557,11 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
             # pydantic requires each member to have the discriminator field, typed as a `Literal` of its tags.
             # An env value is a string, which pydantic only matches to a string tag.
             tag_annotation = _get_model_fields(member)[discriminator].annotation
+            while True:
+                resolved = _strip_annotated(_resolve_type_alias(_strip_annotated(tag_annotation)))
+                if resolved is tag_annotation:
+                    break
+                tag_annotation = resolved
             tags = [tag for tag in get_args(tag_annotation) if isinstance(tag, str)]
             keys = _get_discriminator_keys(member, discriminator)
             if any(env_vars.get(f'{level_prefix}{self._apply_case_sensitive(key)}') in tags for key in keys):

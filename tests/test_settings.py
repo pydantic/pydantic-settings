@@ -4393,6 +4393,30 @@ def test_nested_discriminated_union_shared_field_name_annotated_alias_and_prefix
     assert Settings().cache == Cluster(hosts=['n1'])
 
 
+def test_nested_discriminated_union_type_alias_tag(env):
+    """Discriminator tag literals wrapped in a TypeAliasType or nested Annotated still select the member."""
+
+    DogTag = TypeAliasType('DogTag', Literal['dog'])
+
+    class Cat(BaseModel):
+        kind: Literal['cat']
+        val: list[str]
+
+    class Dog(BaseModel):
+        kind: Annotated[DogTag, Field(description='canine')]
+        val: str
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_nested_delimiter='__')
+
+        pet: Annotated[Cat | Dog, Field(discriminator='kind')]
+
+    env.set('pet__kind', 'dog')
+    env.set('pet__val', 'hello')
+
+    assert Settings().pet == Dog(kind='dog', val='hello')
+
+
 def test_nested_discriminated_union_shared_field_name_dotenv(tmp_path):
     """The discriminator's value is also read from a dotenv file."""
 
