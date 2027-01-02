@@ -44,6 +44,17 @@ class TestAWSSecretsManagerSettingsSource:
     """Test AWSSecretsManagerSettingsSource."""
 
     @mock_aws
+    def test_binary_json_secret(self) -> None:
+        class Settings(BaseSettings):
+            username: str
+
+        client = boto3.client('secretsmanager')
+        client.create_secret(Name='test-secret', SecretBinary=b'{"username": "alice"}')
+
+        source = AWSSecretsManagerSettingsSource(Settings, 'test-secret')
+        assert source() == {'username': 'alice'}
+
+    @mock_aws
     def test_repr(self) -> None:
         client = boto3.client('secretsmanager')
         client.create_secret(Name='test-secret', SecretString='{}')
@@ -145,6 +156,32 @@ class TestAWSSecretsManagerSettingsSource:
 
         assert settings.sql_server_user == 'test-user'
         assert settings.sql_server.password == 'test-password'
+
+    @mock_aws
+    def test_aws_secrets_manager_nested_null(self) -> None:
+        """An explicit JSON `null` in the secret still sets a nested field to `None`."""
+
+        class SqlServer(BaseModel):
+            password: str | None = Field('default', alias='Password')
+
+        class AWSSecretsManagerSettings(BaseSettings):
+            sql_server: SqlServer = Field(SqlServer(), alias='SqlServer')
+
+            @classmethod
+            def settings_customise_sources(
+                cls,
+                settings_cls: type[BaseSettings],
+                init_settings: PydanticBaseSettingsSource,
+                env_settings: PydanticBaseSettingsSource,
+                dotenv_settings: PydanticBaseSettingsSource,
+                file_secret_settings: PydanticBaseSettingsSource,
+            ) -> tuple[PydanticBaseSettingsSource, ...]:
+                return (AWSSecretsManagerSettingsSource(settings_cls, 'test-secret'),)
+
+        client = boto3.client('secretsmanager')
+        client.create_secret(Name='test-secret', SecretString=json.dumps({'SqlServer--Password': None}))
+
+        assert AWSSecretsManagerSettings().sql_server.password is None
 
     @mock_aws
     def test_aws_secrets_manager_settings_source(self) -> None:

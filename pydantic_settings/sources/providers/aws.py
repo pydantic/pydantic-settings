@@ -78,7 +78,8 @@ class AWSSecretsManagerSettingsSource(EnvSettingsSource):
 
         response = self._secretsmanager_client.get_secret_value(**request)
 
-        return self._parse_env_vars(json.loads(response['SecretString']))
+        payload = response['SecretString'] if 'SecretString' in response else response['SecretBinary']
+        return self._parse_env_vars(json.loads(payload))
 
     def __repr__(self) -> str:
         return (
@@ -129,7 +130,7 @@ class AWSSystemsManagerSettingsSource(EnvSettingsSource):
 
         parameters: dict[str, str | None] = {}
         for page in page_iterator:
-            for parameter in page['Parameters']:
+            for parameter in page.get('Parameters', []):
                 key = parameter['Name'].removeprefix(prefix)
                 parameters[key] = parameter.get('Value')
 
