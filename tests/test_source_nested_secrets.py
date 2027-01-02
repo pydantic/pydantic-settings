@@ -18,6 +18,13 @@ from pydantic_settings.sources.providers import nested_secrets
 from pydantic_settings.sources.providers.nested_secrets import SECRETS_DIR_MAX_SIZE
 
 
+def _symlink_or_skip(link: Path, target: str | Path, *, target_is_directory: bool = False) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=target_is_directory)
+    except OSError:
+        pytest.skip('symlinks are not supported on this platform')
+
+
 class DbSettings(BaseModel):
     user: str
     passwd: str | None = None
@@ -331,7 +338,7 @@ def test_symlink_subdir(env, tmp_files):
         'app_key': 'secret1',
         'db_random/passwd': 'secret2',  # file in subdir that is not directly referenced in our settings
     })
-    tmp_files.basedir.joinpath('db').symlink_to(tmp_files.basedir.joinpath('db_random'))
+    _symlink_or_skip(tmp_files.basedir.joinpath('db'), tmp_files.basedir.joinpath('db_random'))
     # fmt: on
 
     class Settings(AppSettings):
@@ -363,7 +370,7 @@ def test_symlink_dir_escaping_secrets_dir_is_ignored(env, tmp_path):
     outside.joinpath('passwd').write_text('leaked-secret')
 
     # secrets/db -> ../outside (escapes secrets_dir)
-    secrets_dir.joinpath('db').symlink_to(outside)
+    _symlink_or_skip(secrets_dir.joinpath('db'), outside)
 
     class Settings(AppSettings):
         model_config = SettingsConfigDict(
@@ -390,7 +397,7 @@ def test_symlink_file_escaping_secrets_dir_is_ignored(env, tmp_path):
     outside.joinpath('passwd').write_text('leaked-secret')
 
     # secrets/db/passwd -> ../../outside/passwd (escapes secrets_dir)
-    secrets_dir.joinpath('db', 'passwd').symlink_to(outside / 'passwd')
+    _symlink_or_skip(secrets_dir.joinpath('db', 'passwd'), outside / 'passwd')
 
     class Settings(AppSettings):
         model_config = SettingsConfigDict(
@@ -422,7 +429,7 @@ def test_symlink_escape_does_not_bypass_max_size(env, tmp_path):
     outside.mkdir()
     # 512 bytes, well above the 100 byte cap below
     outside.joinpath('passwd').write_text('S' * 512)
-    secrets_dir.joinpath('db').symlink_to(outside)
+    _symlink_or_skip(secrets_dir.joinpath('db'), outside)
 
     class Settings(AppSettings):
         model_config = SettingsConfigDict(
@@ -454,7 +461,7 @@ def test_cyclic_symlink_does_not_inflate_size(env, tmp_path):
     secrets_dir.joinpath('db', 'passwd').write_text('secret2')
     # secrets/db/loop -> secrets (cycle): a naive recursive glob would revisit
     # passwd dozens of times.
-    secrets_dir.joinpath('db', 'loop').symlink_to(secrets_dir)
+    _symlink_or_skip(secrets_dir.joinpath('db', 'loop'), secrets_dir)
 
     class Settings(AppSettings):
         model_config = SettingsConfigDict(
@@ -508,7 +515,7 @@ def test_symlinked_dir_escaping_secrets_dir_is_not_walked(tmp_path):
     external = tmp_path / 'external'
     (external / 'deep').mkdir(parents=True)
     external.joinpath('deep', 'passwd').write_text('leaked')
-    secrets_dir.joinpath('link').symlink_to(external)
+    _symlink_or_skip(secrets_dir.joinpath('link'), external)
 
     resolved_secrets = secrets_dir.resolve()
     walked: list[Path] = []
@@ -529,7 +536,7 @@ def test_symlinked_dir_escaping_secrets_dir_is_not_walked(tmp_path):
 def _link_sorting_after_target(basedir: Path) -> None:
     basedir.joinpath('a_random').mkdir()
     basedir.joinpath('a_random', 'passwd').write_text('secret2')
-    basedir.joinpath('db').symlink_to('a_random', target_is_directory=True)
+    _symlink_or_skip(basedir.joinpath('db'), 'a_random', target_is_directory=True)
 
 
 def _kubernetes_volume(basedir: Path) -> None:
@@ -537,8 +544,8 @@ def _kubernetes_volume(basedir: Path) -> None:
     basedir.joinpath('..2026_10_16_00_00_00.123', 'db').mkdir(parents=True)
     basedir.joinpath('..2026_10_16_00_00_00.123', 'db', 'passwd').write_text('secret2')
     # Windows needs to be told these are directory links, the chained target is not detected as one
-    basedir.joinpath('..data').symlink_to('..2026_10_16_00_00_00.123', target_is_directory=True)
-    basedir.joinpath('db').symlink_to(Path('..data', 'db'), target_is_directory=True)
+    _symlink_or_skip(basedir.joinpath('..data'), '..2026_10_16_00_00_00.123', target_is_directory=True)
+    _symlink_or_skip(basedir.joinpath('db'), Path('..data', 'db'), target_is_directory=True)
 
 
 @pytest.mark.parametrize('build', [_link_sorting_after_target, _kubernetes_volume])
@@ -595,7 +602,7 @@ def test_hidden_entries_are_not_loaded(tmp_path):
 
 def test_symlink_loop_entry_is_skipped(tmp_path):
     tmp_path.joinpath('token').write_text('secret')
-    tmp_path.joinpath('loop').symlink_to('loop')
+    _symlink_or_skip(tmp_path.joinpath('loop'), 'loop')
 
     assert NestedSecretsSettingsSource.load_secrets(tmp_path.resolve()) == {'token': 'secret'}
 
@@ -642,7 +649,7 @@ def test_repeated_links_do_not_walk_unbounded(tmp_path, monkeypatch):
         tmp_path.joinpath(f'd{i}').mkdir()
     for i in range(depth - 1):
         for name in ('a', 'b'):
-            tmp_path.joinpath(f'd{i}', name).symlink_to(tmp_path / f'd{i + 1}')
+            _symlink_or_skip(tmp_path.joinpath(f'd{i}', name), tmp_path / f'd{i + 1}')
     tmp_path.joinpath(f'd{depth - 1}', 'x').write_text('')
 
     with pytest.raises(SettingsError, match='secrets_dir has more than 100 entries'):
@@ -656,7 +663,7 @@ def test_hidden_entries_count_towards_max_entries(tmp_path, monkeypatch):
     for i in range(30):
         tmp_path.joinpath('h', f'.{i}').write_text('')
     for i in range(5):
-        tmp_path.joinpath(f'l{i}').symlink_to('h', target_is_directory=True)
+        _symlink_or_skip(tmp_path.joinpath(f'l{i}'), 'h', target_is_directory=True)
 
     with pytest.raises(SettingsError, match='secrets_dir has more than 100 entries'):
         NestedSecretsSettingsSource.load_secrets(tmp_path.resolve())
@@ -669,8 +676,8 @@ def test_link_chain_longer_than_the_os_follows_is_skipped(tmp_path):
     # longer than the OS limit on links followed in one lookup (40 on Linux, 32 on macOS, 63 on Windows)
     hops = 100
     for i in range(hops):
-        tmp_path.joinpath('.chain', f'c{i}').symlink_to(f'c{i + 1}' if i + 1 < hops else 'target')
-    tmp_path.joinpath('app_key').symlink_to(Path('.chain', 'c0'))
+        _symlink_or_skip(tmp_path.joinpath('.chain', f'c{i}'), f'c{i + 1}' if i + 1 < hops else 'target')
+    _symlink_or_skip(tmp_path.joinpath('app_key'), Path('.chain', 'c0'))
 
     assert NestedSecretsSettingsSource.load_secrets(tmp_path.resolve()) == {}
 
