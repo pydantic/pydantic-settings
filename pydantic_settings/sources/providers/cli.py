@@ -265,7 +265,10 @@ class _CliArg(BaseModel):
             validate_by_alias=self.validate_by_alias,
         )
 
-        alias_path_dests = {f'{self.arg_prefix}{name}': index for name, index in self._alias_paths.items()}
+        # Like `dest`, an alias has no prefix in the parsed values
+        alias_path_dests = {
+            f'{self.arg_prefix}{name}'[self.env_prefix_len :]: index for name, index in self._alias_paths.items()
+        }
         if self.subcommand_dest:
             for sub_model in self.sub_models:
                 subcommand_alias = self.subcommand_alias(sub_model)
@@ -763,7 +766,8 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         if not known_arg:
             return False
         arg = next(iter(known_arg))
-        if arg.is_alias_path_only and arg.arg_prefix.endswith('.'):
+        # The root `cli_prefix` is not a level of nesting
+        if arg.is_alias_path_only and arg.arg_prefix.endswith('.') and arg.arg_prefix != self.env_prefix:
             del parsed_args[field_name]
             nested_dest = arg.arg_prefix[:-1]
             merged_val = self._merge_parsed_list(val, field_name)
@@ -1642,6 +1646,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     if subcommand_prefix == self.env_prefix
                     else f'{arg_prefix.replace(subcommand_prefix, "", 1)}{name}'
                 )
+                dest = dest[self.env_prefix_len :]
                 kwargs: dict[str, Any] = {}
                 kwargs['dest'] = dest
                 kwargs['default'] = CLI_SUPPRESS
