@@ -324,6 +324,42 @@ def test_subdir(env, tmp_files):
     }
 
 
+@pytest.mark.parametrize(
+    ('conf', 'init_kwargs'),
+    [
+        ({'env_nested_max_split': 1}, {}),
+        ({}, {'_env_nested_max_split': 1}),
+    ],
+    ids=['model-config', 'init-kwarg'],
+)
+def test_subdir_ignores_env_nested_max_split(conf, init_kwargs, tmp_files):
+    """The limit is for delimiters in env names: a secret in a deeper directory must not be dropped."""
+
+    class Pool(BaseModel):
+        size: int = 0
+
+    class Db(BaseModel):
+        user_name: str = ''
+        pool: Pool = Pool()
+
+    class Settings(BaseSettings):
+        db: Db = Db()
+
+        model_config = SettingsConfigDict(
+            secrets_dir=tmp_files.basedir, secrets_nested_subdir=True, env_nested_delimiter='_', **conf
+        )
+
+        @classmethod
+        def settings_customise_sources(
+            cls, settings_cls, init_settings, env_settings, dotenv_settings, file_secret_settings
+        ):
+            return (NestedSecretsSettingsSource(file_secret_settings),)
+
+    tmp_files.write({'db/user_name': 'admin', 'db/pool/size': '5'})
+
+    assert Settings(**init_kwargs).model_dump() == {'db': {'user_name': 'admin', 'pool': {'size': 5}}}
+
+
 def test_symlink_subdir(env, tmp_files):
     env.set('DB__USER', 'user')
     # fmt: off
