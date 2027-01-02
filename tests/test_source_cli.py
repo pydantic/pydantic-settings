@@ -7003,3 +7003,40 @@ def test_serialize_submodel_set_to_none(cli_kebab_case):
     serialized = CliApp.serialize(settings)
 
     assert CliApp.run(Settings, cli_args=serialized) == settings
+
+
+@pytest.mark.parametrize('prefix', ['', 'p', 'a.b'])
+def test_cli_serialize_alias_path_only_field_with_prefix(prefix):
+    class Settings(BaseSettings, cli_prefix=prefix):
+        value: str = Field('default', validation_alias=AliasPath('items', 0))
+
+    settings = Settings.model_validate({'items': ['x']})
+    args = CliApp.serialize(settings)
+
+    assert CliApp.run(Settings, cli_args=args).model_dump() == {'value': 'x'}
+
+
+@pytest.mark.parametrize('prefix', ['p', 'a.b'])
+def test_cli_alias_path_only_field_with_prefix(prefix):
+    class Settings(BaseSettings, cli_prefix=prefix):
+        value: str = Field('default', validation_alias=AliasPath('items', 0))
+
+    settings = CliApp.run(Settings, cli_args=[f'--{prefix}.items', 'x'])
+    assert settings.value == 'x'
+
+    args = CliApp.serialize(settings)
+    assert CliApp.run(Settings, cli_args=args).value == 'x'
+
+
+def test_cli_alias_path_only_field_in_nested_model_with_cli_prefix():
+    class Inner(BaseModel):
+        value: str = Field('default', validation_alias=AliasPath('items', 0))
+
+    class Settings(BaseSettings, cli_prefix='p'):
+        inner: Inner = Inner()
+        sub: CliSubCommand[Inner]
+
+    settings = CliApp.run(Settings, cli_args=['--p.inner.items', 'x', 'sub', '--items', 'y'])
+
+    assert settings.inner.value == 'x'
+    assert settings.sub.value == 'y'
