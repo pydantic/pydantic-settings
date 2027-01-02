@@ -5463,6 +5463,26 @@ def test_cli_serialize_aliased_list_no_decode(values):
     assert CliApp.run(Cfg, cli_args=serialized_cli_args) == cfg
 
 
+@pytest.mark.parametrize('values', [['read,write', 'log'], [' a ', '"x"'], ['[]', 'null']])
+def test_cli_serialize_positional_list_strings(values):
+    class Cfg(BaseSettings):
+        values: CliPositionalArg[list[str]]
+
+    cfg = Cfg(values=values)
+    serialized_cli_args = CliApp.serialize(cfg)
+
+    assert CliApp.run(Cfg, cli_args=serialized_cli_args) == cfg
+
+
+def test_cli_serialize_positional_list_no_decode():
+    class Cfg(BaseSettings):
+        values: CliPositionalArg[Annotated[list[str], NoDecode]]
+
+    cfg = Cfg(values=['a,b', ' padded '])
+
+    assert CliApp.serialize(cfg) == cfg.values
+
+
 @pytest.mark.parametrize('required', [False, True])
 def test_cli_serialize_empty_positional_list(required):
     if required:

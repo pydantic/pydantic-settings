@@ -1957,6 +1957,17 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
             return [f'{arg_name}={value}']
         return [arg_name, value]
 
+    def _serialize_positional_arg(
+        self, model_default: Any, bytes_mode: Literal['utf8', 'base64', 'hex'], arg: _CliArg
+    ) -> list[str]:
+        if isinstance(model_default, list) and (model_default or arg.is_no_decode):
+            items = [self._serialize_value(item, bytes_mode) for item in model_default]
+            if not arg.is_no_decode and not all(self._is_plain_list_item(item) for item in items):
+                return [self._serialize_value(model_default, bytes_mode, arg)]
+            return items
+        # Keep an empty list as '[]' so it is not dropped and replaced by the default when parsed.
+        return [self._serialize_value(model_default, bytes_mode, arg)]
+
     @staticmethod
     def _nested_model_json(field_info: FieldInfo, model: Any) -> Any:
         """The value of a nested model field as JSON, if per-field flags can't represent it.
@@ -2048,11 +2059,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                 value = self._update_alias_path_only_default(arg_name, value, field_info, alias_path_only_defaults)
 
             if _CliPositionalArg in field_info.metadata:
-                if isinstance(model_default, list) and (model_default or arg.is_no_decode):
-                    positional_args += [self._serialize_value(value, bytes_mode) for value in model_default]
-                else:
-                    # Keep an empty list as '[]' so it is not dropped and replaced by the default when parsed.
-                    positional_args.append(self._serialize_value(model_default, bytes_mode, arg))
+                positional_args += self._serialize_positional_arg(model_default, bytes_mode, arg)
                 continue
 
             # Note: prepend 'no-' for boolean optional action flag if model_default value is False and flag is not a short option
