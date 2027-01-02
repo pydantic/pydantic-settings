@@ -113,7 +113,9 @@ class DotEnvSettingsSource(EnvSettingsSource):
             if env_path is not None:
                 if debug:
                     logger.debug('Loading env file: %s', env_path.resolve())
-                dotenv_vars.update(self._read_env_file(env_path))
+                file_vars = self._read_env_file(env_path)
+                # Drop bare keys (value is None) per file so a later file cannot clobber an earlier assignment.
+                dotenv_vars.update({key: value for key, value in file_vars.items() if value is not None})
             elif debug:
                 logger.debug('Env file not found, skipping: %s', Path(env_file).expanduser().resolve())
 
