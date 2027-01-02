@@ -169,6 +169,8 @@ def _annotation_is_complex(annotation: Any, metadata: list[Any], init_state: Ini
         root_annotation = root_field.annotation
         if root_annotation is not None:  # pragma: no branch
             annotation = root_annotation
+            # Json on the root field needs the original string for validation.
+            metadata = [*metadata, *root_field.metadata]
 
     if any(isinstance(md, Json) for md in metadata):  # type: ignore[misc]
         return False
