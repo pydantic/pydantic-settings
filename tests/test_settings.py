@@ -6093,6 +6093,58 @@ def test_dotenv_nested_bare_key_preserves_env_parse_none_str(tmp_path):
     assert s.db.label is None
 
 
+def test_dotenv_later_bare_key_preserves_earlier_file_values(tmp_path):
+    base = tmp_path / 'base.env'
+    later = tmp_path / 'override.env'
+    base.write_text('J2_NAME=base-name\nJ2_DB__HOST=base-host\n')
+    later.write_text('J2_NAME\nJ2_DB__HOST\n')
+
+    class Db(BaseModel):
+        host: str = 'default-host'
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(env_prefix='J2_', env_nested_delimiter='__')
+
+        name: str = 'default-name'
+        db: Db = Db()
+
+    assert Settings(_env_file=(base, later)).model_dump() == {
+        'name': 'base-name',
+        'db': {'host': 'base-host'},
+    }
+    source = DotEnvSettingsSource(Settings, env_file=(base, later))
+    assert source._read_env_files() == {
+        'j2_name': 'base-name',
+        'j2_db__host': 'base-host',
+    }
+
+
+def test_dotenv_later_empty_and_none_str_override_earlier_file_values(tmp_path):
+    base = tmp_path / 'base.env'
+    later = tmp_path / 'override.env'
+    base.write_text('J2_NAME=base-name\nJ2_LABEL=base-label\nJ2_DB__HOST=base-host\n')
+    later.write_text('J2_NAME=\nJ2_LABEL=null\nJ2_DB__HOST\n')
+
+    class Db(BaseModel):
+        host: str = 'default-host'
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(
+            env_prefix='J2_',
+            env_nested_delimiter='__',
+            env_parse_none_str='null',
+        )
+
+        name: str = 'default-name'
+        label: str | None = 'default-label'
+        db: Db = Db()
+
+    s = Settings(_env_file=(base, later))
+    assert s.name == ''
+    assert s.label is None
+    assert s.db.host == 'base-host'
+
+
 @pytest.mark.parametrize('prefix', ['APP_', ''])
 def test_dotenv_match_prefix_bare_key_ignored(tmp_path, prefix):
     p = tmp_path / '.env'
