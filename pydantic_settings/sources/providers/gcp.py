@@ -1,7 +1,7 @@
 from __future__ import annotations as _annotations
 
 import warnings
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, get_args, get_origin
 
@@ -174,14 +174,14 @@ class GoogleSecretManagerMapping(Mapping[str, str | None]):
         self._loaded_secrets[key] = value
         return value
 
-    def _readable_items(self, versions: Mapping[str, str] | None = None) -> dict[str, str | None]:
-        """Return the listed secrets that can be read, leaving out those that are missing or inaccessible.
+    def _readable_items(self, keys: Iterable[str], versions: Mapping[str, str] | None = None) -> dict[str, str | None]:
+        """Return the requested secrets that can be read, leaving out those that are missing or inaccessible.
 
         A secret with an entry in `versions` is read at that version instead of `latest`, and left out
         if it can't be.
         """
         items: dict[str, str | None] = {}
-        for key in self:
+        for key in keys:
             if versions and key in versions:
                 # Every listed key has a secret name.
                 pinned_value = self._get_secret_value(self._gcp_secret_name(key) or key, versions[key])
@@ -297,23 +297,28 @@ class GoogleSecretManagerSettingsSource(EnvSettingsSource):
             # As in `EnvSettingsSource`; checked first so no secrets are listed or read for nothing.
             return {}
         if isinstance(env_vars, GoogleSecretManagerMapping):
+            # Filter listed secrets to this field's prefixes before reading any values so unrelated
+            # secrets (and sibling fields' version-pinned secrets) are never accessed at `latest`.
+            prefixes = tuple(
+                f'{name}{self.env_nested_delimiter}' for _, name, _ in self._extract_field_info(field, field_name)
+            )
+            matching_keys = [env_name for env_name in env_vars if env_name.startswith(prefixes)]
+            if not matching_keys:
+                return {}
             # A listed secret that can't be read is not set, as for top-level fields: it must neither
             # set a nested field to None nor, when missing, stop the other secrets from loading.
             # Nor is a secret pinned with `SecretVersion` read at `latest` when its version can't be read.
             versions = {
                 env_name: version
-                for env_name in env_vars
-                if (version := self._nested_secret_version(field_name, field, env_name)) is not None
+                for env_name in matching_keys
+                if (version := self._nested_secret_version(field, env_name, prefixes)) is not None
             }
-            env_vars = env_vars._readable_items(versions)
+            env_vars = env_vars._readable_items(matching_keys, versions)
         return super().explode_env_vars(field_name, field, env_vars)
 
-    def _nested_secret_version(self, field_name: str, field: FieldInfo, env_name: str) -> str | None:
+    def _nested_secret_version(self, field: FieldInfo, env_name: str, prefixes: tuple[str, ...]) -> str | None:
         """Return the `SecretVersion` pinned on the nested field `env_name` sets, found as in `explode_env_vars`."""
-        prefixes = [f'{name}{self.env_nested_delimiter}' for _, name, _ in self._extract_field_info(field, field_name)]
-        prefix = next((prefix for prefix in prefixes if env_name.startswith(prefix)), None)
-        if prefix is None:
-            return None
+        prefix = next(prefix for prefix in prefixes if env_name.startswith(prefix))
         target_field: FieldInfo | Any | None = field
         for key in env_name[len(prefix) :].split(self.env_nested_delimiter, self.maxsplit):
             target_field = self.next_field(target_field, key, self.case_sensitive)
