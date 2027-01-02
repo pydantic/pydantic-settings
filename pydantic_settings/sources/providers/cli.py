@@ -1932,11 +1932,18 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
     def _flatten_serialized_args(
         serialized_args: dict[str, list[str]],
         positionals_first: bool,
+        flag_prefix_char: str,
     ) -> list[str]:
+        positional = serialized_args['positional']
+        # A value which starts like a flag needs the end-of-options marker. It applies to all that follows, so it
+        # can only be used when the positional args come last.
+        is_last = not (positionals_first or serialized_args['unknown'] or serialized_args['subcommand'])
+        if is_last and any(value.startswith(flag_prefix_char) for value in positional):
+            positional = ['--', *positional]
         known = (
-            serialized_args['optional'] + serialized_args['positional']
+            serialized_args['optional'] + positional
             if not positionals_first
-            else serialized_args['positional'] + serialized_args['optional']
+            else positional + serialized_args['optional']
         )
         # This level's unknown args are emitted before its subcommand tokens. Everything after a subcommand token
         # is parsed by that subcommand, so unknowns placed there would come back on the wrong field. That ordering
@@ -2016,7 +2023,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                 # Everything after the subcommand token is parsed by the subcommand, so its unknown args stay in its
                 # own segment instead of being lifted into this level's. That keeps each level's unknowns with the
                 # level that captured them, which is what makes the round trip hold (#1048).
-                subcommand_args += self._flatten_serialized_args(sub_args, positionals_first)
+                subcommand_args += self._flatten_serialized_args(sub_args, positionals_first, self.cli_flag_prefix_char)
                 continue
             if _is_model_or_dataclass(type(model_default)):
                 json_value = self._nested_model_json(field_info, model_default)
