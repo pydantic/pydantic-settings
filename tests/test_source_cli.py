@@ -4971,6 +4971,61 @@ def test_cli_shortcuts_alias_collision_applies_to_first_target_field():
     }
 
 
+def test_cli_serialize_reused_nested_model():
+    class Endpoint(BaseModel):
+        port: int
+
+    class Servers(BaseModel):
+        primary: Endpoint = Field(alias='writer')
+        replica: Endpoint
+
+    class Cfg(BaseSettings, cli_prefix='app'):
+        servers: Servers
+
+    args = ['--app.servers.writer.port', '5432', '--app.servers.replica.port', '5433']
+    cfg = CliApp.run(Cfg, cli_args=args)
+
+    serialized = CliApp.serialize(cfg)
+    assert serialized == args
+    assert CliApp.run(Cfg, cli_args=serialized) == cfg
+
+
+def test_cli_serialize_reused_nested_model_with_own_bytes_config():
+    class Payload(BaseModel):
+        model_config = ConfigDict(val_json_bytes='hex')
+
+        blob: bytes
+
+    class Settings(BaseSettings):
+        model_config = SettingsConfigDict(val_json_bytes='base64')
+
+        first: Payload
+        second: Payload
+        blob: bytes
+
+    original = Settings(first=Payload(blob=b'\xff'), second=Payload(blob=b'\x00'), blob=b'\xff')
+    args = CliApp.serialize(original)
+
+    assert args == ['--first.blob', 'ff', '--second.blob', '00', '--blob', '_w==']
+    assert CliApp.run(Settings, cli_args=args) == original
+
+
+def test_cli_serialize_model_shared_with_subcommand():
+    class Endpoint(BaseModel):
+        port: int
+
+    class Cfg(BaseSettings):
+        server: Endpoint
+        connect: CliSubCommand[Endpoint]
+
+    args = ['--server.port', '5432', 'connect', '--port', '5433']
+    cfg = CliApp.run(Cfg, cli_args=args)
+
+    serialized = CliApp.serialize(cfg)
+    assert serialized == args
+    assert CliApp.run(Cfg, cli_args=serialized) == cfg
+
+
 def test_cli_serialize_positional_args():
     class Nested(BaseModel):
         deep: CliPositionalArg[int]

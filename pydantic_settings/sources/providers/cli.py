@@ -265,19 +265,23 @@ class _CliArg(BaseModel):
             validate_by_alias=self.validate_by_alias,
         )
 
+        field_args: dict[int | str | None, _CliArg] = {}
         alias_path_dests = {f'{self.arg_prefix}{name}': index for name, index in self._alias_paths.items()}
         if self.subcommand_dest:
             for sub_model in self.sub_models:
                 subcommand_alias = self.subcommand_alias(sub_model)
                 parser_map[self.subcommand_dest][subcommand_alias] = self.model_copy(update={'args': [], 'kwargs': {}})
                 parser_map[self.subcommand_dest][sub_model] = parser_map[self.subcommand_dest][subcommand_alias]
-                parser_map[self.field_info][subcommand_alias] = parser_map[self.subcommand_dest][subcommand_alias]
+                field_args[subcommand_alias] = parser_map[self.subcommand_dest][subcommand_alias]
         elif self.dest not in alias_path_dests:
             parser_map[self.dest][None] = self
-            parser_map[self.field_info][None] = parser_map[self.dest][None]
+            field_args[None] = self
         for alias_path_dest, index in alias_path_dests.items():
             parser_map[alias_path_dest][index] = self.model_copy(update={'args': [], 'kwargs': {}})
-            parser_map[self.field_info][index] = parser_map[alias_path_dest][index]
+            field_args[index] = parser_map[alias_path_dest][index]
+
+        # A reused model shares its FieldInfo objects. Preserve alias precedence within each prefix.
+        parser_map[self.field_info][self.arg_prefix] = next(iter(field_args.values()), self)
 
     @classmethod
     def get_kebab_case(cls, name: str, kebab_case: bool | Literal['all', 'no_enums'] | None) -> str:
@@ -1982,14 +1986,15 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
         list_style: Literal['json', 'argparse', 'lazy'] = 'json',
         dict_style: Literal['json', 'env'] = 'json',
         positionals_first: bool = False,
-        _is_submodel: bool = False,
+        _arg_prefix: str | None = None,
     ) -> dict[str, list[str]]:
         alias_path_only_defaults: dict[str, Any] = {}
         optional_args: list[str | list[Any] | dict[str, Any]] = []
         positional_args: list[str | list[Any] | dict[str, Any]] = []
         subcommand_args: list[str] = []
         unknown_args: list[str] = []
-        model_cls = type(model) if _is_submodel else self.settings_cls
+        model_cls = self.settings_cls if _arg_prefix is None else type(model)
+        arg_prefix = self.env_prefix if _arg_prefix is None else _arg_prefix
         # Each nested model validates its own bytes, independently of the root settings.
         bytes_mode = _get_model_config(model_cls).get('val_json_bytes', 'utf8')
         for field_name, field_info in _get_model_fields(model_cls).items():
@@ -2003,7 +2008,9 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                 # entry to serialize from. Replay the captured args verbatim in their own segment.
                 unknown_args += model_default
                 continue
-            arg = next(iter(self._parser_map[field_info].values()))
+            field_args = self._parser_map[field_info]
+            # Recursive models may have no further options registered below this path.
+            arg = field_args.get(arg_prefix) or next(iter(field_args.values()))
             if arg.subcommand_dest:
                 subcommand_args.append(arg.subcommand_alias(type(model_default)))
                 sub_args = self._serialized_args(
@@ -2011,7 +2018,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     list_style=list_style,
                     dict_style=dict_style,
                     positionals_first=positionals_first,
-                    _is_submodel=True,
+                    _arg_prefix=f'{arg.dest}.',
                 )
                 # Everything after the subcommand token is parsed by the subcommand, so its unknown args stay in its
                 # own segment instead of being lifted into this level's. That keeps each level's unknowns with the
@@ -2028,7 +2035,7 @@ class CliSettingsSource(EnvSettingsSource, Generic[T]):
                     list_style=list_style,
                     dict_style=dict_style,
                     positionals_first=positionals_first,
-                    _is_submodel=True,
+                    _arg_prefix=f'{arg.dest}.',
                 )
                 # A required nested model left at its class defaults has no flags, but must still be given.
                 optional_args += sub_args['optional'] if any(sub_args.values()) else [arg.preferred_arg_name, '{}']
