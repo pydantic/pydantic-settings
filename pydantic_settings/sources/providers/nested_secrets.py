@@ -112,7 +112,11 @@ class NestedSecretsSettingsSource(EnvSettingsSource):
             env_prefix=self.secrets_prefix,
             env_prefix_target=getattr(file_secret_settings, 'env_prefix_target', None),
             env_nested_delimiter=self.secrets_nested_delimiter,
-            env_nested_max_split=getattr(file_secret_settings, 'env_nested_max_split', None),
+            # 0 means no limit: unlike a delimiter in a name, a directory level is never ambiguous, and
+            # a secret nested deeper than the limit would be silently ignored.
+            env_nested_max_split=(
+                0 if self.secrets_nested_subdir else getattr(file_secret_settings, 'env_nested_max_split', None)
+            ),
             env_ignore_empty=False,  # match SecretsSettingsSource behaviour
             env_parse_enums=True,  # we can pass everything here, it will still behave as "True"
             env_parse_none_str=None,  # match SecretsSettingsSource behaviour

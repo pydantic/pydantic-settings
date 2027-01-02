@@ -2829,6 +2829,7 @@ like `/run/secrets/model/delim/nested1/delim/nested2`.
 
 Boolean flag to turn on _nested secrets directory_ mode, `False` by default. If `True`, sets `secrets_nested_delimiter`
 to `os.sep`. Raises `SettingsError` if `secrets_nested_delimiter` is already specified.
+`env_nested_max_split` does not apply in this mode, as each directory is always one level of nesting.
 
 #### secrets_prefix
 
