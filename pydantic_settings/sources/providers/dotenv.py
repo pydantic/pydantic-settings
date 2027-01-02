@@ -72,7 +72,9 @@ class DotEnvSettingsSource(EnvSettingsSource):
         )
 
     def _load_env_vars(self) -> Mapping[str, str | None]:
-        return self._read_env_files()
+        # A line without `=` (e.g. `DB__PASSWORD`) has no value: drop it, like a variable that is not set, so it
+        # doesn't override a default or a lower priority source.
+        return {key: value for key, value in self._read_env_files().items() if value is not None}
 
     @staticmethod
     def _static_read_env_file(
