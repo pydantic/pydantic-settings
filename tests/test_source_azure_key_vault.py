@@ -476,6 +476,58 @@ class TestAzureKeyVaultSettingsSource:
 
         assert settings.database == SqlDatabase(kind='sql', sql_password='password')
 
+    @pytest.mark.parametrize('env_prefix', (None, 'APP-'))
+    @pytest.mark.parametrize('dash_to_underscore', (True, False))
+    def test_dash_to_underscore_translation_discriminated_union_member_decoding(
+        self, mocker: MockerFixture, env_prefix: str | None, dash_to_underscore: bool
+    ) -> None:
+        class RedisCache(BaseModel):
+            cache_type: Literal['redis']
+            max_retries: str
+
+        class MemCache(BaseModel):
+            cache_type: Literal['mem']
+            max_retries: list[int]
+
+        class Settings(BaseSettings):
+            cache: Annotated[RedisCache | MemCache, Field(discriminator='cache_type')]
+
+        prefix = env_prefix or ''
+        disc_key = 'cache-type' if dash_to_underscore else 'cache_type'
+        retries_key = 'max-retries' if dash_to_underscore else 'max_retries'
+        secrets = {
+            f'{prefix}cache--{disc_key}': 'mem',
+            f'{prefix}cache--{retries_key}': '[1, 2, 3]',
+        }
+        settings = self._load_dash_to_underscore_settings(
+            mocker, Settings, secrets, env_prefix=env_prefix, dash_to_underscore=dash_to_underscore
+        )
+
+        assert settings.cache == MemCache(cache_type='mem', max_retries=[1, 2, 3])
+
+    def test_dash_to_underscore_translation_discriminated_union_aliased_and_nested(self, mocker: MockerFixture) -> None:
+        class DeepA(BaseModel):
+            inner_kind: Literal['a'] = Field(alias='kind_tag')
+            val_items: str
+
+        class DeepB(BaseModel):
+            inner_kind: Literal['b'] = Field(alias='kind_tag')
+            val_items: list[int]
+
+        class Outer(BaseModel):
+            sub_cache: Annotated[DeepA | DeepB, Field(discriminator='inner_kind')]
+
+        class Settings(BaseSettings):
+            outer_cfg: Outer
+
+        secrets = {
+            'outer-cfg--sub-cache--kind-tag': 'b',
+            'outer-cfg--sub-cache--val-items': '[10, 20]',
+        }
+        settings = self._load_dash_to_underscore_settings(mocker, Settings, secrets)
+
+        assert settings.outer_cfg == Outer(sub_cache=DeepB(kind_tag='b', val_items=[10, 20]))
+
     def test_dash_to_underscore_translation_dict_of_models(self, mocker: MockerFixture) -> None:
         class Database(BaseModel):
             sql_password: str

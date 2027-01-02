@@ -560,9 +560,13 @@ class EnvSettingsSource(PydanticBaseEnvSettingsSource):
             tag_annotation = _get_model_fields(member)[discriminator].annotation
             tags = [tag for tag in get_args(tag_annotation) if isinstance(tag, str)]
             keys = _get_discriminator_keys(member, discriminator)
-            if any(env_vars.get(f'{level_prefix}{self._apply_case_sensitive(key)}') in tags for key in keys):
+            if any(env_vars.get(f'{level_prefix}{self._discriminator_env_name(key)}') in tags for key in keys):
                 selected.append(member)
         return selected[0] if len(selected) == 1 else field
+
+    def _discriminator_env_name(self, key: str) -> str:
+        """The env name segment for a discriminator key, as nested env vars name it."""
+        return self._apply_case_sensitive(key)
 
     def _coerce_env_val_strict(self, field: FieldInfo | None, value: Any) -> Any:
         """
