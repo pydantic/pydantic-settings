@@ -5058,6 +5058,24 @@ def test_cli_serialize_nested_parent_defaults(default_kind):
         assert CliApp.run(Cfg, cli_args=CliApp.serialize(cfg)) == cfg
 
 
+@pytest.mark.parametrize('value', ['-x', '--y', '-'])
+def test_cli_serialize_positional_value_with_leading_dash(value):
+    class Sub(BaseModel):
+        arg: CliPositionalArg[str]
+
+    class Settings(BaseSettings):
+        opt: str = 'opt'
+        first: CliPositionalArg[str]
+        rest: CliPositionalArg[list[str]]
+
+    class Root(BaseSettings):
+        sub: CliSubCommand[Sub]
+
+    for model in (Settings(opt='-o', first=value, rest=['a', value]), Root(sub=Sub(arg=value))):
+        args = CliApp.serialize(model)
+        assert CliApp.run(type(model), cli_args=args).model_dump() == model.model_dump()
+
+
 def test_cli_serialize_required_nested_model_with_only_defaults():
     class Connection(BaseModel):
         host: str = 'localhost'

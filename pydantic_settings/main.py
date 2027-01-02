@@ -1093,13 +1093,16 @@ class CliApp:
         """
 
         base_settings_cls = CliApp._get_base_settings_cls(type(model))
-        serialized_args = CliSettingsSource[Any](base_settings_cls)._serialized_args(
+        cli_settings = CliSettingsSource[Any](base_settings_cls)
+        serialized_args = cli_settings._serialized_args(
             model,
             list_style=list_style,
             dict_style=dict_style,
             positionals_first=positionals_first,
         )
-        return CliSettingsSource._flatten_serialized_args(serialized_args, positionals_first)
+        return cli_settings._flatten_serialized_args(
+            serialized_args, positionals_first, cli_settings.cli_flag_prefix_char
+        )
 
     @staticmethod
     def format_help(
