@@ -182,6 +182,9 @@ class AzureKeyVaultSettingsSource(EnvSettingsSource):
     def _alias_path_head_env_name(self, head: str) -> str:
         return self._secret_name(super()._alias_path_head_env_name(head))
 
+    def _discriminator_env_name(self, key: str) -> str:
+        return self._secret_name(super()._discriminator_env_name(key))
+
     def _secret_name(self, env_name: str) -> str:
         """Name `env_name` the way the vault stores it: kebab-case when `dash_to_underscore` is set."""
         if self._dash_to_underscore and not self._snake_case_conversion:
